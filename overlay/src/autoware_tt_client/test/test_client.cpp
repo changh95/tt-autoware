@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -373,7 +374,10 @@ TEST_F(ClientTest, Http503WhileUpGoesDownAtOnceAndProbationFailureKeepsDoubling)
   clock.advance(400);
   ASSERT_FALSE(c.predict(small_body()).has_value());
   EXPECT_EQ(c.status().next_probe_in.count(), 800);
-  EXPECT_EQ(log.count("probation request failed"), 2);
+  // identical probation failures are not logged each time (a hung device would repeat them for the whole
+  // outage): the first one is, the second one only counts
+  EXPECT_EQ(log.count("probation request failed"), 1);
+  EXPECT_EQ(c.status().last_error->kind, Error::Starting);
 
   server->ctl({{"predict", json::object()}});
   clock.advance(800);
@@ -381,6 +385,81 @@ TEST_F(ClientTest, Http503WhileUpGoesDownAtOnceAndProbationFailureKeepsDoubling)
   EXPECT_EQ(c.status().state, State::Up);
   EXPECT_EQ(c.status().last_backoff_ms, 0);
   EXPECT_EQ(log.count("Down -> Up"), 1);
+}
+
+TEST_F(ClientTest, RepeatedProbationFailuresAreLoggedOnceAndThenAsRemindersNotPerAttempt)
+{
+  // /health stays ok while /predict fails: the outage of a hung or broken device. Without de-duplication this
+  // logged one WARN per probe (5 per second at first, one per backoff cap afterwards) for as long as it lasted.
+  ManualClock clock;
+  LogRecorder log;
+  ClientConfig cfg = config();
+  cfg.clock = clock.fn();
+  Client c(cfg, log.fn());
+  server->ctl({{"predict", {{"status", 500}}}});
+
+  int failed = 0;
+  int elapsed_ms = 0;
+  while (elapsed_ms < 25000) {  // 25 s of virtual time, one attempt whenever the backoff allows it
+    const auto r = c.predict(small_body());
+    ASSERT_FALSE(r.has_value());
+    if (r.error().kind == Error::Server5xx) {
+      ++failed;
+    }
+    const int step = std::max<int>(1, static_cast<int>(c.status().next_probe_in.count()));
+    clock.advance(step);
+    elapsed_ms += step;
+  }
+  EXPECT_GE(failed, 12) << "the client kept probing and sending probation requests at the backoff rate";
+  EXPECT_EQ(log.count("Up -> Down"), 0);
+  const int lines = log.count("probation request failed");
+  EXPECT_GE(lines, 2) << "the first failure and at least one reminder";
+  EXPECT_LE(lines, 3) << "the first failure, then reminders at most every 10 s of the 25 s (not " << failed << ")";
+  EXPECT_EQ(log.count("identical failure(s) not logged"), lines - 1) << "every reminder says how many were left out";
+
+  // a different error kind is news and is logged at once
+  server->ctl({{"predict", {{"status", 503}}}});
+  clock.advance(2000);
+  ASSERT_FALSE(c.predict(small_body()).has_value());
+  EXPECT_EQ(log.count("probation request failed"), lines + 1);
+
+  server->ctl({{"predict", nlohmann::json::object()}});
+  clock.advance(2000);
+  ASSERT_TRUE(c.predict(small_body()).has_value());
+  EXPECT_EQ(log.count("Down -> Up"), 1);
+  EXPECT_EQ(c.status().state, State::Up);
+}
+
+TEST_F(ClientTest, LibcurlMayResendOncePerCallOnADeadKeptAliveConnectionButNeverMore)
+{
+  // Documents the one exception to "no retry inside a call": libcurl re-sends a POST once when the reused
+  // connection dies before any reply byte. The client's own code never retries.
+  Client c(config());
+  ASSERT_TRUE(c.predict(small_body()).has_value());  // the connection is now kept alive and will be reused
+  const int before = server->stats()["predict_count"];
+  server->ctl({{"predict", {{"drop", "close"}}}});  // every request is read and then the connection is closed
+  const auto r = c.predict(small_body());
+  ASSERT_FALSE(r.has_value());
+  EXPECT_EQ(r.error().kind, Error::Unreachable) << describe(r.error());
+  const int seen = server->stats()["predict_count"].get<int>() - before;
+  RecordProperty("requests_seen_by_the_server_for_one_call", seen);
+  EXPECT_GE(seen, 1);
+  EXPECT_LE(seen, 2) << "at most libcurl's single transparent re-send";
+  EXPECT_EQ(c.status().consecutive_failures, 1) << "it is one failure of the client, not two";
+}
+
+TEST_F(ClientTest, ProtocolsOtherThanHttpAreRefused)
+{
+  ClientConfig cfg = config();
+  cfg.base_url = "ftp://127.0.0.1:" + std::to_string(server->port()) + "/";
+  Client c(cfg);
+  const auto r = c.predict(small_body());
+  ASSERT_FALSE(r.has_value());
+  EXPECT_EQ(r.error().kind, Error::Unreachable) << describe(r.error());
+  EXPECT_EQ(server->stats()["connections"], 0) << "nothing was sent to the port";
+  const auto h = c.health();
+  ASSERT_FALSE(h.has_value());
+  EXPECT_EQ(server->stats()["connections"], 0);
 }
 
 TEST_F(ClientTest, TimeoutRespectsTheDeadlineAndStartsTheDrainGuard)

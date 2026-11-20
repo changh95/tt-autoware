@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "autoware/tt_client/client.hpp"
 
+#include <arpa/inet.h>
 #include <curl/curl.h>
+#include <netdb.h>
+#include <sys/socket.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
+#include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace autoware::tt_client
 {
@@ -100,6 +107,62 @@ double elapsed_ms(TimePoint from, TimePoint to)
   return std::chrono::duration<double, std::milli>(to - from).count();
 }
 
+/// One getaddrinfo() call on a helper thread. libcurl 7.81's threaded resolver ignores CURLOPT_CONNECTTIMEOUT_MS
+/// and CURLOPT_TIMEOUT_MS while the lookup runs (curl_easy_perform blocks until getaddrinfo() returns, measured:
+/// 1.5 s with a stalled resolver), so the client does the lookup itself, waits for it with a bound, and hands the
+/// numeric result to libcurl with CURLOPT_RESOLVE. The thread owns everything it touches (shared state only), so
+/// it can be abandoned when the wait times out.
+struct LookupJob
+{
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  int rc = 0;                          // getaddrinfo() return code
+  std::vector<std::string> addresses;  // numeric host strings in resolver order
+};
+
+std::shared_ptr<LookupJob> start_lookup(const std::string & host, const std::string & port)
+{
+  auto job = std::make_shared<LookupJob>();
+  std::thread([job, host, port] {
+      addrinfo hints{};
+      hints.ai_family = AF_UNSPEC;
+      hints.ai_socktype = SOCK_STREAM;
+      addrinfo * res = nullptr;
+      const int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
+      std::vector<std::string> numeric;
+      for (const addrinfo * p = (rc == 0 ? res : nullptr); p != nullptr && numeric.size() < 8; p = p->ai_next) {
+        char buf[NI_MAXHOST];
+        if (getnameinfo(p->ai_addr, p->ai_addrlen, buf, sizeof buf, nullptr, 0, NI_NUMERICHOST) == 0 &&
+          std::find(numeric.begin(), numeric.end(), buf) == numeric.end())
+        {
+          numeric.emplace_back(buf);
+        }
+      }
+      if (res != nullptr) {
+        freeaddrinfo(res);
+      }
+      {
+        std::lock_guard<std::mutex> lock(job->mu);
+        job->rc = rc;
+        job->addresses = std::move(numeric);
+        job->done = true;
+      }
+      job->cv.notify_all();
+    }).detach();
+  return job;
+}
+
+/// Frees a curl_slist when the scope ends.
+struct SlistGuard
+{
+  curl_slist * list = nullptr;
+  SlistGuard() = default;
+  SlistGuard(const SlistGuard &) = delete;
+  SlistGuard & operator=(const SlistGuard &) = delete;
+  ~SlistGuard() {curl_slist_free_all(list);}
+};
+
 std::string trim_text(std::string s, std::size_t max = 300)
 {
   if (s.size() > max) {
@@ -136,10 +199,21 @@ struct Client::Impl
   mutable std::mutex snap_mu;
   Machine snap;      // copy for status()
 
+  // Name resolution (see LookupJob). `lookup_needed` is false for IP literals and for a base_url that could not
+  // be parsed (libcurl then reports the problem itself).
+  std::string host;
+  std::string port;
+  bool lookup_needed = false;
+  std::vector<std::string> addresses;   // numeric addresses of `host`; empty = look up before the next transfer
+  std::shared_ptr<LookupJob> lookup;    // a lookup that was started but not collected yet (at most one)
+
   bool in_outage = false;
   TimePoint outage_start{};
   int outage_probes = 0;
   std::optional<Error::Kind> logged_kind;  // last error kind logged while Down
+  std::optional<Error::Kind> probation_logged_kind;  // kind of the last "probation request failed" line
+  TimePoint probation_logged_at{};
+  int probation_suppressed = 0;            // identical probation failures since that line
   bool have_4xx_log = false;
   TimePoint last_4xx_log{};
   std::string last_4xx_msg;
@@ -158,6 +232,7 @@ struct Client::Impl
     cfg.down_after_failures = std::max(1, cfg.down_after_failures);
     m.next_backoff_ms = cfg.backoff_initial_ms;
     snap = m;
+    parse_host();
     post_headers = curl_slist_append(post_headers, "Content-Type: application/json");
     post_headers = curl_slist_append(post_headers, "Accept: application/json");
     if (cfg.disable_expect) {
@@ -185,6 +260,67 @@ struct Client::Impl
       curl_easy_cleanup(easy);
       easy = nullptr;
     }
+    addresses.clear();  // the next transfer looks the name up again (a restarted server may have a new address)
+  }
+
+  /// Host and port of base_url, for the bounded lookup. Never throws.
+  void parse_host()
+  {
+    CURLU * url = curl_url();
+    if (url == nullptr) {
+      return;
+    }
+    char * scheme = nullptr;
+    char * h = nullptr;
+    char * p = nullptr;
+    if (curl_url_set(url, CURLUPART_URL, base.c_str(), CURLU_GUESS_SCHEME) == CURLUE_OK &&
+      curl_url_get(url, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+      curl_url_get(url, CURLUPART_HOST, &h, 0) == CURLUE_OK &&
+      curl_url_get(url, CURLUPART_PORT, &p, CURLU_DEFAULT_PORT) == CURLUE_OK)
+    {
+      const std::string sch = scheme;
+      host = h;
+      port = p;
+      unsigned char literal[sizeof(in6_addr)];
+      const bool is_literal = host.empty() || host.front() == '[' || inet_pton(AF_INET, host.c_str(), literal) == 1;
+      lookup_needed = !is_literal && (sch == "http" || sch == "https");
+    }
+    curl_free(scheme);
+    curl_free(h);
+    curl_free(p);
+    curl_url_cleanup(url);
+  }
+
+  /// Fills `addresses` from the lookup thread, waiting at most `limit_ms`. Returns the failed transfer when the
+  /// lookup fails or is still running (the next call waits for the same lookup again: one thread at most).
+  std::optional<Http> resolve_host(int limit_ms)
+  {
+    auto fail = [](CURLcode rc, std::string text) {
+        Http h;
+        h.rc = rc;
+        h.error_text = std::move(text);
+        return std::optional<Http>(std::move(h));
+      };
+    if (!lookup) {
+      try {
+        lookup = start_lookup(host, port);
+      } catch (const std::exception & ex) {
+        return fail(CURLE_COULDNT_RESOLVE_HOST, std::string("cannot start the name lookup thread: ") + ex.what());
+      }
+    }
+    const std::shared_ptr<LookupJob> job = lookup;
+    std::unique_lock<std::mutex> lock(job->mu);
+    if (!job->cv.wait_for(lock, Ms(std::max(1, limit_ms)), [&job] {return job->done;})) {
+      return fail(CURLE_OPERATION_TIMEDOUT,
+                  "name lookup of '" + host + "' did not finish within " + std::to_string(limit_ms) + " ms");
+    }
+    lookup.reset();
+    if (job->rc != 0 || job->addresses.empty()) {
+      return fail(CURLE_COULDNT_RESOLVE_HOST, "Could not resolve host: " + host + " (" +
+                  (job->rc != 0 ? gai_strerror(job->rc) : "no address") + ")");
+    }
+    addresses = job->addresses;
+    return std::nullopt;
   }
 
   // ---- transport ---------------------------------------------------------------------------------
@@ -192,6 +328,18 @@ struct Client::Impl
   Http transfer(const char * path, const std::string * body, int timeout_ms, int connect_timeout_ms)
   {
     Http out;
+    if (lookup_needed && addresses.empty()) {
+      const TimePoint lookup_start = SteadyClock::now();  // real time, like libcurl's own deadlines
+      if (auto failed = resolve_host(std::min(connect_timeout_ms, timeout_ms))) {
+        return std::move(*failed);
+      }
+      timeout_ms -= ceil_ms(lookup_start, SteadyClock::now());
+      if (timeout_ms <= 0) {
+        out.rc = CURLE_OPERATION_TIMEDOUT;
+        out.error_text = "the deadline was used up by the name lookup";
+        return out;
+      }
+    }
     if (easy == nullptr) {
       easy = curl_easy_init();
     }
@@ -210,6 +358,20 @@ struct Client::Impl
     curl_easy_setopt(easy, CURLOPT_DNS_CACHE_TIMEOUT, 0L);      // resolve again on every new connection
     curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500  // 7.85.0 deprecated CURLOPT_PROTOCOLS
+    curl_easy_setopt(easy, CURLOPT_PROTOCOLS_STR, "http,https");  // base_url is a plain HTTP endpoint
+#else
+    curl_easy_setopt(easy, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+    SlistGuard resolve;  // outlives the transfer; libcurl copies the entry when the transfer starts
+    if (!addresses.empty()) {
+      std::string entry = host + ":" + port + ":";
+      for (std::size_t i = 0; i < addresses.size(); ++i) {
+        entry += (i == 0 ? "" : ",") + (addresses[i].find(':') != std::string::npos ? "[" + addresses[i] + "]" : addresses[i]);
+      }
+      resolve.list = curl_slist_append(nullptr, entry.c_str());
+      curl_easy_setopt(easy, CURLOPT_RESOLVE, resolve.list);
+    }
     curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, static_cast<long>(std::max(1, timeout_ms)));
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::max(1, connect_timeout_ms)));
     curl_easy_setopt(easy, CURLOPT_USERAGENT, "autoware_tt_client/0.1");
@@ -246,6 +408,11 @@ struct Client::Impl
     out.overflow = sink.overflow;
     out.body = std::move(sink.buf);
     curl_easy_reset(easy);  // keeps the live connection; drops the pointers to this frame's locals
+    // The endpoint may have moved (restarted server, new container address): look the name up again next time,
+    // unless the server was reached and merely slow or the reply was too large.
+    if (out.rc != CURLE_OK && !out.overflow && !(out.rc == CURLE_OPERATION_TIMEDOUT && out.request_issued)) {
+      addresses.clear();
+    }
     return out;
   }
 
@@ -346,7 +513,26 @@ struct Client::Impl
       in_outage = true;
       outage_start = t;
       outage_probes = 0;
+      probation_logged_kind.reset();
+      probation_suppressed = 0;
     }
+  }
+
+  /// The first request after a successful probe failed. A hung device keeps /health ok, so this repeats at the
+  /// backoff rate for as long as the outage lasts: log it the first time, when the error kind changes, and as
+  /// a reminder every kProbationLogEvery, with the number of identical failures left out in between.
+  void log_probation_failure(const Error & e, TimePoint t)
+  {
+    constexpr std::chrono::seconds kProbationLogEvery(10);
+    if (probation_logged_kind == e.kind && t - probation_logged_at < kProbationLogEvery) {
+      ++probation_suppressed;
+      return;
+    }
+    emit(LogLevel::Warn, "probation request failed, staying Down: " + describe(e) +
+         (probation_suppressed > 0 ? " (" + std::to_string(probation_suppressed) + " identical failure(s) not logged)" : ""));
+    probation_logged_kind = e.kind;
+    probation_logged_at = t;
+    probation_suppressed = 0;
   }
 
   /// A probe failed while Unknown or Down.
@@ -386,12 +572,12 @@ struct Client::Impl
     }
     ++m.failures;
     if (m.probation || down_now || m.failures >= cfg.down_after_failures) {
+      begin_outage(t);  // before the log call: a new outage resets the de-duplication state
       if (m.probation) {
-        emit(LogLevel::Warn, "probation request failed, staying Down: " + describe(e));
+        log_probation_failure(e, t);
       } else {
         emit(LogLevel::Warn, "Up -> Down: " + describe(e) + " (" + std::to_string(m.failures) + " failure(s) in a row)");
       }
-      begin_outage(t);
       logged_kind = e.kind;
       m.state = State::Down;
       m.probation = false;
@@ -415,6 +601,8 @@ struct Client::Impl
       }
       in_outage = false;
       logged_kind.reset();
+      probation_logged_kind.reset();
+      probation_suppressed = 0;
     }
   }
 

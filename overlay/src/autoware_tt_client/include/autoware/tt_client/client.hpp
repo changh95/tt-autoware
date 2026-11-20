@@ -38,7 +38,12 @@ struct ClientConfig
 enum class State { Unknown, Up, Down };
 
 enum class LogLevel { Info, Warn, Error };
-/// Called on state TRANSITIONS only (never per cycle) and on rate-limited 4xx replies.
+/// Called on state TRANSITIONS only (never per cycle): "Unknown -> Down", "Up -> Down", "Unknown -> Up",
+/// "Down -> Up ... outage of X s, N probe(s)"; on "probation request failed, staying Down" (the first one, then
+/// when the error kind changes and as a reminder every 10 s, with the number of identical failures left out);
+/// and on rate-limited 4xx replies (identical ones at most every 5 s).
+/// It runs on the calling thread WHILE THE CLIENT HOLDS ITS I/O LOCK: it must not call predict() or health()
+/// (deadlock); status() is safe.
 using LogFn = std::function<void(LogLevel, const std::string &)>;
 
 struct Status
@@ -69,11 +74,21 @@ const char * to_string(State state);
 /// Deadline-bound client for a ttaw model server (POST /predict, GET /health).
 ///
 /// The constructor never contacts the server and never throws on an unreachable server.
-/// predict() blocks at most request_timeout_ms in total (probe and request share the deadline) and never
-/// retries inside a call. States: Unknown/Down probe /health first (backoff 0.2 s doubling to 2 s; Backoff
-/// errors cost no I/O); the first predict after a successful probe is a probation request; a Timeout
-/// starts a drain guard of timeout_guard_ms. See README.md.
-/// Thread safety: calls are serialised internally; status() may be called from another thread.
+/// predict() blocks at most request_timeout_ms in total (name lookup, probe and request share the deadline) and
+/// the client's own code never retries inside a call. Exception: libcurl itself re-sends a POST once,
+/// transparently, when a kept-alive connection turns out to be dead before any reply byte arrives (no option
+/// switches this off in libcurl 7.81 short of giving up keep-alive); the server may then see one request twice,
+/// within the same deadline. States: Unknown/Down probe /health first (backoff 0.2 s doubling to 2 s; Backoff
+/// errors cost no I/O); the first predict after a successful probe is a probation request; a Timeout starts a
+/// drain guard of timeout_guard_ms. See README.md.
+/// Name lookup: a host NAME in base_url is resolved by the client on a helper thread, waited for at most
+/// min(connect_timeout_ms, remaining deadline), and the numeric result is given to libcurl (CURLOPT_RESOLVE),
+/// because libcurl 7.81 does not bound its own lookup. A lookup that does not finish is Unreachable; the next
+/// call waits for the same lookup again (one helper thread at most), so a stalled resolver costs at most
+/// connect_timeout_ms per call, never a stalled node cycle.
+/// Thread safety: ONE CALLING THREAD is intended. Calls are serialised by a plain (not fair) mutex and the
+/// deadline starts after the lock is taken, so a second concurrent caller can wait much longer than
+/// request_timeout_ms. status() may be called from any thread at any time.
 class Client
 {
 public:

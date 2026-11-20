@@ -11,7 +11,7 @@ still occupies it; /health does not take the lock.
 Two listeners: the API port (what the client under test talks to; every accepted TCP connection is counted)
 and a control port on 127.0.0.1 (tests configure faults and read the records there).
 
-    fake_ttaw_server.py [--host 0.0.0.0] [--port 20000] [--ctl-port 0] [--portfile F] [--response FILE]
+    fake_ttaw_server.py [--host 0.0.0.0|::1] [--port 20000] [--ctl-port 0] [--portfile F] [--response FILE]
                         [--model NAME] [--service-ms 1.0] [--schema planner|none] [-v]
 
 Control (POST /ctl with a JSON object, reply {"ok": true}); an ACTION is a JSON object with any of
@@ -235,6 +235,8 @@ class ApiServer(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, state):
         self.state = state
+        if ":" in addr[0]:  # --host ::1 / :: listens on IPv6
+            self.address_family = socket.AF_INET6
         super().__init__(addr, handler)
 
     def get_request(self):

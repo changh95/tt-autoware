@@ -24,6 +24,8 @@
 #                                         model.backend: "tt" and model.tt.server_url, make_tt_param.py) and passes it as
 #                                         diffusion_planner_param_path:=..., (4) checks GET /health of the server from inside the container before
 #                                         launching (TTAW_SIM_TT_HEALTH=0 skips it). Not combinable with --cuda-graph.
+#                                         TTAW_SIM_ALLOW_OTHER_STACKS=1 turns refusal (1) into a warning (an idle RViz session of the owner
+#                                         is the case it exists for; without it the default stays "refuse").
 #     --tt-url URL                        server URL under --backend tt (default http://tt-model-diffusion-planner-p150-default:20000, the name
 #                                         scripts/tt/ttserve.sh start ... --attach-net ttaw makes reachable from the ttaw network)
 #     --no-gpu                            start the container WITHOUT a GPU device (run.sh --no-gpu), set CUDA_VISIBLE_DEVICES empty in it and do not
@@ -127,7 +129,10 @@ if [ "$BACKEND" = tt ]; then
   [ -f "$AUTOWARE_DATA/ml_models/diffusion_planner/v5.0/diffusion_planner.param.json" ] || sim_die "diffusion_planner.param.json missing under $AUTOWARE_DATA/ml_models/diffusion_planner/v5.0 (run scripts/data/fetch_ml_models.sh)"
   # one simulator stack at a time (SC:53-55); never reach SC:68-71 (docker stop of a same-named container) for somebody else's container
   others="$(sim_other_stacks | paste -sd' ' -)" || sim_die "cannot list the running containers (docker ps failed)"
-  [ -z "$others" ] || sim_die "refusing to start: other ttaw-aw-* containers are running: $others (a second Autoware stack disturbs both; this script does not stop them)"
+  if [ -n "$others" ]; then
+    [ "${TTAW_SIM_ALLOW_OTHER_STACKS:-0}" = 1 ] || sim_die "refusing to start: other ttaw-aw-* containers are running: $others (a second Autoware stack disturbs both; this script does not stop them; TTAW_SIM_ALLOW_OTHER_STACKS=1 starts next to them anyway)"
+    sim_log "WARNING: TTAW_SIM_ALLOW_OTHER_STACKS=1: starting next to the running ttaw-aw-* containers: $others (not touched; the host CPU is shared, check the load)"
+  fi
 elif [ "$PLANNER" = diffusion_planner ]; then
   [ -f "$AUTOWARE_DATA/ml_models/diffusion_planner/v5.0/diffusion_planner_encoder.onnx" ] || sim_die "diffusion planner models missing (run scripts/data/fetch_ml_models.sh)"
 fi

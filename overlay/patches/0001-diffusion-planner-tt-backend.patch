@@ -1,0 +1,2525 @@
+diff --git a/planning/autoware_diffusion_planner/CMakeLists.txt b/planning/autoware_diffusion_planner/CMakeLists.txt
+index 260aab4711dddac55fff0aa7a5f7b9cb8f4f4733..2ffc9c5d6f93cf7b6e190e618a88a0c84dd77502 100644
+--- a/planning/autoware_diffusion_planner/CMakeLists.txt
++++ b/planning/autoware_diffusion_planner/CMakeLists.txt
+@@ -93,6 +93,7 @@ if(TRT_AVAIL AND CUDA_AVAIL)
+     src/inference/multi_step_inference.cpp
+     src/inference/single_step_inference.cpp
+     src/inference/utils.cpp
++    src/inference/tt_inference.cpp
+   )
+   if(onnxruntime_FOUND)
+     list(APPEND DIFFUSION_PLANNER_SOURCES
+@@ -160,7 +161,8 @@ if(TRT_AVAIL AND CUDA_AVAIL)
+       test/lanelet_edge_case_test.cpp
+       test/diffusion_planner_integration_test.cpp
+       test/rtc_prefix_test.cpp
+-      test/planning_factor_utils_test.cpp)
++      test/planning_factor_utils_test.cpp
++      test/tt_backend_test.cpp)
+ 
+     target_link_libraries(test_diffusion_planner autoware_diffusion_planner_component)
+     ament_target_dependencies(test_diffusion_planner
+diff --git a/planning/autoware_diffusion_planner/README.md b/planning/autoware_diffusion_planner/README.md
+index 965809f6ee52689dab15c6ab6c9bb52e805e40a1..7d34337831ba30749d5acde25cba281816738a6b 100644
+--- a/planning/autoware_diffusion_planner/README.md
++++ b/planning/autoware_diffusion_planner/README.md
+@@ -100,6 +100,44 @@ Parameters can be set via YAML (see `config/diffusion_planner.param.yaml`).
+ 
+ ---
+ 
++## Tenstorrent backend (`model.backend: tt`)
++
++Overlay addition of the tt-autoware project (not part of the upstream package). `tt` runs the network on a Tenstorrent model
++server (the `ttaw` diffusion-planner server) instead of TensorRT: the node sends its 15 input tensors over HTTP and turns the
++reply into the same `InferenceOutput` the TensorRT backends produce. No TensorRT or CUDA object is created, so the node runs
++with no GPU and no driver (`CUDA_VISIBLE_DEVICES=""`, a `--no-gpu` container). Everything above (`create_input_data`) and below
++(`create_planner_output`) the `Inference` interface is unchanged.
++
++| Parameter                       | Default                                                  | Meaning                                                                  |
++| ------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------ |
++| `model.backend`                 | `tensorrt`                                               | set `tt` to use the server                                               |
++| `model.tt.server_url`           | `http://tt-model-diffusion-planner-p150-default:20000`   | server address (the container name on the `ttaw` docker network)         |
++| `model.tt.request_timeout_ms`   | `80`                                                     | deadline of one inference call: name lookup, health probe and request    |
++
++What happens in one cycle: the node skips `normalize_input_data` (the server normalises itself; `TtInference` refuses inputs that
++look normalised), writes the 15 raw tensors as an uncompressed `.npz` (about 1.3 MB, base64 in the JSON body), and asks the server
++for `output_format: npz` with `stopping_threshold: 0` and `velocity_smoothing_window: 1`, so the returned ego poses are the raw
++network poses. The neighbour paths, the raw turn indicator logits and `meta.predicted_agent_rows` come back with them. The node
++then runs its own postprocessing once (velocity smoothing, force stop, acceleration, turn indicator hold, map transform).
++
++Differences from the TensorRT backends:
++
++- batch size 1 only (`load_model` refuses more); the server always runs 10 DPM-Solver steps (`dpm_solver_steps` is ignored with a
++  WARN); `model.type`, `model.precision` and `model.use_cuda_graph` are ignored. Only `diffusion_planner.param.json` is read from
++  `base_model_directory` (no ONNX files); its version must match the server's weights.
++- The three guidance services (`~/service/set_*_guidance_enabled`) answer `success = false`: the server has no guidance.
++- `~/debug/inference_time_ms` is the wall time of the whole call (npz encoding, round trip, decoding).
++- Server down or too slow: that cycle publishes no trajectory (as a failed TensorRT inference does) and `inference_status` reports
++  ERROR with the reason (`unreachable`, `down, next probe in N ms`, `timeout`, `draining`); it returns to OK with the first
++  successful cycle. The client never blocks longer than `request_timeout_ms`, probes `/health` with a 0.2 s to 2 s backoff, treats
++  the first request after an outage as a probation request and sends nothing for 200 ms after a timeout (the server may still be
++  busy). There is no TensorRT fallback and no hold-last-trajectory. The HTTP client is the `autoware_tt_client` package.
++
++Tests: `test/tt_backend_test.cpp` starts the Python fake server of `autoware_tt_client` (needs `python3`), no GPU and no chip.
++The postprocessing parity test compares the node's functions with the server's own columns: `test/data/tt_parity_synthetic.json`
++is made by `test/data/gen_tt_parity.py` from the server code (made-up poses); with `TTAW_FIXTURES` set it also runs on recorded
++responses (`<case>.inputs.npz`, `<case>.tt.response.json`, `<case>.default.response.json`).
++
+ ## Testing
+ 
+ Unit tests are provided and can be run with:
+diff --git a/planning/autoware_diffusion_planner/include/autoware/diffusion_planner/diffusion_planner_core.hpp b/planning/autoware_diffusion_planner/include/autoware/diffusion_planner/diffusion_planner_core.hpp
+index c7471e85e03adb3af10d862dfeee14f73df08587..e21fbf2125345f1ceaefd19dfc4a4de825c0d193 100644
+--- a/planning/autoware_diffusion_planner/include/autoware/diffusion_planner/diffusion_planner_core.hpp
++++ b/planning/autoware_diffusion_planner/include/autoware/diffusion_planner/diffusion_planner_core.hpp
+@@ -155,6 +155,8 @@ struct DiffusionPlannerParams
+   std::string args_path;
+   std::string plugins_path;
+   std::string backend;
++  std::string tt_server_url;  // model.backend "tt": http://host:port of the server
++  int tt_request_timeout_ms;  // model.backend "tt": deadline of one request [ms]
+   std::string trt_precision;
+   bool use_cuda_graph;
+   bool build_only;
+diff --git a/planning/autoware_diffusion_planner/include/autoware/diffusion_planner/inference/tt_inference.hpp b/planning/autoware_diffusion_planner/include/autoware/diffusion_planner/inference/tt_inference.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..899e4e69f8112c262017acb5c15909288350d03a
+--- /dev/null
++++ b/planning/autoware_diffusion_planner/include/autoware/diffusion_planner/inference/tt_inference.hpp
+@@ -0,0 +1,77 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef AUTOWARE__DIFFUSION_PLANNER__INFERENCE__TT_INFERENCE_HPP_
++#define AUTOWARE__DIFFUSION_PLANNER__INFERENCE__TT_INFERENCE_HPP_
++
++#include "autoware/diffusion_planner/inference/inference.hpp"
++#include "autoware/diffusion_planner/preprocessing/preprocessing_utils.hpp"
++
++#include <autoware/tt_client/client.hpp>
++
++#include <memory>
++#include <string>
++
++namespace autoware::diffusion_planner
++{
++
++struct TtInferenceConfig
++{
++  std::string server_url;      ///< http://host:port of the ttaw diffusion-planner server
++  int request_timeout_ms{80};  ///< deadline of one infer() call (lookup, probe and request)
++};
++
++/**
++ * @class TtInference
++ * @brief `model.backend: tt`: the 15 input tensors go to a Tenstorrent model server over HTTP and
++ *        the reply is turned back into the InferenceOutput the TensorRT backends produce. No CUDA
++ *        or TensorRT object is created.
++ *
++ * The server normalises the inputs itself, so the node must hand over the RAW tensors (the node
++ * skips normalize_input_data under tt; infer() refuses inputs that look normalised). The server is
++ * asked for the lossless poses (stopping_threshold 0, velocity_smoothing_window 1), so the node's
++ * own postprocessing runs once and unchanged. Server down or too slow: infer() returns an error and
++ * the node publishes nothing that cycle (the client probes with backoff and never blocks longer
++ * than request_timeout_ms). One calling thread only.
++ */
++class TtInference : public Inference
++{
++public:
++  /**
++   * @brief Does not contact the server: an unreachable server is an infer() error, not a
++   *        constructor error.
++   * @throws std::invalid_argument if server_url is not http(s)://... or request_timeout_ms <= 0.
++   */
++  explicit TtInference(const TtInferenceConfig & config);
++  ~TtInference() override;
++
++  /**
++   * @brief Send the raw input tensors, wait at most request_timeout_ms, assemble the output.
++   * @param input_data_map the 15 RAW (not normalised) tensors of batch size 1.
++   * @return poses of all agents as [1, 321, 80, 4] (x, y, cos, sin; denormalised, so
++   *         is_denormalized = true), the 5 raw turn indicator logits, inference_time_ms = wall
++   *         time of this call; or an error text.
++   */
++  InferenceResult infer(const preprocess::InputDataMap & input_data_map) override;
++
++  /// State of the HTTP client (Unknown, Up, Down, probation, last error).
++  tt_client::Status client_status() const { return client_->status(); }
++
++private:
++  std::unique_ptr<tt_client::Client> client_;
++};
++
++}  // namespace autoware::diffusion_planner
++
++#endif  // AUTOWARE__DIFFUSION_PLANNER__INFERENCE__TT_INFERENCE_HPP_
+diff --git a/planning/autoware_diffusion_planner/package.xml b/planning/autoware_diffusion_planner/package.xml
+index 8e16ce60a2d67d32a0241c07de7e0cbe2c1227ba..9ca8f62a95c01a7f901b1bf073d0ff7e828ffb0e 100644
+--- a/planning/autoware_diffusion_planner/package.xml
++++ b/planning/autoware_diffusion_planner/package.xml
+@@ -32,6 +32,7 @@
+   <depend>autoware_tensorrt_common</depend>
+   <depend>autoware_traffic_light_utils</depend>
+   <depend>autoware_trajectory</depend>
++  <depend>autoware_tt_client</depend>
+   <depend>autoware_utils</depend>
+   <depend>autoware_utils_diagnostics</depend>
+   <depend>autoware_utils_geometry</depend>
+diff --git a/planning/autoware_diffusion_planner/schema/diffusion_planner.schema.json b/planning/autoware_diffusion_planner/schema/diffusion_planner.schema.json
+index e8ec68bfeab2c512eb5633e4f0f01528ea256b4c..b95027a616dc2cb1ad5da739d762260b3c7daf8f 100644
+--- a/planning/autoware_diffusion_planner/schema/diffusion_planner.schema.json
++++ b/planning/autoware_diffusion_planner/schema/diffusion_planner.schema.json
+@@ -33,8 +33,8 @@
+             "backend": {
+               "type": "string",
+               "default": "tensorrt",
+-              "enum": ["tensorrt", "ort_cpu", "ort_cuda", "ort_tensorrt"],
+-              "description": "Inference backend. tensorrt uses the native TensorRT implementation; ort_cpu/ort_cuda/ort_tensorrt use ONNX Runtime with the corresponding execution provider."
++              "enum": ["tensorrt", "ort_cpu", "ort_cuda", "ort_tensorrt", "tt"],
++              "description": "Inference backend. tensorrt uses the native TensorRT implementation; ort_cpu/ort_cuda/ort_tensorrt use ONNX Runtime with the corresponding execution provider; tt sends the input tensors to a Tenstorrent model server (model.tt.server_url, model.tt.request_timeout_ms) and needs no GPU."
+             },
+             "precision": {
+               "type": "string",
+diff --git a/planning/autoware_diffusion_planner/src/diffusion_planner_core.cpp b/planning/autoware_diffusion_planner/src/diffusion_planner_core.cpp
+index 1c7fbb8d8b1e2132a61d40e3015cb7335eb8edb2..2af5032492877ade31a40123e8035405dbd6e737 100644
+--- a/planning/autoware_diffusion_planner/src/diffusion_planner_core.cpp
++++ b/planning/autoware_diffusion_planner/src/diffusion_planner_core.cpp
+@@ -22,6 +22,7 @@
+ #include "autoware/diffusion_planner/inference/guidance/stop_guidance.hpp"
+ #include "autoware/diffusion_planner/inference/multi_step_inference.hpp"
+ #include "autoware/diffusion_planner/inference/single_step_inference.hpp"
++#include "autoware/diffusion_planner/inference/tt_inference.hpp"
+ #include "autoware/diffusion_planner/postprocessing/postprocessing_utils.hpp"
+ #include "autoware/diffusion_planner/preprocessing/preprocessing_utils.hpp"
+ #include "autoware/diffusion_planner/utils/utils.hpp"
+@@ -30,6 +31,8 @@
+ #include "autoware/diffusion_planner/inference/onnxruntime_inference.hpp"
+ #endif
+ 
++#include <rclcpp/logging.hpp>
++
+ #include <autoware_internal_planning_msgs/msg/candidate_trajectory.hpp>
+ #include <autoware_internal_planning_msgs/msg/generator_info.hpp>
+ 
+@@ -163,6 +166,19 @@ void DiffusionPlannerCore::load_model()
+       onnxruntime_execution_provider_from_backend(params_.backend), params_.plugins_path,
+       params_.batch_size, params_.dpm_solver_steps, std::move(guidances));
+ #endif
++  } else if (params_.backend == "tt") {
++    if (params_.batch_size != 1) {
++      throw std::invalid_argument(
++        "model.backend 'tt' supports batch_size 1 only, got " + std::to_string(params_.batch_size));
++    }
++    if (params_.dpm_solver_steps != 10) {
++      RCLCPP_WARN(
++        rclcpp::get_logger("diffusion_planner"),
++        "model.backend 'tt': the server always runs 10 DPM-Solver steps, ignoring %d",
++        params_.dpm_solver_steps);
++    }
++    diffusion_planner_inference_ = std::make_unique<TtInference>(
++      TtInferenceConfig{params_.tt_server_url, params_.tt_request_timeout_ms});
+   } else {
+     if (params_.backend != "tensorrt") {
+       throw std::invalid_argument(
+diff --git a/planning/autoware_diffusion_planner/src/diffusion_planner_node.cpp b/planning/autoware_diffusion_planner/src/diffusion_planner_node.cpp
+index 9efe991cb97c44f47d69f4aef7dbc1f5c61f3416..3d72185c751797acd021cbd7fefbbc0961cc7b27 100644
+--- a/planning/autoware_diffusion_planner/src/diffusion_planner_node.cpp
++++ b/planning/autoware_diffusion_planner/src/diffusion_planner_node.cpp
+@@ -67,6 +67,20 @@ std::string compute_file_hash_hex(const std::string & path)
+   oss << std::hex << std::setw(sizeof(std::size_t) * 2) << std::setfill('0') << combined;
+   return oss.str();
+ }
++
++// The guidance modules live inside the DPM solver of the TensorRT backends; the tt server has none.
++bool reject_guidance_under_tt(
++  const std::string & backend, const rclcpp::Logger & logger,
++  const SetBool::Response::SharedPtr & response)
++{
++  if (backend != "tt") {
++    return false;
++  }
++  response->success = false;
++  response->message = "guidance is not supported with model.backend tt";
++  RCLCPP_WARN(logger, "%s", response->message.c_str());
++  return true;
++}
+ }  // namespace
+ 
+ DiffusionPlanner::DiffusionPlanner(const rclcpp::NodeOptions & options)
+@@ -187,6 +201,9 @@ void DiffusionPlanner::set_up_params()
+   params_.dpm_solver_steps =
+     this->declare_parameter<int>("model.multi_step_model.dpm_solver_steps", 10);
+   params_.backend = this->declare_parameter<std::string>("model.backend", "tensorrt");
++  params_.tt_server_url = this->declare_parameter<std::string>(
++    "model.tt.server_url", "http://tt-model-diffusion-planner-p150-default:20000");
++  params_.tt_request_timeout_ms = this->declare_parameter<int>("model.tt.request_timeout_ms", 80);
+   params_.trt_precision = this->declare_parameter<std::string>("model.precision", "fp32");
+   params_.use_cuda_graph = this->declare_parameter<bool>("model.use_cuda_graph", true);
+   params_.plugins_path = this->declare_parameter<std::string>("plugins_path", "");
+@@ -265,7 +282,11 @@ void DiffusionPlanner::load_model()
+   diagnostics_inference_->update_level_and_message(DiagnosticStatus::OK, "Model loaded");
+   diagnostics_inference_->publish(get_clock()->now());
+ 
+-  if (params_.model_type == "single_step") {
++  if (params_.backend == "tt") {
++    RCLCPP_INFO_STREAM(
++      get_logger(), "Backend tt: inference on the server " << params_.tt_server_url
++                                                           << " (no model files are read)");
++  } else if (params_.model_type == "single_step") {
+     RCLCPP_INFO_STREAM(
+       get_logger(), "Loaded single_step_model_path="
+                       << params_.single_step_model_path
+@@ -304,6 +325,8 @@ SetParametersResult DiffusionPlanner::on_parameter(
+     const auto previous_batch_size = params_.batch_size;
+     const auto previous_dpm_solver_steps = params_.dpm_solver_steps;
+     const auto previous_backend = params_.backend;
++    const auto previous_tt_server_url = params_.tt_server_url;
++    const auto previous_tt_request_timeout_ms = params_.tt_request_timeout_ms;
+     const auto previous_trt_precision = params_.trt_precision;
+     const auto previous_use_cuda_graph = params_.use_cuda_graph;
+     const auto previous_line_string_max_step_m = params_.line_string_max_step_m;
+@@ -326,6 +349,8 @@ SetParametersResult DiffusionPlanner::on_parameter(
+     update_param<int>(
+       parameters, "model.multi_step_model.dpm_solver_steps", temp_params.dpm_solver_steps);
+     update_param<std::string>(parameters, "model.backend", temp_params.backend);
++    update_param<std::string>(parameters, "model.tt.server_url", temp_params.tt_server_url);
++    update_param<int>(parameters, "model.tt.request_timeout_ms", temp_params.tt_request_timeout_ms);
+     update_param<std::string>(parameters, "model.precision", temp_params.trt_precision);
+     update_param<bool>(parameters, "model.use_cuda_graph", temp_params.use_cuda_graph);
+     update_param<bool>(parameters, "ignore_neighbors", temp_params.ignore_neighbors);
+@@ -380,7 +405,7 @@ SetParametersResult DiffusionPlanner::on_parameter(
+       result.reason = "model.precision must be either 'fp32' or 'fp16'";
+       return result;
+     }
+-    const bool valid_backend = temp_params.backend == "tensorrt"
++    const bool valid_backend = temp_params.backend == "tensorrt" || temp_params.backend == "tt"
+ #ifdef AUTOWARE_DIFFUSION_PLANNER_USE_ONNXRUNTIME
+                                || temp_params.backend == "ort_cpu" ||
+                                temp_params.backend == "ort_cuda" ||
+@@ -390,7 +415,7 @@ SetParametersResult DiffusionPlanner::on_parameter(
+     if (!valid_backend) {
+       SetParametersResult result;
+       result.successful = false;
+-      result.reason = "model.backend must be 'tensorrt'";
++      result.reason = "model.backend must be 'tensorrt' or 'tt'";
+ #ifdef AUTOWARE_DIFFUSION_PLANNER_USE_ONNXRUNTIME
+       result.reason += ", 'ort_cpu', 'ort_cuda', or 'ort_tensorrt'";
+ #else
+@@ -408,6 +433,10 @@ SetParametersResult DiffusionPlanner::on_parameter(
+     const bool batch_size_changed = temp_params.batch_size != previous_batch_size;
+     const bool dpm_solver_steps_changed = temp_params.dpm_solver_steps != previous_dpm_solver_steps;
+     const bool backend_changed = temp_params.backend != previous_backend;
++    const bool tt_config_changed =
++      temp_params.backend == "tt" &&
++      (temp_params.tt_server_url != previous_tt_server_url ||
++       temp_params.tt_request_timeout_ms != previous_tt_request_timeout_ms);
+     const bool trt_config_changed = temp_params.trt_precision != previous_trt_precision ||
+                                     temp_params.use_cuda_graph != previous_use_cuda_graph;
+     const bool line_string_max_step_changed =
+@@ -417,7 +446,7 @@ SetParametersResult DiffusionPlanner::on_parameter(
+ 
+     if (
+       model_paths_changed || batch_size_changed || dpm_solver_steps_changed || backend_changed ||
+-      trt_config_changed) {
++      trt_config_changed || tt_config_changed) {
+       try {
+         load_model();
+       } catch (const std::exception & e) {
+@@ -455,6 +484,9 @@ SetParametersResult DiffusionPlanner::on_parameter(
+ void DiffusionPlanner::on_set_start_guidance_enabled(
+   const SetBool::Request::SharedPtr request, const SetBool::Response::SharedPtr response)
+ {
++  if (reject_guidance_under_tt(params_.backend, get_logger(), response)) {
++    return;
++  }
+   core_->set_start_guidance_enabled(request->data);
+ 
+   response->success = true;
+@@ -464,6 +496,9 @@ void DiffusionPlanner::on_set_start_guidance_enabled(
+ void DiffusionPlanner::on_set_stop_guidance_enabled(
+   const SetBool::Request::SharedPtr request, const SetBool::Response::SharedPtr response)
+ {
++  if (reject_guidance_under_tt(params_.backend, get_logger(), response)) {
++    return;
++  }
+   core_->set_stop_guidance_enabled(request->data);
+ 
+   response->success = true;
+@@ -473,6 +508,9 @@ void DiffusionPlanner::on_set_stop_guidance_enabled(
+ void DiffusionPlanner::on_set_centerline_guidance_enabled(
+   const SetBool::Request::SharedPtr request, const SetBool::Response::SharedPtr response)
+ {
++  if (reject_guidance_under_tt(params_.backend, get_logger(), response)) {
++    return;
++  }
+   core_->set_centerline_guidance_enabled(request->data);
+ 
+   response->success = true;
+@@ -630,8 +668,10 @@ void DiffusionPlanner::on_timer()
+   diagnostics_inference_->add_key_value(
+     "valid_neighbor_count", core_->count_valid_elements(input_data_map, "neighbor_agents_past"));
+ 
+-  // normalization of data
+-  preprocess::normalize_input_data(input_data_map, core_->get_observation_normalization());
++  // normalization of data (the tt server normalizes the raw tensors itself)
++  if (params_.backend != "tt") {
++    preprocess::normalize_input_data(input_data_map, core_->get_observation_normalization());
++  }
+   if (!utils::check_input_map(input_data_map)) {
+     RCLCPP_WARN_THROTTLE(
+       get_logger(), *this->get_clock(), constants::LOG_THROTTLE_INTERVAL_MS,
+diff --git a/planning/autoware_diffusion_planner/src/inference/tt_inference.cpp b/planning/autoware_diffusion_planner/src/inference/tt_inference.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..76cd6245fc36b162b2f5baab8473f84a0db48d5b
+--- /dev/null
++++ b/planning/autoware_diffusion_planner/src/inference/tt_inference.cpp
+@@ -0,0 +1,283 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "autoware/diffusion_planner/inference/tt_inference.hpp"
++
++#include "autoware/diffusion_planner/dimensions.hpp"
++
++#include <autoware/tt_client/tt_client.hpp>
++#include <nlohmann/json.hpp>
++#include <rclcpp/logging.hpp>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace autoware::diffusion_planner
++{
++namespace
++{
++namespace tt = autoware::tt_client;
++
++struct TensorSpec
++{
++  const char * name;
++  std::vector<int64_t> shape;
++};
++
++template <size_t N>
++TensorSpec spec(const char * name, const std::array<int64_t, N> & shape)
++{
++  return {name, std::vector<int64_t>(shape.begin(), shape.end())};
++}
++
++// The 15 inputs of the server (ttaw INPUT_SCHEMA), batch size 1.
++const std::vector<TensorSpec> & input_specs()
++{
++  static const std::vector<TensorSpec> specs = {
++    spec("sampled_trajectories", SAMPLED_TRAJECTORIES_SHAPE),
++    spec("ego_agent_past", EGO_HISTORY_SHAPE),
++    spec("ego_current_state", EGO_CURRENT_STATE_SHAPE),
++    spec("neighbor_agents_past", NEIGHBOR_SHAPE),
++    spec("static_objects", STATIC_OBJECTS_SHAPE),
++    spec("lanes", LANES_SHAPE),
++    spec("lanes_speed_limit", LANES_SPEED_LIMIT_SHAPE),
++    spec("route_lanes", ROUTE_LANES_SHAPE),
++    spec("route_lanes_speed_limit", ROUTE_LANES_SPEED_LIMIT_SHAPE),
++    spec("polygons", POLYGONS_SHAPE),
++    spec("line_strings", LINE_STRINGS_SHAPE),
++    spec("goal_pose", GOAL_POSE_SHAPE),
++    spec("ego_shape", EGO_SHAPE_SHAPE),
++    spec("turn_indicators", TURN_INDICATORS_SHAPE),
++    spec("delay", DELAY_SHAPE)};
++  return specs;
++}
++
++constexpr int64_t SERVER_POSES_COLUMNS = 7;   // x, y, yaw, cos, sin, velocity, acceleration
++constexpr int64_t SERVER_AGENT_COLUMNS = 5;   // x, y, yaw, cos, sin
++constexpr int64_t SERVER_COS_COLUMN = 3;      // sin follows at +1
++
++const char * const REQUEST_HEAD = R"({"inputs":{"format":"npz","data":")";
++// output_format npz: lossless poses. stopping_threshold 0 and window 1 make them the raw network
++// poses, so the node's own postprocessing runs once (the server's stage is neutralised).
++const char * const REQUEST_TAIL =
++  R"("},"params":{"velocity_smoothing_window":1,"stopping_threshold":0.0},"output_format":"npz"})";
++
++void log_to_rclcpp(tt::LogLevel level, const std::string & message)
++{
++  const auto logger = rclcpp::get_logger("diffusion_planner.tt_client");
++  switch (level) {
++    case tt::LogLevel::Info:
++      RCLCPP_INFO(logger, "%s", message.c_str());
++      break;
++    case tt::LogLevel::Warn:
++      RCLCPP_WARN(logger, "%s", message.c_str());
++      break;
++    default:
++      RCLCPP_ERROR(logger, "%s", message.c_str());
++  }
++}
++
++std::string join(const std::vector<int64_t> & values)
++{
++  std::string text = "[";
++  for (size_t i = 0; i < values.size(); ++i) {
++    text += (i ? "," : "") + std::to_string(values[i]);
++  }
++  return text + "]";
++}
++
++// Rows of neighbor_agents_past with any non-zero value: the server's own rule (pipeline.py), which
++// decides which neighbours get a predicted path back.
++std::vector<int64_t> valid_neighbor_rows(const std::vector<float> & neighbors)
++{
++  const size_t row_size = static_cast<size_t>(NEIGHBOR_SHAPE[2] * NEIGHBOR_SHAPE[3]);
++  std::vector<int64_t> rows;
++  for (int64_t row = 0; row < MAX_NUM_NEIGHBORS; ++row) {
++    const auto begin = neighbors.begin() + static_cast<std::ptrdiff_t>(row * row_size);
++    if (std::any_of(begin, begin + static_cast<std::ptrdiff_t>(row_size), [](float v) {
++          return v != 0.0f;
++        })) {
++      rows.push_back(row);
++    }
++  }
++  return rows;
++}
++
++// Checks the 15 tensors (all present, sizes of batch 1, RAW values) and returns views of them.
++tl::expected<std::vector<tt::NamedF32>, std::string> collect_inputs(
++  const preprocess::InputDataMap & input_data_map)
++{
++  std::vector<tt::NamedF32> arrays;
++  for (const auto & s : input_specs()) {
++    const auto it = input_data_map.find(s.name);
++    if (it == input_data_map.end()) {
++      return tl::unexpected("missing input tensor '" + std::string(s.name) + "'");
++    }
++    const int64_t expected = tt::element_count(s.shape);
++    if (static_cast<int64_t>(it->second.size()) != expected) {
++      return tl::unexpected(
++        "input tensor '" + std::string(s.name) + "' has " + std::to_string(it->second.size()) +
++        " values, expected " + std::to_string(expected) + " (the tt backend needs batch size 1)");
++    }
++    arrays.push_back({s.name, s.shape, it->second.data()});
++  }
++  // In the ego frame the raw ego_current_state starts with 0, 0, 1, 0; the observation normaliser
++  // would turn x into (0 - 10) / 20 = -0.5. The server normalises again, so a double normalisation
++  // would be silent (HTTP 200, a plausible plan).
++  const auto & ego = input_data_map.at("ego_current_state");
++  constexpr std::array<float, 4> raw_ego_pose = {0.0f, 0.0f, 1.0f, 0.0f};
++  for (size_t i = 0; i < raw_ego_pose.size(); ++i) {
++    // written as !(<=) so that a NaN is refused as well
++    if (!(std::abs(ego[i] - raw_ego_pose[i]) <= 1e-4f)) {
++      return tl::unexpected(
++        "ego_current_state[" + std::to_string(i) + "] = " + std::to_string(ego[i]) + ", expected " +
++        std::to_string(raw_ego_pose[i]) +
++        ": the input looks normalised or is not finite, model.backend tt needs the raw tensors");
++    }
++  }
++  return arrays;
++}
++
++// Reply -> InferenceOutput. Throws nlohmann::json::exception for a reply of the wrong shape.
++tl::expected<InferenceOutput, std::string> parse_reply(
++  const nlohmann::json & reply, const std::vector<int64_t> & local_rows)
++{
++  if (reply.value("frame_id", std::string()) != "base_link") {
++    return tl::unexpected(std::string("reply frame_id is not base_link"));
++  }
++  const auto & meta = reply.at("meta");
++  if (meta.at("force_stop").get<bool>()) {
++    return tl::unexpected(
++      std::string("the server force-stopped the plan although stopping_threshold is 0"));
++  }
++  const auto rows = meta.at("predicted_agent_rows").get<std::vector<int64_t>>();
++  if (rows != local_rows) {
++    return tl::unexpected(
++      "predicted_agent_rows " + join(rows) + " differ from the valid neighbour rows of the input " +
++      join(local_rows));
++  }
++  const auto poses = tt::decode_array(reply.at("arrays").at("poses"));
++  if (!poses) {
++    return tl::unexpected("poses: " + tt::describe(poses.error()));
++  }
++  const auto agents = tt::decode_array(reply.at("predicted_agents"));
++  if (!agents) {
++    return tl::unexpected("predicted_agents: " + tt::describe(agents.error()));
++  }
++  const auto logits = reply.at("turn_indicator").at("logits").get<std::vector<float>>();
++  const auto n = static_cast<int64_t>(rows.size());
++  if (
++    poses->shape != std::vector<int64_t>{OUTPUT_T, SERVER_POSES_COLUMNS} ||
++    agents->shape != std::vector<int64_t>{n, OUTPUT_T, SERVER_AGENT_COLUMNS} ||
++    static_cast<int64_t>(logits.size()) != TURN_INDICATOR_OUTPUT_DIM) {
++    return tl::unexpected(
++      "unexpected reply shapes: poses " + join(poses->shape) + ", predicted_agents " +
++      join(agents->shape) + ", " + std::to_string(logits.size()) + " logits");
++  }
++
++  // [1, 321, 80, 4] x, y, cos, sin: ego is agent 0, neighbour k sits at agent rows[k] + 1.
++  std::vector<float> predictions(static_cast<size_t>(MAX_NUM_AGENTS * OUTPUT_T * POSE_DIM), 0.0f);
++  bool finite = true;
++  const auto place = [&](int64_t agent, const float * source, int64_t columns) {
++    for (int64_t t = 0; t < OUTPUT_T; ++t) {
++      const float * p = source + t * columns;
++      float * out = &predictions[static_cast<size_t>((agent * OUTPUT_T + t) * POSE_DIM)];
++      const float values[POSE_DIM] = {p[0], p[1], p[SERVER_COS_COLUMN], p[SERVER_COS_COLUMN + 1]};
++      for (int64_t d = 0; d < POSE_DIM; ++d) {
++        out[d] = values[d];
++        finite = finite && std::isfinite(values[d]);
++      }
++    }
++  };
++  place(0, poses->data.data(), SERVER_POSES_COLUMNS);
++  for (int64_t k = 0; k < n; ++k) {
++    place(
++      rows[static_cast<size_t>(k)] + 1, agents->data.data() + k * OUTPUT_T * SERVER_AGENT_COLUMNS,
++      SERVER_AGENT_COLUMNS);
++  }
++  if (!finite) {
++    return tl::unexpected(std::string("the reply holds non-finite poses"));
++  }
++  // an out-of-range JSON number (1e39) becomes inf as a float; the turn indicator manager would act on it
++  if (!std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); })) {
++    return tl::unexpected(std::string("the reply holds non-finite turn indicator logits"));
++  }
++
++  InferenceOutput output;
++  output.outputs = std::make_pair(std::move(predictions), logits);
++  output.is_denormalized = true;
++  return output;
++}
++}  // namespace
++
++TtInference::TtInference(const TtInferenceConfig & config)
++{
++  if (config.server_url.rfind("http://", 0) != 0 && config.server_url.rfind("https://", 0) != 0) {
++    throw std::invalid_argument(
++      "model.tt.server_url must start with http:// or https:// (got '" + config.server_url + "')");
++  }
++  if (config.request_timeout_ms <= 0) {
++    throw std::invalid_argument(
++      "model.tt.request_timeout_ms must be positive (got " +
++      std::to_string(config.request_timeout_ms) + ")");
++  }
++  tt::ClientConfig client_config;
++  client_config.base_url = config.server_url;
++  client_config.request_timeout_ms = config.request_timeout_ms;
++  client_ = std::make_unique<tt::Client>(client_config, log_to_rclcpp);
++}
++
++TtInference::~TtInference() = default;
++
++InferenceResult TtInference::infer(const preprocess::InputDataMap & input_data_map)
++{
++  const auto start = std::chrono::steady_clock::now();
++  const auto arrays = collect_inputs(input_data_map);
++  if (!arrays) {
++    return tl::unexpected("tt: " + arrays.error());
++  }
++
++  // The body is built by concatenation: the 1.75 MB of base64 never goes through a JSON object.
++  const std::string npz = tt::npz_stored(*arrays);
++  std::string body = REQUEST_HEAD;
++  body.reserve(npz.size() / 3 * 4 + 256);
++  tt::base64_encode_append(body, npz.data(), npz.size());
++  body += REQUEST_TAIL;
++
++  const auto reply = client_->predict(body);
++  if (!reply) {
++    return tl::unexpected("tt: " + tt::describe(reply.error()));
++  }
++  try {
++    auto output =
++      parse_reply(*reply, valid_neighbor_rows(input_data_map.at("neighbor_agents_past")));
++    if (!output) {
++      return tl::unexpected("tt: " + output.error());
++    }
++    output->inference_time_ms =
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    return *output;
++  } catch (const nlohmann::json::exception & e) {
++    return tl::unexpected(std::string("tt: malformed reply: ") + e.what());
++  }
++}
++
++}  // namespace autoware::diffusion_planner
+diff --git a/planning/autoware_diffusion_planner/test/data/gen_tt_parity.py b/planning/autoware_diffusion_planner/test/data/gen_tt_parity.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5e18b716d1323910f0267b225d603eb06dbe3f8
+--- /dev/null
++++ b/planning/autoware_diffusion_planner/test/data/gen_tt_parity.py
+@@ -0,0 +1,161 @@
++#!/usr/bin/env python3
++# Copyright 2026 tt-autoware contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Writes the fixtures of the postprocessing parity test (test/tt_backend_test.cpp, TtParityTest).
++
++The parity question: the tt backend asks the server for the raw ego poses (velocity_smoothing_window 1,
++stopping_threshold 0) and the NODE computes velocity, acceleration and force stop with its own
++`create_ego_trajectory`. The server has the same postprocessing (host/postprocess.py, a port of the node's).
++For synthetic raw poses this script runs the SERVER's function twice: with the tt parameters (what the reply
++`arrays.poses` holds) and with the node defaults (window 8, threshold 0.3: what a default request returns).
++The test feeds the first through TtInference + the node functions and compares with the second.
++
++    gen_tt_parity.py --server-code DIR [--out FILE] [--fixture-dir DIR]
++
++  --server-code  directory that contains the package `tt_diffusion_planner` (the server code extract)
++  --out          the committed fixture (default: tt_parity_synthetic.json next to this script)
++  --fixture-dir  also write the layout that $TTAW_FIXTURES expects, from the same synthetic poses:
++                 <case>.inputs.npz, <case>.tt.response.json, <case>.default.response.json
++Needs numpy. All values are made up (no recorded data).
++"""
++import argparse
++import base64
++import io
++import json
++import os
++import sys
++
++import numpy as np
++
++DT = 0.1
++N = 80
++
++
++def case_poses(name):
++    """Raw network output of one made-up plan: [80, 4] float32 = x, y, cos, sin (cos/sin NOT unit length,
++    like the network's), and the ego speed vx for ego_current_state."""
++    t = np.arange(1, N + 1) * DT
++    if name == "cruise_curve":
++        speed, vx = 8.0 + 0.5 * t, 8.0
++        yaw = 0.3 * (1.0 - np.exp(-t / 3.0))
++    elif name == "braking_to_stop":      # smoothed speed crosses 0.3 m/s: the force stop must fire
++        speed, vx = np.maximum(0.0, 6.0 - 1.5 * t) + 0.002 * np.sin(40 * t), 6.0
++        yaw = 0.02 * t
++    elif name == "creep_force_stop_off":  # crosses 0.3 m/s too, but the ego does not move: force stop disabled
++        speed, vx = 0.5 - 0.4 * (t / t[-1]), 0.0
++        yaw = np.zeros(N)
++    else:
++        raise ValueError(name)
++    x = np.cumsum(speed * np.cos(yaw) * DT)
++    y = np.cumsum(speed * np.sin(yaw) * DT)
++    norm = 1.0 + 0.08 * np.sin(2 * t)
++    return np.stack([x, y, norm * np.cos(yaw), norm * np.sin(yaw)], axis=1).astype(np.float32), vx
++
++
++CASES = ("cruise_curve", "braking_to_stop", "creep_force_stop_off")
++
++
++def encode(arr, key):
++    buf = io.BytesIO()
++    np.savez(buf, **{key: arr})
++    return {"format": "npz", "key": key, "dtype": str(arr.dtype), "shape": list(arr.shape),
++            "data": base64.b64encode(buf.getvalue()).decode("ascii")}
++
++
++def reply(columns, logits):
++    cols = np.asarray(columns, np.float32)
++    return {"model": "diffusion-planner-p150", "frame_id": "base_link",
++            "meta": {"predicted_agent_columns": ["x", "y", "yaw", "cos", "sin"], "predicted_agent_rows": [],
++                     "force_stop": False, "time_from_start_s": [round(0.1 * (i + 1), 3) for i in range(N)],
++                     "valid_counts": {}},
++            "timing_ms": {"total": 26.6}, "num_poses": N,
++            "columns": ["x", "y", "yaw", "cos", "sin", "velocity", "acceleration"],
++            "trajectory": [[round(float(v), 4) for v in row] for row in cols],
++            "turn_indicator": {"command": 1, "command_name": "DISABLE", "keep_selected": True, "held": False,
++                               "logits": [float(v) for v in logits], "probabilities": [0.0, 0.0, 0.0, 0.0, 1.0]},
++            "predicted_agents": encode(np.zeros((0, N, 5), np.float32), "predicted_agents"),
++            "arrays": {"poses": encode(cols, "poses")}}
++
++
++def synthetic_inputs(vx):
++    """The 15 raw tensors of a scene with no neighbours (batch 1), values made up."""
++    shapes = {"sampled_trajectories": (1, 321, 81, 4), "ego_agent_past": (1, 31, 4), "ego_current_state": (1, 10),
++              "neighbor_agents_past": (1, 320, 31, 11), "static_objects": (1, 5, 10), "lanes": (1, 140, 20, 33),
++              "lanes_speed_limit": (1, 140, 1), "route_lanes": (1, 25, 20, 33), "route_lanes_speed_limit": (1, 25, 1),
++              "polygons": (1, 10, 40, 3), "line_strings": (1, 60, 20, 4), "goal_pose": (1, 4), "ego_shape": (1, 3),
++              "turn_indicators": (1, 31), "delay": (1, 1)}
++    out = {k: np.zeros(s, np.float32) for k, s in shapes.items()}
++    out["ego_current_state"][0] = [0, 0, 1, 0, vx, 0, 0, 0, 0, 0]
++    out["goal_pose"][0] = [50, 0, 1, 0]
++    out["ego_shape"][0] = [2.75, 4.8, 1.9]
++    out["turn_indicators"][:] = 1
++    return out
++
++
++def dump(cases):
++    """JSON with one pose row per line (reviewable diffs, honest line counts)."""
++    about = ("made-up raw poses; columns computed by the ttaw server's trajectory_from_poses (host/postprocess.py) "
++             "with the tt parameters (window 1, threshold 0) and with the node defaults (window 8, threshold 0.3). "
++             "Generated by gen_tt_parity.py.")
++    lines = ["{", '  "about": %s,' % json.dumps(about),
++             '  "columns": ["x", "y", "yaw", "cos", "sin", "velocity", "acceleration"],', '  "cases": [']
++    for ci, c in enumerate(cases):
++        lines.append("    {")
++        for key in ("name", "vx", "enable_force_stop", "force_stop_with_defaults"):
++            lines.append('      "%s": %s,' % (key, json.dumps(c[key])))
++        for key in ("tt_columns", "default_columns"):
++            lines.append('      "%s": [' % key)
++            lines += ["        %s%s" % (json.dumps(r), "," if i + 1 < len(c[key]) else "") for i, r in enumerate(c[key])]
++            lines.append("      ]%s" % ("," if key == "tt_columns" else ""))
++        lines.append("    }%s" % ("," if ci + 1 < len(cases) else ""))
++    return "\n".join(lines + ["  ]", "}"]) + "\n"
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--server-code", required=True)
++    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "tt_parity_synthetic.json"))
++    ap.add_argument("--fixture-dir")
++    args = ap.parse_args()
++    sys.path.insert(0, args.server_code)
++    from tt_diffusion_planner.host.postprocess import trajectory_from_poses  # the server's own implementation
++
++    cases, logits = [], [-15.9, -5.1, -5.2, -0.76, 5.5]
++    for name in CASES:
++        raw, vx = case_poses(name)
++        enable = vx > np.finfo(np.float64).eps
++        tt = trajectory_from_poses(raw, (0.0, 0.0, 0.0), velocity_smoothing_window=1, enable_force_stop=enable,
++                                   stopping_threshold=0.0)
++        default = trajectory_from_poses(raw, (0.0, 0.0, 0.0), velocity_smoothing_window=8, enable_force_stop=enable,
++                                        stopping_threshold=0.3)
++        assert not tt.force_stop
++        cases.append({"name": name, "vx": float(vx), "enable_force_stop": bool(enable),
++                      "force_stop_with_defaults": bool(default.force_stop),
++                      "tt_columns": [[float(v) for v in r] for r in tt.as_columns()],
++                      "default_columns": [[float(v) for v in r] for r in default.as_columns()]})
++        if args.fixture_dir:
++            os.makedirs(args.fixture_dir, exist_ok=True)
++            np.savez(os.path.join(args.fixture_dir, name + ".inputs.npz"), **synthetic_inputs(vx))
++            for tag, traj in (("tt", tt), ("default", default)):
++                with open(os.path.join(args.fixture_dir, "%s.%s.response.json" % (name, tag)), "w") as f:
++                    json.dump(reply(traj.as_columns(), logits), f)
++    assert any(c["force_stop_with_defaults"] for c in cases), "no case triggers the force stop"
++    with open(args.out, "w") as f:
++        f.write(dump(cases))
++    print("wrote %s (%d cases, force stop with defaults: %s)" % (
++        args.out, len(cases), [c["name"] for c in cases if c["force_stop_with_defaults"]]))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/planning/autoware_diffusion_planner/test/data/tt_parity_synthetic.json b/planning/autoware_diffusion_planner/test/data/tt_parity_synthetic.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..efa0a5f078e814c019ad897409abd6e1451912fc
+--- /dev/null
++++ b/planning/autoware_diffusion_planner/test/data/tt_parity_synthetic.json
+@@ -0,0 +1,516 @@
++{
++  "about": "made-up raw poses; columns computed by the ttaw server's trajectory_from_poses (host/postprocess.py) with the tt parameters (window 1, threshold 0) and with the node defaults (window 8, threshold 0.3). Generated by gen_tt_parity.py.",
++  "columns": ["x", "y", "yaw", "cos", "sin", "velocity", "acceleration"],
++  "cases": [
++    {
++      "name": "cruise_curve",
++      "vx": 8.0,
++      "enable_force_stop": true,
++      "force_stop_with_defaults": false,
++      "tt_columns": [
++        [0.804961085319519, 0.007917184382677078, 0.009912711568176746, 1.015844464302063, 0.009991324506700039, 8.050000190734863, 0.5000019073486328],
++        [1.614809513092041, 0.023588009178638458, 0.019644668325781822, 1.0309604406356812, 0.01994941383600235, 8.100000381469727, 0.5000019073486328],
++        [2.4294774532318115, 0.046852100640535355, 0.029179370030760765, 1.0447454452514648, 0.029834309592843056, 8.15000057220459, 0.49999237060546875],
++        [3.2489025592803955, 0.07755228877067566, 0.03849269449710846, 1.0566471815109253, 0.0395878329873085, 8.199999809265137, 0.4999828338623047],
++        [4.073027610778809, 0.11553462594747543, 0.04755544289946556, 1.0661859512329102, 0.04913845658302307, 8.249998092651367, 0.5000209808349609],
++        [4.901800632476807, 0.1606484353542328, 0.05633578822016716, 1.072974681854248, 0.0584067776799202, 8.300000190734863, 0.49999237060546875],
++        [5.73517370223999, 0.21274623274803162, 0.06480155885219574, 1.0767340660095215, 0.0673113614320755, 8.34999942779541, 0.5000019073486328],
++        [6.573103427886963, 0.27168381214141846, 0.07292232662439346, 1.0773042440414429, 0.07577451318502426, 8.399999618530273, 0.5000400543212891],
++        [7.415550708770752, 0.3373202085494995, 0.0806712806224823, 1.0746510028839111, 0.08372779190540314, 8.450003623962402, 0.49994468688964844],
++        [8.262478828430176, 0.40951764583587646, 0.08802694082260132, 1.0688670873641968, 0.09111686795949936, 8.499998092651367, 0.5000400543212891],
++        [9.113856315612793, 0.4881414771080017, 0.09497466683387756, 1.0601686239242554, 0.09790551662445068, 8.550002098083496, 0.49994468688964844],
++        [9.969653129577637, 0.5730603337287903, 0.10150805115699768, 1.0488859415054321, 0.10407859086990356, 8.599996566772461, 0.5000782012939453],
++        [10.82984447479248, 0.6641457676887512, 0.10763008147478104, 1.0354511737823486, 0.10964374989271164, 8.650004386901855, 0.4999256134033203],
++        [11.694405555725098, 0.7612726092338562, 0.11335404217243195, 1.0203802585601807, 0.11463190615177155, 8.699996948242188, 0.5000019073486328],
++        [12.563316345214844, 0.8643186688423157, 0.11870414763689041, 1.004252314567566, 0.11909641325473785, 8.74999713897705, 0.5001068115234375],
++        [13.436559677124023, 0.9731645584106445, 0.12371553480625153, 0.9876869916915894, 0.12311094254255295, 8.800007820129395, 0.4998970031738281],
++        [14.314117431640625, 1.0876941680908203, 0.12843379378318787, 0.9713195562362671, 0.12676632404327393, 8.849997520446777, 0.49996376037597656],
++        [15.195976257324219, 1.207793951034546, 0.13291369378566742, 0.9557754397392273, 0.13016635179519653, 8.899993896484375, 0.5000209808349609],
++        [16.082124710083008, 1.3333532810211182, 0.13721704483032227, 0.9416459202766418, 0.1334228664636612, 8.949995994567871, 0.5000782012939453],
++        [16.972553253173828, 1.4642646312713623, 0.14140984416007996, 0.9294642806053162, 0.13665041327476501, 9.000003814697266, 0.49999237060546875],
++        [17.867252349853516, 1.600422739982605, 0.1455586701631546, 0.9196850657463074, 0.13996060192584991, 9.050003051757812, 0.4999256134033203],
++        [18.76621437072754, 1.7417253255844116, 0.14972656965255737, 0.9126660823822021, 0.1434565633535385, 9.099995613098145, 0.5000972747802734],
++        [19.669435501098633, 1.8880726099014282, 0.1539689600467682, 0.9086544513702393, 0.14722773432731628, 9.150005340576172, 0.4999542236328125],
++        [20.5769100189209, 2.039367437362671, 0.1583298146724701, 0.9077771306037903, 0.15134529769420624, 9.200000762939453, 0.5000686645507812],
++        [21.488636016845703, 2.1955151557922363, 0.1628386676311493, 0.9100359082221985, 0.15585839748382568, 9.250007629394531, 0.49988746643066406],
++        [22.40460968017578, 2.3564236164093018, 0.1675085574388504, 0.915307879447937, 0.16079138219356537, 9.299996376037598, 0.4999732971191406],
++        [23.324831008911133, 2.522002935409546, 0.17233556509017944, 0.9233505725860596, 0.16614225506782532, 9.349993705749512, 0.5001544952392578],
++        [24.24930191040039, 2.6921656131744385, 0.17729933559894562, 0.9338116645812988, 0.1718822568655014, 9.400009155273438, 0.4998970031738281],
++        [25.178020477294922, 2.8668267726898193, 0.18236508965492249, 0.9462433457374573, 0.17795689404010773, 9.44999885559082, 0.4999065399169922],
++        [26.11098861694336, 3.045903205871582, 0.18748627603054047, 0.9601203799247742, 0.18428798019886017, 9.49998950958252, 0.5002307891845703],
++        [27.0482120513916, 3.2293145656585693, 0.19260786473751068, 0.9748610258102417, 0.1907770335674286, 9.550012588500977, 0.4997539520263672],
++        [27.989688873291016, 3.4169819355010986, 0.1976698338985443, 0.9898503422737122, 0.19730956852436066, 9.599987983703613, 0.5001354217529297],
++        [28.935426712036133, 3.6088290214538574, 0.20261028409004211, 1.004464864730835, 0.20376011729240417, 9.650001525878906, 0.5001068115234375],
++        [29.88542938232422, 3.804781198501587, 0.20736859738826752, 1.0180970430374146, 0.20999804139137268, 9.70001220703125, 0.49983978271484375],
++        [30.839698791503906, 4.004766464233398, 0.2118876874446869, 1.030179738998413, 0.21589338779449463, 9.749996185302734, 0.5000686645507812],
++        [31.798242568969727, 4.208713531494141, 0.21611608564853668, 1.0402088165283203, 0.22132307291030884, 9.800003051757812, 0.49973487854003906],
++        [32.76106262207031, 4.4165544509887695, 0.2200094610452652, 1.0477626323699951, 0.22617663443088531, 9.849976539611816, 0.5004596710205078],
++        [33.728172302246094, 4.628222465515137, 0.22353172302246094, 1.0525192022323608, 0.23036156594753265, 9.900022506713867, 0.49965858459472656],
++        [34.69956970214844, 4.84365177154541, 0.22665594518184662, 1.0542685985565186, 0.23380790650844574, 9.94998836517334, 0.5001640319824219],
++        [35.67526626586914, 5.062779903411865, 0.22936515510082245, 1.0529210567474365, 0.23647189140319824, 10.000004768371582, 0.4998779296875],
++        [36.65526580810547, 5.285545349121094, 0.2316528856754303, 1.048511028289795, 0.23833853006362915, 10.049992561340332, 0.5003070831298828],
++        [37.63957977294922, 5.511887550354004, 0.23352374136447906, 1.0411949157714844, 0.2394227683544159, 10.10002326965332, 0.4996490478515625],
++        [38.62820816040039, 5.741749286651611, 0.23499400913715363, 1.0312447547912598, 0.2397695779800415, 10.149988174438477, 0.5000209808349609],
++        [39.62116241455078, 5.975072860717773, 0.23609189689159393, 1.019038200378418, 0.2394525557756424, 10.199990272521973, 0.5000591278076172],
++        [40.61845016479492, 6.211803436279297, 0.23685778677463531, 1.0050420761108398, 0.23857131600379944, 10.249996185302734, 0.5000782012939453],
++        [41.620079040527344, 6.451887607574463, 0.23734402656555176, 0.9897948503494263, 0.23724773526191711, 10.300004005432129, 0.5000782012939453],
++        [42.62605667114258, 6.695272922515869, 0.23761416971683502, 0.9738843441009521, 0.23562109470367432, 10.350011825561523, 0.4997062683105469],
++        [43.63638687133789, 6.941908836364746, 0.23774166405200958, 0.9579247832298279, 0.2338426113128662, 10.399982452392578, 0.5004501342773438],
++        [44.651084899902344, 7.191746234893799, 0.23780757188796997, 0.9425321221351624, 0.23206913471221924, 10.450027465820312, 0.4996776580810547],
++        [45.67015075683594, 7.444736003875732, 0.23789744079113007, 0.9282997846603394, 0.23045670986175537, 10.499995231628418, 0.5000591278076172],
++        [46.69359588623047, 7.700832366943359, 0.2380974441766739, 0.9157747030258179, 0.22915412485599518, 10.55000114440918, 0.49968719482421875],
++        [47.7214241027832, 7.95999002456665, 0.23848970234394073, 0.9054359793663025, 0.22829653322696686, 10.599969863891602, 0.5003929138183594],
++        [48.7536506652832, 8.222164154052734, 0.2391473948955536, 0.8976757526397705, 0.22799977660179138, 10.650009155273438, 0.5000114440917969],
++        [49.790279388427734, 8.487311363220215, 0.24012991786003113, 0.8927834630012512, 0.2283553183078766, 10.700010299682617, 0.500030517578125],
++        [50.83131790161133, 8.755391120910645, 0.2414788454771042, 0.8909348845481873, 0.2294263243675232, 10.75001335144043, 0.49963951110839844],
++        [51.87677001953125, 9.026361465454102, 0.24321481585502625, 0.8921847939491272, 0.23124472796916962, 10.79997730255127, 0.5003833770751953],
++        [52.92665100097656, 9.300183296203613, 0.24533621966838837, 0.896465003490448, 0.2338097095489502, 10.850015640258789, 0.4996681213378906],
++        [53.980960845947266, 9.576818466186523, 0.24781930446624756, 0.9035873413085938, 0.23708747327327728, 10.899982452392578, 0.5004310607910156],
++        [55.03971481323242, 9.856229782104492, 0.2506200969219208, 0.9132509231567383, 0.24101240932941437, 10.95002555847168, 0.4996967315673828],
++        [56.10291290283203, 10.13838005065918, 0.25367772579193115, 0.9250544905662537, 0.24548962712287903, 10.999995231628418, 0.5000972747802734],
++        [57.17056655883789, 10.423233985900879, 0.2569184899330139, 0.9385122060775757, 0.2503986656665802, 11.050004959106445, 0.4997730255126953],
++        [58.242679595947266, 10.7107572555542, 0.26026058197021484, 0.9530730843544006, 0.25559836626052856, 11.099982261657715, 0.50018310546875],
++        [59.31926345825195, 11.000916481018066, 0.26361873745918274, 0.968143105506897, 0.2609325647354126, 11.15000057220459, 0.49988746643066406],
++        [60.40032196044922, 11.293679237365723, 0.26690828800201416, 0.9831086993217468, 0.2662365138530731, 11.199989318847656, 0.5003166198730469],
++        [61.48586654663086, 11.589014053344727, 0.27004894614219666, 0.9973611235618591, 0.2713436484336853, 11.250020980834961, 0.49963951110839844],
++        [62.575897216796875, 11.886889457702637, 0.2729673683643341, 1.0103209018707275, 0.2760924696922302, 11.2999849319458, 0.5000782012939453],
++        [63.67042541503906, 12.187274932861328, 0.2755993604660034, 1.0214605331420898, 0.2803332507610321, 11.349992752075195, 0.4998779296875],
++        [64.76945495605469, 12.490143775939941, 0.27789124846458435, 1.0303258895874023, 0.28393444418907166, 11.399980545043945, 0.5006504058837891],
++        [65.87300109863281, 12.795465469360352, 0.279800683259964, 1.0365537405014038, 0.2867880165576935, 11.450045585632324, 0.4993247985839844],
++        [66.9810562133789, 13.1032133102417, 0.28129732608795166, 1.039886474609375, 0.2888142764568329, 11.499978065490723, 0.50018310546875],
++        [68.09363555908203, 13.413360595703125, 0.2823632061481476, 1.0401822328567505, 0.28996530175209045, 11.549996376037598, 0.5003070831298828],
++        [69.21074676513672, 13.72588062286377, 0.28299272060394287, 1.037420630455017, 0.29022708535194397, 11.600027084350586, 0.4997539520263672],
++        [70.33238983154297, 14.040749549865723, 0.28319311141967773, 1.0317028760910034, 0.2896203100681305, 11.650002479553223, 0.4998588562011719],
++        [71.45857238769531, 14.357940673828125, 0.28298452496528625, 1.0232486724853516, 0.28819987177848816, 11.69998836517334, 0.5000877380371094],
++        [72.58930206298828, 14.6774320602417, 0.2824002504348755, 1.012386441230774, 0.28605279326438904, 11.74999713897705, 0.5002212524414062],
++        [73.7245864868164, 14.999198913574219, 0.2814864218235016, 0.9995408654212952, 0.28329482674598694, 11.800019264221191, 0.499725341796875],
++        [74.86442565917969, 15.323220252990723, 0.28030192852020264, 0.9852157235145569, 0.28006601333618164, 11.849991798400879, 0.49988746643066406],
++        [76.00882720947266, 15.6494722366333, 0.278917521238327, 0.9699735641479492, 0.27652508020401, 11.899980545043945, 0.5001258850097656],
++        [77.15779876708984, 15.977934837341309, 0.2774142920970917, 0.9544137120246887, 0.27284321188926697, 11.949993133544922, 0.5003738403320312],
++        [78.31134796142578, 16.3085880279541, 0.27588146924972534, 0.93914794921875, 0.2691970467567444, 12.000030517578125, 0.0]
++      ],
++      "default_columns": [
++        [0.804961085319519, 0.007917184382677078, 0.009912711568176746, 1.015844464302063, 0.009991324506700039, 8.22499942779541, 0.5000114440917969],
++        [1.614809513092041, 0.023588009178638458, 0.019644668325781822, 1.0309604406356812, 0.01994941383600235, 8.27500057220459, 0.49999237060546875],
++        [2.4294774532318115, 0.046852100640535355, 0.029179370030760765, 1.0447454452514648, 0.029834309592843056, 8.324999809265137, 0.5000019073486328],
++        [3.2489025592803955, 0.07755228877067566, 0.03849269449710846, 1.0566471815109253, 0.0395878329873085, 8.375, 0.49999237060546875],
++        [4.073027610778809, 0.11553462594747543, 0.04755544289946556, 1.0661859512329102, 0.04913845658302307, 8.424999237060547, 0.5000114440917969],
++        [4.901800632476807, 0.1606484353542328, 0.05633578822016716, 1.072974681854248, 0.0584067776799202, 8.475000381469727, 0.49999237060546875],
++        [5.73517370223999, 0.21274623274803162, 0.06480155885219574, 1.0767340660095215, 0.0673113614320755, 8.524999618530273, 0.5000019073486328],
++        [6.573103427886963, 0.27168381214141846, 0.07292232662439346, 1.0773042440414429, 0.07577451318502426, 8.574999809265137, 0.5000114440917969],
++        [7.415550708770752, 0.3373202085494995, 0.0806712806224823, 1.0746510028839111, 0.08372779190540314, 8.625000953674316, 0.49999237060546875],
++        [8.262478828430176, 0.40951764583587646, 0.08802694082260132, 1.0688670873641968, 0.09111686795949936, 8.675000190734863, 0.49999237060546875],
++        [9.113856315612793, 0.4881414771080017, 0.09497466683387756, 1.0601686239242554, 0.09790551662445068, 8.72499942779541, 0.49999237060546875],
++        [9.969653129577637, 0.5730603337287903, 0.10150805115699768, 1.0488859415054321, 0.10407859086990356, 8.774998664855957, 0.5000114440917969],
++        [10.82984447479248, 0.6641457676887512, 0.10763008147478104, 1.0354511737823486, 0.10964374989271164, 8.824999809265137, 0.5000019073486328],
++        [11.694405555725098, 0.7612726092338562, 0.11335404217243195, 1.0203802585601807, 0.11463190615177155, 8.875, 0.49999237060546875],
++        [12.563316345214844, 0.8643186688423157, 0.11870414763689041, 1.004252314567566, 0.11909641325473785, 8.924999237060547, 0.5000114440917969],
++        [13.436559677124023, 0.9731645584106445, 0.12371553480625153, 0.9876869916915894, 0.12311094254255295, 8.975000381469727, 0.49999237060546875],
++        [14.314117431640625, 1.0876941680908203, 0.12843379378318787, 0.9713195562362671, 0.12676632404327393, 9.024999618530273, 0.5000114440917969],
++        [15.195976257324219, 1.207793951034546, 0.13291369378566742, 0.9557754397392273, 0.13016635179519653, 9.075000762939453, 0.5000019073486328],
++        [16.082124710083008, 1.3333532810211182, 0.13721704483032227, 0.9416459202766418, 0.1334228664636612, 9.125000953674316, 0.5000019073486328],
++        [16.972553253173828, 1.4642646312713623, 0.14140984416007996, 0.9294642806053162, 0.13665041327476501, 9.17500114440918, 0.5000019073486328],
++        [17.867252349853516, 1.600422739982605, 0.1455586701631546, 0.9196850657463074, 0.13996060192584991, 9.225001335144043, 0.49999237060546875],
++        [18.76621437072754, 1.7417253255844116, 0.14972656965255737, 0.9126660823822021, 0.1434565633535385, 9.27500057220459, 0.49999237060546875],
++        [19.669435501098633, 1.8880726099014282, 0.1539689600467682, 0.9086544513702393, 0.14722773432731628, 9.324999809265137, 0.5000114440917969],
++        [20.5769100189209, 2.039367437362671, 0.1583298146724701, 0.9077771306037903, 0.15134529769420624, 9.375000953674316, 0.4999828338623047],
++        [21.488636016845703, 2.1955151557922363, 0.1628386676311493, 0.9100359082221985, 0.15585839748382568, 9.424999237060547, 0.49999237060546875],
++        [22.40460968017578, 2.3564236164093018, 0.1675085574388504, 0.915307879447937, 0.16079138219356537, 9.474998474121094, 0.5000209808349609],
++        [23.324831008911133, 2.522002935409546, 0.17233556509017944, 0.9233505725860596, 0.16614225506782532, 9.52500057220459, 0.5000019073486328],
++        [24.24930191040039, 2.6921656131744385, 0.17729933559894562, 0.9338116645812988, 0.1718822568655014, 9.575000762939453, 0.49999237060546875],
++        [25.178020477294922, 2.8668267726898193, 0.18236508965492249, 0.9462433457374573, 0.17795689404010773, 9.625, 0.4999732971191406],
++        [26.11098861694336, 3.045903205871582, 0.18748627603054047, 0.9601203799247742, 0.18428798019886017, 9.674997329711914, 0.5000400543212891],
++        [27.0482120513916, 3.2293145656585693, 0.19260786473751068, 0.9748610258102417, 0.1907770335674286, 9.725001335144043, 0.4999732971191406],
++        [27.989688873291016, 3.4169819355010986, 0.1976698338985443, 0.9898503422737122, 0.19730956852436066, 9.774998664855957, 0.5000209808349609],
++        [28.935426712036133, 3.6088290214538574, 0.20261028409004211, 1.004464864730835, 0.20376011729240417, 9.825000762939453, 0.49999237060546875],
++        [29.88542938232422, 3.804781198501587, 0.20736859738826752, 1.0180970430374146, 0.20999804139137268, 9.875, 0.5000114440917969],
++        [30.839698791503906, 4.004766464233398, 0.2118876874446869, 1.030179738998413, 0.21589338779449463, 9.92500114440918, 0.49999237060546875],
++        [31.798242568969727, 4.208713531494141, 0.21611608564853668, 1.0402088165283203, 0.22132307291030884, 9.975000381469727, 0.4999828338623047],
++        [32.76106262207031, 4.4165544509887695, 0.2200094610452652, 1.0477626323699951, 0.22617663443088531, 10.024998664855957, 0.5000209808349609],
++        [33.728172302246094, 4.628222465515137, 0.22353172302246094, 1.0525192022323608, 0.23036156594753265, 10.075000762939453, 0.4999732971191406],
++        [34.69956970214844, 4.84365177154541, 0.22665594518184662, 1.0542685985565186, 0.23380790650844574, 10.124998092651367, 0.500030517578125],
++        [35.67526626586914, 5.062779903411865, 0.22936515510082245, 1.0529210567474365, 0.23647189140319824, 10.17500114440918, 0.4999732971191406],
++        [36.65526580810547, 5.285545349121094, 0.2316528856754303, 1.048511028289795, 0.23833853006362915, 10.224998474121094, 0.5000495910644531],
++        [37.63957977294922, 5.511887550354004, 0.23352374136447906, 1.0411949157714844, 0.2394227683544159, 10.275003433227539, 0.49996376037597656],
++        [38.62820816040039, 5.741749286651611, 0.23499400913715363, 1.0312447547912598, 0.2397695779800415, 10.324999809265137, 0.5000114440917969],
++        [39.62116241455078, 5.975072860717773, 0.23609189689159393, 1.019038200378418, 0.2394525557756424, 10.375000953674316, 0.4999732971191406],
++        [40.61845016479492, 6.211803436279297, 0.23685778677463531, 1.0050420761108398, 0.23857131600379944, 10.42499828338623, 0.5000209808349609],
++        [41.620079040527344, 6.451887607574463, 0.23734402656555176, 0.9897948503494263, 0.23724773526191711, 10.475000381469727, 0.5000019073486328],
++        [42.62605667114258, 6.695272922515869, 0.23761416971683502, 0.9738843441009521, 0.23562109470367432, 10.52500057220459, 0.5000019073486328],
++        [43.63638687133789, 6.941908836364746, 0.23774166405200958, 0.9579247832298279, 0.2338426113128662, 10.575000762939453, 0.49999237060546875],
++        [44.651084899902344, 7.191746234893799, 0.23780757188796997, 0.9425321221351624, 0.23206913471221924, 10.625, 0.49999237060546875],
++        [45.67015075683594, 7.444736003875732, 0.23789744079113007, 0.9282997846603394, 0.23045670986175537, 10.674999237060547, 0.4999828338623047],
++        [46.69359588623047, 7.700832366943359, 0.2380974441766739, 0.9157747030258179, 0.22915412485599518, 10.724997520446777, 0.500030517578125],
++        [47.7214241027832, 7.95999002456665, 0.23848970234394073, 0.9054359793663025, 0.22829653322696686, 10.77500057220459, 0.500030517578125],
++        [48.7536506652832, 8.222164154052734, 0.2391473948955536, 0.8976757526397705, 0.22799977660179138, 10.825003623962402, 0.49999237060546875],
++        [49.790279388427734, 8.487311363220215, 0.24012991786003113, 0.8927834630012512, 0.2283553183078766, 10.87500286102295, 0.49996376037597656],
++        [50.83131790161133, 8.755391120910645, 0.2414788454771042, 0.8909348845481873, 0.2294263243675232, 10.924999237060547, 0.49999237060546875],
++        [51.87677001953125, 9.026361465454102, 0.24321481585502625, 0.8921847939491272, 0.23124472796916962, 10.974998474121094, 0.5000114440917969],
++        [52.92665100097656, 9.300183296203613, 0.24533621966838837, 0.896465003490448, 0.2338097095489502, 11.024999618530273, 0.5000019073486328],
++        [53.980960845947266, 9.576818466186523, 0.24781930446624756, 0.9035873413085938, 0.23708747327327728, 11.074999809265137, 0.5000019073486328],
++        [55.03971481323242, 9.856229782104492, 0.2506200969219208, 0.9132509231567383, 0.24101240932941437, 11.125, 0.49996376037597656],
++        [56.10291290283203, 10.13838005065918, 0.25367772579193115, 0.9250544905662537, 0.24548962712287903, 11.174996376037598, 0.4999828338623047],
++        [57.17056655883789, 10.423233985900879, 0.2569184899330139, 0.9385122060775757, 0.2503986656665802, 11.224994659423828, 0.5000495910644531],
++        [58.242679595947266, 10.7107572555542, 0.26026058197021484, 0.9530730843544006, 0.25559836626052856, 11.274999618530273, 0.49999237060546875],
++        [59.31926345825195, 11.000916481018066, 0.26361873745918274, 0.968143105506897, 0.2609325647354126, 11.32499885559082, 0.49999237060546875],
++        [60.40032196044922, 11.293679237365723, 0.26690828800201416, 0.9831086993217468, 0.2662365138530731, 11.374998092651367, 0.5000495910644531],
++        [61.48586654663086, 11.589014053344727, 0.27004894614219666, 0.9973611235618591, 0.2713436484336853, 11.425003051757812, 0.4999828338623047],
++        [62.575897216796875, 11.886889457702637, 0.2729673683643341, 1.0103209018707275, 0.2760924696922302, 11.475001335144043, 0.5000019073486328],
++        [63.67042541503906, 12.187274932861328, 0.2755993604660034, 1.0214605331420898, 0.2803332507610321, 11.525001525878906, 0.5000019073486328],
++        [64.76945495605469, 12.490143775939941, 0.27789124846458435, 1.0303258895874023, 0.28393444418907166, 11.57500171661377, 0.5000495910644531],
++        [65.87300109863281, 12.795465469360352, 0.279800683259964, 1.0365537405014038, 0.2867880165576935, 11.625006675720215, 0.4999351501464844],
++        [66.9810562133789, 13.1032133102417, 0.28129732608795166, 1.039886474609375, 0.2888142764568329, 11.675000190734863, 0.5000019073486328],
++        [68.09363555908203, 13.413360595703125, 0.2823632061481476, 1.0401822328567505, 0.28996530175209045, 11.725000381469727, 0.49999237060546875],
++        [69.21074676513672, 13.72588062286377, 0.28299272060394287, 1.037420630455017, 0.29022708535194397, 11.774999618530273, 0.5000114440917969],
++        [70.33238983154297, 14.040749549865723, 0.28319311141967773, 1.0317028760910034, 0.2896203100681305, 11.825000762939453, 0.0],
++        [71.45857238769531, 14.357940673828125, 0.28298452496528625, 1.0232486724853516, 0.28819987177848816, 11.825000762939453, 0.0],
++        [72.58930206298828, 14.6774320602417, 0.2824002504348755, 1.012386441230774, 0.28605279326438904, 11.825000762939453, 0.0],
++        [73.7245864868164, 14.999198913574219, 0.2814864218235016, 0.9995408654212952, 0.28329482674598694, 11.825000762939453, 0.0],
++        [74.86442565917969, 15.323220252990723, 0.28030192852020264, 0.9852157235145569, 0.28006601333618164, 11.825000762939453, 0.0],
++        [76.00882720947266, 15.6494722366333, 0.278917521238327, 0.9699735641479492, 0.27652508020401, 11.825000762939453, 0.0],
++        [77.15779876708984, 15.977934837341309, 0.2774142920970917, 0.9544137120246887, 0.27284321188926697, 11.825000762939453, 0.0],
++        [78.31134796142578, 16.3085880279541, 0.27588146924972534, 0.93914794921875, 0.2691970467567444, 11.825000762939453, 0.0]
++      ]
++    },
++    {
++      "name": "braking_to_stop",
++      "vx": 6.0,
++      "enable_force_stop": true,
++      "force_stop_with_defaults": true,
++      "tt_columns": [
++        [0.5848474502563477, 0.0011696964502334595, 0.0020157680846750736, 1.0158915519714355, 0.0020317856688052416, 5.848486423492432, -1.4650774002075195],
++        [1.1550407409667969, 0.0034504819195717573, 0.0040613510645926, 1.0311452150344849, 0.004124602768570185, 5.70197868347168, -1.5305137634277344],
++        [1.709923505783081, 0.0067798178642988205, 0.006132521666586399, 1.0451525449752808, 0.006270990706980228, 5.548927307128906, -1.4950370788574219],
++        [2.2498486042022705, 0.011099311523139477, 0.008223151788115501, 1.0573546886444092, 0.008459017612040043, 5.399423599243164, -1.475982666015625],
++        [2.7750048637390137, 0.01635104976594448, 0.010325630195438862, 1.0672643184661865, 0.010672998614609241, 5.251825332641602, -1.5363502502441406],
++        [3.284787178039551, 0.022468728944659233, 0.012431303970515728, 1.0744857788085938, 0.012894447892904282, 5.0981903076171875, -1.4764928817749023],
++        [3.7797927856445312, 0.029399260878562927, 0.01453093346208334, 1.0787302255630493, 0.01510321069508791, 4.950541019439697, -1.4943981170654297],
++        [4.259841442108154, 0.03708069771528244, 0.01661514677107334, 1.0798276662826538, 0.01727871783077717, 4.801101207733154, -1.5308380126953125],
++        [4.724567890167236, 0.04544667527079582, 0.018674900755286217, 1.0777331590652466, 0.019401293247938156, 4.648017406463623, -1.4652776718139648],
++        [5.17462682723999, 0.05444905534386635, 0.020701931789517403, 1.0725291967391968, 0.02145344577729702, 4.501489639282227, -1.5145301818847656],
++        [5.609525203704834, 0.0640183612704277, 0.02268921583890915, 1.0644220113754272, 0.023421064019203186, 4.35003662109375, -1.5157318115234375],
++        [6.029250621795654, 0.07409370690584183, 0.02463141642510891, 1.053733468055725, 0.025294460356235504, 4.198463439941406, -1.4649105072021484],
++        [6.4343109130859375, 0.0846276506781578, 0.02652531862258911, 1.0408881902694702, 0.02706919237971306, 4.051972389221191, -1.530156135559082],
++        [6.824053764343262, 0.09554330259561539, 0.028370248153805733, 1.026396632194519, 0.02874661609530449, 3.898956775665283, -1.4956331253051758],
++        [7.198824405670166, 0.10678979009389877, 0.030168406665325165, 1.0108345746994019, 0.03033413738012314, 3.7493934631347656, -1.475529670715332],
++        [7.558824062347412, 0.11831370741128922, 0.031925100833177567, 0.9948204755783081, 0.031845126301050186, 3.6018404960632324, -1.536405086517334],
++        [7.903444766998291, 0.13003534078598022, 0.033648841083049774, 0.9789905548095703, 0.03329851105809212, 3.448199987411499, -1.476881504058838],
++        [8.233282089233398, 0.14191460609436035, 0.0353512167930603, 0.963973343372345, 0.03471804037690163, 3.3005118370056152, -1.4938569068908691],
++        [8.54816722869873, 0.15388602018356323, 0.03704652935266495, 0.9503647685050964, 0.03613125532865524, 3.1511261463165283, -1.5311312675476074],
++        [8.847728729248047, 0.1658748835325241, 0.03875114768743515, 0.9387043118476868, 0.03756821155548096, 2.9980130195617676, -1.4653944969177246],
++        [9.132624626159668, 0.17784751951694489, 0.04048263654112816, 0.9294535517692566, 0.039060018956661224, 2.851473569869995, -1.5140199661254883],
++        [9.40237045288086, 0.18972399830818176, 0.04225862771272659, 0.9229776859283447, 0.04063724726438522, 2.7000715732574463, -1.5163755416870117],
++        [9.656944274902344, 0.201442688703537, 0.044095590710639954, 0.919530987739563, 0.04232828691601753, 2.548434019088745, -1.4646124839782715],
++        [9.896864891052246, 0.21296770870685577, 0.046007607132196426, 0.9192468523979187, 0.04415776580572128, 2.401972770690918, -1.5299201011657715],
++        [10.121481895446777, 0.22420795261859894, 0.04800523817539215, 0.9221321940422058, 0.04614507034420967, 2.248980760574341, -1.4962363243103027],
++        [10.331133842468262, 0.23511968553066254, 0.05009467154741287, 0.9280674457550049, 0.04830305278301239, 2.0993571281433105, -1.4749741554260254],
++        [10.52603530883789, 0.24565458297729492, 0.05227717012166977, 0.9368113279342651, 0.05063704028725624, 1.951859712600708, -1.5364396572113037],
++        [10.705574989318848, 0.2557193636894226, 0.0545489527285099, 0.948010265827179, 0.05314413830637932, 1.7982157468795776, -1.4773917198181152],
++        [10.870345115661621, 0.26528674364089966, 0.05690140277147293, 0.9612128138542175, 0.05581294000148773, 1.6504765748977661, -1.493145227432251],
++        [11.020191192626953, 0.2742882966995239, 0.05932161957025528, 0.9758875370025635, 0.05862361565232277, 1.501162052154541, -1.5315687656402588],
++        [11.154732704162598, 0.28264060616493225, 0.06179318577051163, 0.9914442300796509, 0.06154842674732208, 1.3480051755905151, -1.465669870376587],
++        [11.274630546569824, 0.2903245687484741, 0.06429708003997803, 1.0072575807571411, 0.06455264240503311, 1.2014381885528564, -1.5133082866668701],
++        [11.379412651062012, 0.29725024104118347, 0.06681264191865921, 1.0226918458938599, 0.06759583950042725, 1.0501073598861694, -1.5168207883834839],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.898425281047821, -1.4647120237350464],
++        [11.544058799743652, 0.30861422419548035, 0.07179319113492966, 1.0499812364578247, 0.07361897081136703, 0.7519540786743164, -1.5293467044830322],
++        [11.603805541992188, 0.3129234313964844, 0.07421638816595078, 1.0607380867004395, 0.0765053853392601, 0.5990194082260132, -1.4969632625579834],
++        [11.648614883422852, 0.3162453770637512, 0.07656903564929962, 1.0689631700515747, 0.07924798130989075, 0.4493230879306793, -1.4745304584503174],
++        [11.678714752197266, 0.3185373544692993, 0.0788341611623764, 1.0743234157562256, 0.08180614560842514, 0.30187004804611206, -1.5363794565200806],
++        [11.693492889404297, 0.3196924328804016, 0.08099731802940369, 1.0766000747680664, 0.08414552360773087, 0.148232102394104, -1.4779202938079834],
++        [11.693536758422852, 0.31969591975212097, 0.083047054708004, 1.0756971836090088, 0.08623983711004257, 0.00044007375254295766, 0.007559958845376968],
++        [11.693655967712402, 0.31970566511154175, 0.08497536182403564, 1.0716454982757568, 0.08807241171598434, 0.0011960696429014206, 0.008041094988584518],
++        [11.693456649780273, 0.31968894600868225, 0.0867781713604927, 1.064600944519043, 0.0896374061703682, 0.0020001791417598724, -0.00583487655967474],
++        [11.693597793579102, 0.3197011351585388, 0.08845574408769608, 1.0548388957977295, 0.0909404531121254, 0.001416691462509334, -0.012731194496154785],
++        [11.693612098693848, 0.3197023570537567, 0.09001313894987106, 1.0427428483963013, 0.09199897199869156, 0.00014357204781845212, 0.014555558562278748],
++        [11.693452835083008, 0.31968796253204346, 0.09146054834127426, 1.0287888050079346, 0.09284179657697678, 0.0015991278924047947, 0.0035462272353470325],
++        [11.693647384643555, 0.31970590353012085, 0.09281355887651443, 1.0135267972946167, 0.09350842982530594, 0.001953750615939498, -0.009959222748875618],
++        [11.693552017211914, 0.31969699263572693, 0.09409312903881073, 0.9975585341453552, 0.0940476655960083, 0.0009578283061273396, -0.0024881702847778797],
++        [11.6934814453125, 0.31969016790390015, 0.09532536566257477, 0.9815136194229126, 0.0945158377289772, 0.0007090112776495516, 0.011692131869494915],
++        [11.693668365478516, 0.31970855593681335, 0.09654086083173752, 0.9660241603851318, 0.09497460722923279, 0.0018782244296744466, -0.0013380299787968397],
++        [11.69349479675293, 0.31969112157821655, 0.09777364879846573, 0.9516999125480652, 0.09548849612474442, 0.0017444214317947626, -0.013417723588645458],
++        [11.693534851074219, 0.31969523429870605, 0.09905972331762314, 0.9391035437583923, 0.096122145652771, 0.00040264910785481334, 0.008151221089065075],
++        [11.693655967712402, 0.3197079002857208, 0.10043509304523468, 0.9287285804748535, 0.09693751484155655, 0.0012177712051197886, 0.007770933210849762],
++        [11.69345760345459, 0.31968677043914795, 0.10193367302417755, 0.9209795594215393, 0.09799111634492874, 0.001994864549487829, -0.006039352156221867],
++        [11.693595886230469, 0.31970176100730896, 0.10358500480651855, 0.916155993938446, 0.09933134913444519, 0.0013909293338656425, -0.012086986564099789],
++        [11.69361400604248, 0.31970369815826416, 0.10541209578514099, 0.914440393447876, 0.10099612176418304, 0.0001822306658141315, 0.01439632661640644],
++        [11.693452835083008, 0.31968557834625244, 0.10742969810962677, 0.9158911108970642, 0.10301089286804199, 0.0016218633390963078, 0.0031720916740596294],
++        [11.693645477294922, 0.3197076916694641, 0.10964310169219971, 0.920440137386322, 0.10538710653781891, 0.0019390725065022707, -0.010173838585615158],
++        [11.693553924560547, 0.3196970522403717, 0.1120477095246315, 0.9278956651687622, 0.10812129080295563, 0.0009216886828653514, -0.001821506884880364],
++        [11.693480491638184, 0.3196882903575897, 0.11462925374507904, 0.9379498958587646, 0.1111946552991867, 0.000739537994377315, 0.011528042145073414],
++        [11.693668365478516, 0.31971094012260437, 0.117364801466465, 0.9501914978027344, 0.11457346379756927, 0.0018923422321677208, -0.0016288191545754671],
++        [11.693496704101562, 0.31968989968299866, 0.120224229991436, 0.9641218781471252, 0.11820993572473526, 0.001729460316710174, -0.013642067089676857],
++        [11.693532943725586, 0.319694459438324, 0.12317206710577011, 0.9791752099990845, 0.12204388529062271, 0.00036525356699712574, 0.008843943476676941],
++        [11.693656921386719, 0.3197101354598999, 0.12616945803165436, 0.9947410225868225, 0.1260048896074295, 0.0012496479321271181, 0.007503314409404993],
++        [11.693458557128906, 0.31968462467193604, 0.129176065325737, 1.0101884603500366, 0.13001495599746704, 0.0019999793730676174, -0.006342403590679169],
++        [11.693593978881836, 0.3197023272514343, 0.1321517825126648, 1.0248916149139404, 0.13399158418178558, 0.001365739037282765, -0.011540686711668968],
++        [11.693614959716797, 0.31970512866973877, 0.13505826890468597, 1.0382544994354248, 0.13785116374492645, 0.0002116703544743359, 0.014338376000523567],
++        [11.693451881408691, 0.31968316435813904, 0.13786004483699799, 1.0497344732284546, 0.1415124386548996, 0.0016455079894512892, 0.0029872427694499493],
++        [11.693644523620605, 0.3197094202041626, 0.14052553474903107, 1.0588644742965698, 0.14490003883838654, 0.001944232266396284, -0.010489378124475479],
++        [11.69355583190918, 0.31969720125198364, 0.14302769303321838, 1.065271019935608, 0.1479477733373642, 0.0008952944772318006, -0.001247232430614531],
++        [11.693479537963867, 0.3196863830089569, 0.14534468948841095, 1.068689227104187, 0.15060171484947205, 0.0007705712341703475, 0.011273437179625034],
++        [11.6936674118042, 0.319713294506073, 0.14746034145355225, 1.068973422050476, 0.15282279253005981, 0.0018979149172082543, -0.0019214197527617216],
++        [11.693498611450195, 0.31968873739242554, 0.14936459064483643, 1.0661029815673828, 0.15458881855010986, 0.0017057729419320822, -0.013778607361018658],
++        [11.693531036376953, 0.3196936249732971, 0.15105397999286652, 1.0601826906204224, 0.15589593350887299, 0.00032791224657557905, 0.009542956948280334],
++        [11.693657875061035, 0.31971240043640137, 0.15253207087516785, 1.051438808441162, 0.15675915777683258, 0.0012822079006582499, 0.007238304242491722],
++        [11.693459510803223, 0.3196825087070465, 0.15380996465682983, 1.0402098894119263, 0.15721236169338226, 0.002006038324907422, -0.006649847142398357],
++        [11.693592071533203, 0.31970280408859253, 0.1549064666032791, 1.0269334316253662, 0.1573072373867035, 0.0013410536339506507, -0.010902262292802334],
++        [11.69361686706543, 0.31970658898353577, 0.15584850311279297, 1.0121278762817383, 0.15711168944835663, 0.0002508274046704173, 0.014191396534442902],
++        [11.693451881408691, 0.31968075037002563, 0.15667085349559784, 0.9963722825050354, 0.15670734643936157, 0.0016699670813977718, 0.0026135961525142193],
++        [11.693642616271973, 0.3197110891342163, 0.15741579234600067, 0.9802829623222351, 0.1561865657567978, 0.0019313266966491938, -0.01071651466190815],
++        [11.693557739257812, 0.31969743967056274, 0.15813197195529938, 0.964489221572876, 0.15564875304698944, 0.0008596752304583788, 0.0]
++      ],
++      "default_columns": [
++        [0.5848474502563477, 0.0011696964502334595, 0.0020157680846750736, 1.0158915519714355, 0.0020317856688052416, 5.325059413909912, -1.5005874633789062],
++        [1.1550407409667969, 0.0034504819195717573, 0.0040613510645926, 1.0311452150344849, 0.004124602768570185, 5.1750006675720215, -1.5006113052368164],
++        [1.709923505783081, 0.0067798178642988205, 0.006132521666586399, 1.0451525449752808, 0.006270990706980228, 5.02493953704834, -1.4986133575439453],
++        [2.2498486042022705, 0.011099311523139477, 0.008223151788115501, 1.0573546886444092, 0.008459017612040043, 4.875078201293945, -1.5012025833129883],
++        [2.7750048637390137, 0.01635104976594448, 0.010325630195438862, 1.0672643184661865, 0.010672998614609241, 4.7249579429626465, -1.4998149871826172],
++        [3.284787178039551, 0.022468728944659233, 0.012431303970515728, 1.0744857788085938, 0.012894447892904282, 4.574976444244385, -1.4990425109863281],
++        [3.7797927856445312, 0.029399260878562927, 0.01453093346208334, 1.0787302255630493, 0.01510321069508791, 4.425072193145752, -1.5014314651489258],
++        [4.259841442108154, 0.03708069771528244, 0.01661514677107334, 1.0798276662826538, 0.01727871783077717, 4.274929046630859, -1.4990758895874023],
++        [4.724567890167236, 0.04544667527079582, 0.018674900755286217, 1.0777331590652466, 0.019401293247938156, 4.125021457672119, -1.49977445602417],
++        [5.17462682723999, 0.05444905534386635, 0.020701931789517403, 1.0725291967391968, 0.02145344577729702, 3.975044012069702, -1.5012216567993164],
++        [5.609525203704834, 0.0640183612704277, 0.02268921583890915, 1.0644220113754272, 0.023421064019203186, 3.8249218463897705, -1.4986371994018555],
++        [6.029250621795654, 0.07409370690584183, 0.02463141642510891, 1.053733468055725, 0.025294460356235504, 3.675058126449585, -1.500563621520996],
++        [6.4343109130859375, 0.0846276506781578, 0.02652531862258911, 1.0408881902694702, 0.02706919237971306, 3.5250017642974854, -1.5006232261657715],
++        [6.824053764343262, 0.09554330259561539, 0.028370248153805733, 1.026396632194519, 0.02874661609530449, 3.374939441680908, -1.4986062049865723],
++        [7.198824405670166, 0.10678979009389877, 0.030168406665325165, 1.0108345746994019, 0.03033413738012314, 3.225078821182251, -1.5012001991271973],
++        [7.558824062347412, 0.11831370741128922, 0.031925100833177567, 0.9948204755783081, 0.031845126301050186, 3.0749588012695312, -1.4998340606689453],
++        [7.903444766998291, 0.13003534078598022, 0.033648841083049774, 0.9789905548095703, 0.03329851105809212, 2.9249753952026367, -1.4990234375],
++        [8.233282089233398, 0.14191460609436035, 0.0353512167930603, 0.963973343372345, 0.03471804037690163, 2.7750730514526367, -1.5014433860778809],
++        [8.54816722869873, 0.15388602018356323, 0.03704652935266495, 0.9503647685050964, 0.03613125532865524, 2.6249287128448486, -1.4990830421447754],
++        [8.847728729248047, 0.1658748835325241, 0.03875114768743515, 0.9387043118476868, 0.03756821155548096, 2.475020408630371, -1.4997482299804688],
++        [9.132624626159668, 0.17784751951694489, 0.04048263654112816, 0.9294535517692566, 0.039060018956661224, 2.325045585632324, -1.5012454986572266],
++        [9.40237045288086, 0.18972399830818176, 0.04225862771272659, 0.9229776859283447, 0.04063724726438522, 2.1749210357666016, -1.4986371994018555],
++        [9.656944274902344, 0.201442688703537, 0.044095590710639954, 0.919530987739563, 0.04232828691601753, 2.025057315826416, -1.5005362033843994],
++        [9.896864891052246, 0.21296770870685577, 0.046007607132196426, 0.9192468523979187, 0.04415776580572128, 1.875003695487976, -1.5006673336029053],
++        [10.121481895446777, 0.22420795261859894, 0.04800523817539215, 0.9221321940422058, 0.04614507034420967, 1.7249369621276855, -1.4985918998718262],
++        [10.331133842468262, 0.23511968553066254, 0.05009467154741287, 0.9280674457550049, 0.04830305278301239, 1.575077772140503, -1.5011656284332275],
++        [10.52603530883789, 0.24565458297729492, 0.05227717012166977, 0.9368113279342651, 0.05063704028725624, 1.4249612092971802, -1.4998817443847656],
++        [10.705574989318848, 0.2557193636894226, 0.0545489527285099, 0.948010265827179, 0.05314413830637932, 1.2749730348587036, -1.4989948272705078],
++        [10.870345115661621, 0.26528674364089966, 0.05690140277147293, 0.9612128138542175, 0.05581294000148773, 1.1250735521316528, -1.5014421939849854],
++        [11.020191192626953, 0.2742882966995239, 0.05932161957025528, 0.9758875370025635, 0.05862361565232277, 0.9749293327331543, -1.499115228652954],
++        [11.154732704162598, 0.28264060616493225, 0.06179318577051163, 0.9914442300796509, 0.06154842674732208, 0.8250178098678589, -1.49971604347229],
++        [11.274630546569824, 0.2903245687484741, 0.06429708003997803, 1.0072575807571411, 0.06455264240503311, 0.6750462055206299, -1.5012478828430176],
++        [11.379412651062012, 0.29725024104118347, 0.06681264191865921, 1.0226918458938599, 0.06759583950042725, 0.5249214172363281, -1.3111388683319092],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.3938075304031372, -3.938075304031372],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0],
++        [11.469047546386719, 0.30335479974746704, 0.06931845098733902, 1.0371266603469849, 0.07063351571559906, 0.0, 0.0]
++      ]
++    },
++    {
++      "name": "creep_force_stop_off",
++      "vx": 0.0,
++      "enable_force_stop": false,
++      "force_stop_with_defaults": false,
++      "tt_columns": [
++        [0.0494999997317791, 0.0, 0.0, 1.015893578529358, 0.0, 0.4950000047683716, -0.05000025033950806],
++        [0.09849999845027924, 0.0, 0.0, 1.0311534404754639, 0.0, 0.4899999797344208, -0.0499996542930603],
++        [0.1469999998807907, 0.0, 0.0, 1.0451713800430298, 0.0, 0.48500001430511475, -0.05000084638595581],
++        [0.19499999284744263, 0.0, 0.0, 1.0573885440826416, 0.0, 0.47999992966651917, -0.04999786615371704],
++        [0.24250000715255737, 0.0, 0.0, 1.0673177242279053, 0.0, 0.47500014305114746, -0.050002336502075195],
++        [0.28949999809265137, 0.0, 0.0, 1.0745631456375122, 0.0, 0.46999990940093994, -0.049999356269836426],
++        [0.335999995470047, 0.0, 0.0, 1.0788359642028809, 0.0, 0.4649999737739563, -0.049999356269836426],
++        [0.38199999928474426, 0.0, 0.0, 1.0799658298492432, 0.0, 0.46000003814697266, -0.049999356269836426],
++        [0.42750000953674316, 0.0, 0.0, 1.0779078006744385, 0.0, 0.455000102519989, -0.050002336502075195],
++        [0.4724999964237213, 0.0, 0.0, 1.0727437734603882, 0.0, 0.4499998688697815, -0.049996376037597656],
++        [0.5170000195503235, 0.0, 0.0, 1.064679741859436, 0.0, 0.44500023126602173, -0.050005316734313965],
++        [0.5609999895095825, 0.0, 0.0, 1.054037094116211, 0.0, 0.43999969959259033, -0.049996376037597656],
++        [0.6044999957084656, 0.0, 0.0, 1.0412400960922241, 0.0, 0.43500006198883057, -0.050002336502075195],
++        [0.6474999785423279, 0.0, 0.0, 1.0267990827560425, 0.0, 0.42999982833862305, -0.049996376037597656],
++        [0.6899999976158142, 0.0, 0.0, 1.0112895965576172, 0.0, 0.4250001907348633, -0.050002336502075195],
++        [0.7319999933242798, 0.0, 0.0, 0.9953300952911377, 0.0, 0.41999995708465576, -0.049996376037597656],
++        [0.7735000252723694, 0.0, 0.0, 0.9795567393302917, 0.0, 0.415000319480896, -0.050008296966552734],
++        [0.8144999742507935, 0.0, 0.0, 0.9645983576774597, 0.0, 0.4099994897842407, -0.04999041557312012],
++        [0.8550000190734863, 0.0, 0.0, 0.9510513544082642, 0.0, 0.4050004482269287, -0.050008296966552734],
++        [0.8949999809265137, 0.0, 0.0, 0.9394558072090149, 0.0, 0.39999961853027344, -0.049996376037597656],
++        [0.934499979019165, 0.0, 0.0, 0.9302739500999451, 0.0, 0.39499998092651367, -0.049996376037597656],
++        [0.9735000133514404, 0.0, 0.0, 0.9238718152046204, 0.0, 0.3900003433227539, -0.050008296966552734],
++        [1.0119999647140503, 0.0, 0.0, 0.9205047488212585, 0.0, 0.38499951362609863, -0.049996376037597656],
++        [1.0499999523162842, 0.0, 0.0, 0.9203068017959595, 0.0, 0.37999987602233887, -0.049996376037597656],
++        [1.087499976158142, 0.0, 0.0, 0.9232860803604126, 0.0, 0.3750002384185791, -0.049996376037597656],
++        [1.124500036239624, 0.0, 0.0, 0.9293236136436462, 0.0, 0.37000060081481934, -0.050008296966552734],
++        [1.1610000133514404, 0.0, 0.0, 0.9381788372993469, 0.0, 0.36499977111816406, -0.049996376037597656],
++        [1.1970000267028809, 0.0, 0.0, 0.9494986534118652, 0.0, 0.3600001335144043, -0.050008296966552734],
++        [1.2324999570846558, 0.0, 0.0, 0.9628318548202515, 0.0, 0.354999303817749, -0.04998445510864258],
++        [1.2675000429153442, 0.0, 0.0, 0.9776467680931091, 0.0, 0.35000085830688477, -0.050008296966552734],
++        [1.3020000457763672, 0.0, 0.0, 0.9933528304100037, 0.0, 0.3450000286102295, -0.050008296966552734],
++        [1.3359999656677246, 0.0, 0.0, 1.0093239545822144, 0.0, 0.3399991989135742, -0.04998445510864258],
++        [1.3695000410079956, 0.0, 0.0, 1.024923324584961, 0.0, 0.33500075340270996, -0.050008296966552734],
++        [1.402500033378601, 0.0, 0.0, 1.0395290851593018, 0.0, 0.3299999237060547, -0.050008296966552734],
++        [1.434999942779541, 0.0, 0.0, 1.0525588989257812, 0.0, 0.3249990940093994, -0.04998445510864258],
++        [1.4670000076293945, 0.0, 0.0, 1.0634933710098267, 0.0, 0.32000064849853516, -0.050008296966552734],
++        [1.4984999895095825, 0.0, 0.0, 1.0718966722488403, 0.0, 0.3149998188018799, -0.049996376037597656],
++        [1.5295000076293945, 0.0, 0.0, 1.0774335861206055, 0.0, 0.3100001811981201, -0.050008296966552734],
++        [1.559999942779541, 0.0, 0.0, 1.0798834562301636, 0.0, 0.30499935150146484, -0.04998445510864258],
++        [1.590000033378601, 0.0, 0.0, 1.0791486501693726, 0.0, 0.3000009059906006, -0.050008296966552734],
++        [1.6195000410079956, 0.0, 0.0, 1.075258493423462, 0.0, 0.2950000762939453, -0.050008296966552734],
++        [1.6484999656677246, 0.0, 0.0, 1.0683679580688477, 0.0, 0.28999924659729004, -0.04998445510864258],
++        [1.6770000457763672, 0.0, 0.0, 1.0587518215179443, 0.0, 0.2850008010864258, -0.050008296966552734],
++        [1.7050000429153442, 0.0, 0.0, 1.0467933416366577, 0.0, 0.2799999713897705, -0.050008296966552734],
++        [1.7324999570846558, 0.0, 0.0, 1.0329694747924805, 0.0, 0.27499914169311523, -0.04998445510864258],
++        [1.7595000267028809, 0.0, 0.0, 1.0178312063217163, 0.0, 0.270000696182251, -0.050008296966552734],
++        [1.7860000133514404, 0.0, 0.0, 1.0019820928573608, 0.0, 0.2649998664855957, -0.049996376037597656],
++        [1.812000036239624, 0.0, 0.0, 0.9860538840293884, 0.0, 0.26000022888183594, -0.050008296966552734],
++        [1.837499976158142, 0.0, 0.0, 0.9706816673278809, 0.0, 0.25499939918518066, -0.049996376037597656],
++        [1.8624999523162842, 0.0, 0.0, 0.9564782977104187, 0.0, 0.2499997615814209, -0.049996376037597656],
++        [1.8869999647140503, 0.0, 0.0, 0.9440100193023682, 0.0, 0.24500012397766113, -0.049996376037597656],
++        [1.9110000133514404, 0.0, 0.0, 0.9337738752365112, 0.0, 0.24000048637390137, -0.050008296966552734],
++        [1.934499979019165, 0.0, 0.0, 0.926177978515625, 0.0, 0.2349996566772461, -0.049996376037597656],
++        [1.9574999809265137, 0.0, 0.0, 0.9215251207351685, 0.0, 0.23000001907348633, -0.049996376037597656],
++        [1.9800000190734863, 0.0, 0.0, 0.9200007915496826, 0.0, 0.22500038146972656, -0.049996376037597656],
++        [2.002000093460083, 0.0, 0.0, 0.9216657876968384, 0.0, 0.2200007438659668, -0.05002021789550781],
++        [2.0234999656677246, 0.0, 0.0, 0.926453709602356, 0.0, 0.21499872207641602, -0.0499725341796875],
++        [2.0445001125335693, 0.0, 0.0, 0.9341737031936646, 0.0, 0.21000146865844727, -0.05002021789550781],
++        [2.065000057220459, 0.0, 0.0, 0.944517970085144, 0.0, 0.20499944686889648, -0.049996376037597656],
++        [2.0850000381469727, 0.0, 0.0, 0.9570741653442383, 0.0, 0.19999980926513672, -0.049996376037597656],
++        [2.1045000553131104, 0.0, 0.0, 0.9713416695594788, 0.0, 0.19500017166137695, -0.049996376037597656],
++        [2.123500108718872, 0.0, 0.0, 0.9867516756057739, 0.0, 0.1900005340576172, -0.05002021789550781],
++        [2.1419999599456787, 0.0, 0.0, 1.0026898384094238, 0.0, 0.1849985122680664, -0.0499725341796875],
++        [2.1600000858306885, 0.0, 0.0, 1.0185208320617676, 0.0, 0.18000125885009766, -0.05002021789550781],
++        [2.177500009536743, 0.0, 0.0, 1.0336133241653442, 0.0, 0.17499923706054688, -0.049996376037597656],
++        [2.194499969482422, 0.0, 0.0, 1.0473659038543701, 0.0, 0.1699995994567871, -0.049996376037597656],
++        [2.2109999656677246, 0.0, 0.0, 1.059230089187622, 0.0, 0.16499996185302734, -0.049996376037597656],
++        [2.2269999980926514, 0.0, 0.0, 1.0687329769134521, 0.0, 0.16000032424926758, -0.049996376037597656],
++        [2.242500066757202, 0.0, 0.0, 1.0754956007003784, 0.0, 0.1550006866455078, -0.05002021789550781],
++        [2.257499933242798, 0.0, 0.0, 1.0792485475540161, 0.0, 0.14999866485595703, -0.0499725341796875],
++        [2.2720000743865967, 0.0, 0.0, 1.0798420906066895, 0.0, 0.14500141143798828, -0.05002021789550781],
++        [2.2860000133514404, 0.0, 0.0, 1.0772526264190674, 0.0, 0.1399993896484375, -0.049996376037597656],
++        [2.299499988555908, 0.0, 0.0, 1.0715832710266113, 0.0, 0.13499975204467773, -0.049996376037597656],
++        [2.3125, 0.0, 0.0, 1.0630601644515991, 0.0, 0.13000011444091797, -0.049996376037597656],
++        [2.325000047683716, 0.0, 0.0, 1.0520230531692505, 0.0, 0.1250004768371582, -0.05002021789550781],
++        [2.3369998931884766, 0.0, 0.0, 1.0389119386672974, 0.0, 0.11999845504760742, -0.0499725341796875],
++        [2.3485000133514404, 0.0, 0.0, 1.0242494344711304, 0.0, 0.11500120162963867, -0.05002021789550781],
++        [2.359499931335449, 0.0, 0.0, 1.008620262145996, 0.0, 0.10999917984008789, -0.049996376037597656],
++        [2.369999885559082, 0.0, 0.0, 0.9926474690437317, 0.0, 0.10499954223632812, -0.0499725341796875],
++        [2.380000114440918, 0.0, 0.0, 0.9769677519798279, 0.0, 0.10000228881835938, 0.0]
++      ],
++      "default_columns": [
++        [0.0494999997317791, 0.0, 0.0, 1.015893578529358, 0.0, 0.47749999165534973, -0.0499996542930603],
++        [0.09849999845027924, 0.0, 0.0, 1.0311534404754639, 0.0, 0.4725000262260437, -0.05000025033950806],
++        [0.1469999998807907, 0.0, 0.0, 1.0451713800430298, 0.0, 0.4675000011920929, -0.0499996542930603],
++        [0.19499999284744263, 0.0, 0.0, 1.0573885440826416, 0.0, 0.46250003576278687, -0.050000548362731934],
++        [0.24250000715255737, 0.0, 0.0, 1.0673177242279053, 0.0, 0.45749998092651367, -0.04999995231628418],
++        [0.28949999809265137, 0.0, 0.0, 1.0745631456375122, 0.0, 0.45249998569488525, -0.04999995231628418],
++        [0.335999995470047, 0.0, 0.0, 1.0788359642028809, 0.0, 0.44749999046325684, -0.04999995231628418],
++        [0.38199999928474426, 0.0, 0.0, 1.0799658298492432, 0.0, 0.4424999952316284, -0.04999995231628418],
++        [0.42750000953674316, 0.0, 0.0, 1.0779078006744385, 0.0, 0.4375, -0.04999995231628418],
++        [0.4724999964237213, 0.0, 0.0, 1.0727437734603882, 0.0, 0.4325000047683716, -0.05000025033950806],
++        [0.5170000195503235, 0.0, 0.0, 1.064679741859436, 0.0, 0.4274999797344208, -0.0499996542930603],
++        [0.5609999895095825, 0.0, 0.0, 1.054037094116211, 0.0, 0.42250001430511475, -0.05000025033950806],
++        [0.6044999957084656, 0.0, 0.0, 1.0412400960922241, 0.0, 0.41749998927116394, -0.05000025033950806],
++        [0.6474999785423279, 0.0, 0.0, 1.0267990827560425, 0.0, 0.41249996423721313, -0.049999356269836426],
++        [0.6899999976158142, 0.0, 0.0, 1.0112895965576172, 0.0, 0.4075000286102295, -0.050000548362731934],
++        [0.7319999933242798, 0.0, 0.0, 0.9953300952911377, 0.0, 0.4024999737739563, -0.05000025033950806],
++        [0.7735000252723694, 0.0, 0.0, 0.9795567393302917, 0.0, 0.3974999487400055, -0.05000025033950806],
++        [0.8144999742507935, 0.0, 0.0, 0.9645983576774597, 0.0, 0.3924999237060547, -0.049998462200164795],
++        [0.8550000190734863, 0.0, 0.0, 0.9510513544082642, 0.0, 0.3875000774860382, -0.05000084638595581],
++        [0.8949999809265137, 0.0, 0.0, 0.9394558072090149, 0.0, 0.3824999928474426, -0.049999356269836426],
++        [0.934499979019165, 0.0, 0.0, 0.9302739500999451, 0.0, 0.377500057220459, -0.05000084638595581],
++        [0.9735000133514404, 0.0, 0.0, 0.9238718152046204, 0.0, 0.3724999725818634, -0.049999356269836426],
++        [1.0119999647140503, 0.0, 0.0, 0.9205047488212585, 0.0, 0.36750003695487976, -0.049999356269836426],
++        [1.0499999523162842, 0.0, 0.0, 0.9203068017959595, 0.0, 0.3625001013278961, -0.05000084638595581],
++        [1.087499976158142, 0.0, 0.0, 0.9232860803604126, 0.0, 0.35750001668930054, -0.049999356269836426],
++        [1.124500036239624, 0.0, 0.0, 0.9293236136436462, 0.0, 0.3525000810623169, -0.05000084638595581],
++        [1.1610000133514404, 0.0, 0.0, 0.9381788372993469, 0.0, 0.3474999964237213, -0.05000084638595581],
++        [1.1970000267028809, 0.0, 0.0, 0.9494986534118652, 0.0, 0.34249991178512573, -0.049999356269836426],
++        [1.2324999570846558, 0.0, 0.0, 0.9628318548202515, 0.0, 0.3374999761581421, -0.049999356269836426],
++        [1.2675000429153442, 0.0, 0.0, 0.9776467680931091, 0.0, 0.33250004053115845, -0.05000084638595581],
++        [1.3020000457763672, 0.0, 0.0, 0.9933528304100037, 0.0, 0.32749995589256287, -0.05000084638595581],
++        [1.3359999656677246, 0.0, 0.0, 1.0093239545822144, 0.0, 0.3224998712539673, -0.04999786615371704],
++        [1.3695000410079956, 0.0, 0.0, 1.024923324584961, 0.0, 0.3175000846385956, -0.05000084638595581],
++        [1.402500033378601, 0.0, 0.0, 1.0395290851593018, 0.0, 0.3125, -0.05000084638595581],
++        [1.434999942779541, 0.0, 0.0, 1.0525588989257812, 0.0, 0.3074999153614044, -0.04999786615371704],
++        [1.4670000076293945, 0.0, 0.0, 1.0634933710098267, 0.0, 0.3025001287460327, -0.05000084638595581],
++        [1.4984999895095825, 0.0, 0.0, 1.0718966722488403, 0.0, 0.29750004410743713, -0.05000084638595581],
++        [1.5295000076293945, 0.0, 0.0, 1.0774335861206055, 0.0, 0.29249995946884155, -0.049999356269836426],
++        [1.559999942779541, 0.0, 0.0, 1.0798834562301636, 0.0, 0.2875000238418579, -0.049999356269836426],
++        [1.590000033378601, 0.0, 0.0, 1.0791486501693726, 0.0, 0.28250008821487427, -0.05000084638595581],
++        [1.6195000410079956, 0.0, 0.0, 1.075258493423462, 0.0, 0.2775000035762787, -0.05000084638595581],
++        [1.6484999656677246, 0.0, 0.0, 1.0683679580688477, 0.0, 0.2724999189376831, -0.049999356269836426],
++        [1.6770000457763672, 0.0, 0.0, 1.0587518215179443, 0.0, 0.26749998331069946, -0.05000084638595581],
++        [1.7050000429153442, 0.0, 0.0, 1.0467933416366577, 0.0, 0.2624998986721039, -0.049999356269836426],
++        [1.7324999570846558, 0.0, 0.0, 1.0329694747924805, 0.0, 0.25749996304512024, -0.049999356269836426],
++        [1.7595000267028809, 0.0, 0.0, 1.0178312063217163, 0.0, 0.2525000274181366, -0.05000084638595581],
++        [1.7860000133514404, 0.0, 0.0, 1.0019820928573608, 0.0, 0.24749994277954102, -0.049999356269836426],
++        [1.812000036239624, 0.0, 0.0, 0.9860538840293884, 0.0, 0.24250000715255737, -0.049999356269836426],
++        [1.837499976158142, 0.0, 0.0, 0.9706816673278809, 0.0, 0.23750007152557373, -0.05000084638595581],
++        [1.8624999523162842, 0.0, 0.0, 0.9564782977104187, 0.0, 0.23249998688697815, -0.04999786615371704],
++        [1.8869999647140503, 0.0, 0.0, 0.9440100193023682, 0.0, 0.22750020027160645, -0.05000084638595581],
++        [1.9110000133514404, 0.0, 0.0, 0.9337738752365112, 0.0, 0.22250011563301086, -0.05000084638595581],
++        [1.934499979019165, 0.0, 0.0, 0.926177978515625, 0.0, 0.21750003099441528, -0.049999356269836426],
++        [1.9574999809265137, 0.0, 0.0, 0.9215251207351685, 0.0, 0.21250009536743164, -0.049999356269836426],
++        [1.9800000190734863, 0.0, 0.0, 0.9200007915496826, 0.0, 0.207500159740448, -0.050002336502075195],
++        [2.002000093460083, 0.0, 0.0, 0.9216657876968384, 0.0, 0.20249992609024048, -0.049999356269836426],
++        [2.0234999656677246, 0.0, 0.0, 0.926453709602356, 0.0, 0.19749999046325684, -0.049999356269836426],
++        [2.0445001125335693, 0.0, 0.0, 0.9341737031936646, 0.0, 0.1925000548362732, -0.050002336502075195],
++        [2.065000057220459, 0.0, 0.0, 0.944517970085144, 0.0, 0.18749982118606567, -0.049999356269836426],
++        [2.0850000381469727, 0.0, 0.0, 0.9570741653442383, 0.0, 0.18249988555908203, -0.049999356269836426],
++        [2.1045000553131104, 0.0, 0.0, 0.9713416695594788, 0.0, 0.1774999499320984, -0.049999356269836426],
++        [2.123500108718872, 0.0, 0.0, 0.9867516756057739, 0.0, 0.17250001430511475, -0.050002336502075195],
++        [2.1419999599456787, 0.0, 0.0, 1.0026898384094238, 0.0, 0.16749978065490723, -0.049996376037597656],
++        [2.1600000858306885, 0.0, 0.0, 1.0185208320617676, 0.0, 0.16250014305114746, -0.050002336502075195],
++        [2.177500009536743, 0.0, 0.0, 1.0336133241653442, 0.0, 0.15749990940093994, -0.049999356269836426],
++        [2.194499969482422, 0.0, 0.0, 1.0473659038543701, 0.0, 0.1524999737739563, -0.049999356269836426],
++        [2.2109999656677246, 0.0, 0.0, 1.059230089187622, 0.0, 0.14750003814697266, -0.049999356269836426],
++        [2.2269999980926514, 0.0, 0.0, 1.0687329769134521, 0.0, 0.142500102519989, -0.050002336502075195],
++        [2.242500066757202, 0.0, 0.0, 1.0754956007003784, 0.0, 0.1374998688697815, -0.049999356269836426],
++        [2.257499933242798, 0.0, 0.0, 1.0792485475540161, 0.0, 0.13249993324279785, -0.049999356269836426],
++        [2.2720000743865967, 0.0, 0.0, 1.0798420906066895, 0.0, 0.1274999976158142, -0.050002336502075195],
++        [2.2860000133514404, 0.0, 0.0, 1.0772526264190674, 0.0, 0.12249976396560669, -0.049996376037597656],
++        [2.299499988555908, 0.0, 0.0, 1.0715832710266113, 0.0, 0.11750012636184692, 0.0],
++        [2.3125, 0.0, 0.0, 1.0630601644515991, 0.0, 0.11750012636184692, 0.0],
++        [2.325000047683716, 0.0, 0.0, 1.0520230531692505, 0.0, 0.11750012636184692, 0.0],
++        [2.3369998931884766, 0.0, 0.0, 1.0389119386672974, 0.0, 0.11750012636184692, 0.0],
++        [2.3485000133514404, 0.0, 0.0, 1.0242494344711304, 0.0, 0.11750012636184692, 0.0],
++        [2.359499931335449, 0.0, 0.0, 1.008620262145996, 0.0, 0.11750012636184692, 0.0],
++        [2.369999885559082, 0.0, 0.0, 0.9926474690437317, 0.0, 0.11750012636184692, 0.0],
++        [2.380000114440918, 0.0, 0.0, 0.9769677519798279, 0.0, 0.11750012636184692, 0.0]
++      ]
++    }
++  ]
++}
+diff --git a/planning/autoware_diffusion_planner/test/tt_backend_test.cpp b/planning/autoware_diffusion_planner/test/tt_backend_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..450143ad4700f126d4ee109d859239e372dd4c69
+--- /dev/null
++++ b/planning/autoware_diffusion_planner/test/tt_backend_test.cpp
+@@ -0,0 +1,1159 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Tests of `model.backend: tt`: the TtInference adapter, the parity of the node's postprocessing with
++// the server's, the core's tt branch and the node's parameter and guidance handling. They talk to the
++// Python fake server of autoware_tt_client (share/autoware_tt_client/test/fake_ttaw_server.py, found
++// through AMENT_PREFIX_PATH or $TTAW_FAKE_SERVER); no GPU, no chip and no real server are involved.
++
++#include "autoware/diffusion_planner/diffusion_planner_core.hpp"
++#include "autoware/diffusion_planner/diffusion_planner_node.hpp"
++#include "autoware/diffusion_planner/dimensions.hpp"
++#include "autoware/diffusion_planner/inference/tt_inference.hpp"
++#include "autoware/diffusion_planner/postprocessing/postprocessing_utils.hpp"
++
++#include <Eigen/Dense>
++#include <autoware/tt_client/tt_client.hpp>
++#include <autoware/vehicle_info_utils/vehicle_info.hpp>
++#include <nlohmann/json.hpp>
++#include <rclcpp/rclcpp.hpp>
++
++#include <nav_msgs/msg/odometry.hpp>
++#include <std_srvs/srv/set_bool.hpp>
++
++#include <gtest/gtest.h>
++#include <signal.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <iostream>
++#include <limits>
++#include <map>
++#include <memory>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace autoware::diffusion_planner::test
++{
++namespace
++{
++using nlohmann::json;
++namespace tt = autoware::tt_client;
++namespace fs = std::filesystem;
++using InputMap = preprocess::InputDataMap;
++using namespace std::chrono_literals;  // NOLINT
++
++// ------------------------------------------------------------------------------------ small helpers
++
++std::string run_capture(const std::string & command)
++{
++  std::string text;
++  FILE * pipe = popen(command.c_str(), "r");
++  if (pipe == nullptr) {
++    return text;
++  }
++  char buf[4096];
++  std::size_t n;
++  while ((n = std::fread(buf, 1, sizeof buf, pipe)) > 0) {
++    text.append(buf, n);
++  }
++  pclose(pipe);
++  return text;
++}
++
++std::string read_file(const std::string & path)
++{
++  std::ifstream f(path, std::ios::binary);
++  std::stringstream ss;
++  ss << f.rdbuf();
++  return ss.str();
++}
++
++void write_file(const std::string & path, const std::string & content)
++{
++  std::ofstream(path, std::ios::binary) << content;
++}
++
++// A directory under /tmp that is removed when the test process exits.
++std::string make_temp_dir()
++{
++  static std::vector<std::string> dirs;
++  static const bool registered = [] {
++    std::atexit([] {
++      for (const auto & d : dirs) {
++        std::error_code ec;
++        fs::remove_all(d, ec);
++      }
++    });
++    return true;
++  }();
++  (void)registered;
++  char templ[] = "/tmp/tt_backend_test_XXXXXX";
++  const char * dir = mkdtemp(templ);
++  dirs.push_back(dir != nullptr ? dir : "/tmp");
++  return dirs.back();
++}
++
++std::uint32_t crc32(const void * data, std::size_t size)
++{
++  static const std::array<std::uint32_t, 256> table = [] {
++    std::array<std::uint32_t, 256> t{};
++    for (std::uint32_t i = 0; i < 256; ++i) {
++      std::uint32_t c = i;
++      for (int k = 0; k < 8; ++k) {
++        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
++      }
++      t[i] = c;
++    }
++    return t;
++  }();
++  std::uint32_t c = 0xFFFFFFFFu;
++  const auto * bytes = static_cast<const unsigned char *>(data);
++  for (std::size_t i = 0; i < size; ++i) {
++    c = table[(c ^ bytes[i]) & 0xFFu] ^ (c >> 8);
++  }
++  return c ^ 0xFFFFFFFFu;
++}
++
++// ------------------------------------------------------------------------------------ the fake server
++
++std::string find_fake_server()
++{
++  if (const char * env = std::getenv("TTAW_FAKE_SERVER")) {
++    return env;
++  }
++  const char * prefixes = std::getenv("AMENT_PREFIX_PATH");
++  std::stringstream ss(prefixes != nullptr ? prefixes : "");
++  std::string prefix;
++  while (std::getline(ss, prefix, ':')) {
++    const std::string candidate = prefix + "/share/autoware_tt_client/test/fake_ttaw_server.py";
++    if (!prefix.empty() && fs::exists(candidate)) {
++      return candidate;
++    }
++  }
++  return "";
++}
++
++// The Python fake server as a child process. Its control port takes {"reset", "response", "starting",
++// "predict": {...}} commands and /stats returns the request records (see fake_ttaw_server.py).
++class FakeServer
++{
++public:
++  FakeServer() = default;
++  FakeServer(const FakeServer &) = delete;
++  FakeServer & operator=(const FakeServer &) = delete;
++  ~FakeServer() { stop(); }
++
++  // false (error() says why) when the script is not found or does not come up
++  bool start()
++  {
++    script_ = find_fake_server();
++    if (script_.empty()) {
++      error_ = "fake_ttaw_server.py not found: install autoware_tt_client or set TTAW_FAKE_SERVER";
++      return false;
++    }
++    dir_ = make_temp_dir();
++    const std::string portfile = dir_ + "/port.json";
++    pid_ = fork();
++    if (pid_ < 0) {
++      error_ = "fork failed";
++      return false;
++    }
++    if (pid_ == 0) {
++      std::vector<std::string> args = {
++        "python3",   "-I",         "-B",         script_,
++        "--host",    "127.0.0.1",  "--port",     "0",
++        "--portfile", portfile,    "--response", data_file("response_empty_scene.json")};
++      std::vector<char *> argv;
++      for (auto & a : args) {
++        argv.push_back(a.data());
++      }
++      argv.push_back(nullptr);
++      execvp(argv[0], argv.data());
++      _exit(127);
++    }
++    for (int i = 0; i < 300; ++i) {
++      std::ifstream f(portfile);
++      const auto j = json::parse(f, nullptr, false);
++      if (j.is_object() && j.contains("port")) {
++        port_ = j["port"];
++        ctl_port_ = j["ctl_port"];
++        return true;
++      }
++      int status = 0;
++      if (waitpid(pid_, &status, WNOHANG) == pid_) {
++        pid_ = -1;
++        error_ = "the fake server exited at start-up";
++        return false;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    }
++    error_ = "the fake server did not write its port file";
++    stop();
++    return false;
++  }
++
++  void stop()
++  {
++    if (pid_ > 0) {
++      kill(pid_, SIGTERM);
++      int status = 0;
++      for (int i = 0; i < 100 && waitpid(pid_, &status, WNOHANG) == 0; ++i) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));
++      }
++      if (waitpid(pid_, &status, WNOHANG) == 0) {
++        kill(pid_, SIGKILL);
++        waitpid(pid_, &status, 0);
++      }
++      pid_ = -1;
++    }
++  }
++
++  bool ok() const { return pid_ > 0; }
++  const std::string & error() const { return error_; }
++  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
++  // a committed reply of the client package (numpy-written npz blobs, like the real server's)
++  std::string data_file(const std::string & name) const
++  {
++    return fs::path(script_).parent_path().string() + "/data/" + name;
++  }
++
++  json ctl(const json & command) const
++  {
++    return http("http://127.0.0.1:" + std::to_string(ctl_port_) + "/ctl", command.dump());
++  }
++  json stats() const { return http("http://127.0.0.1:" + std::to_string(ctl_port_) + "/stats", ""); }
++
++  // a clean state; `response` = the reply the server replays from now on
++  void reset(const std::string & response) { ctl({{"reset", true}, {"response", response}}); }
++  void reset() { reset(data_file("response_empty_scene.json")); }
++  int predict_count() const { return stats().at("predict_count").get<int>(); }
++
++private:
++  json http(const std::string & url, const std::string & body) const
++  {
++    std::string command =
++      "python3 -I -B -c \"import sys,urllib.request as u;o=u.build_opener(u.ProxyHandler({}));"
++      "d=open(sys.argv[2],'rb').read() if len(sys.argv)>2 else None;"
++      "sys.stdout.write(o.open(sys.argv[1],d,timeout=10).read().decode())\" " +
++      url;
++    if (!body.empty()) {
++      const std::string body_file = dir_ + "/ctl_body.json";
++      write_file(body_file, body);
++      command += " " + body_file;
++    }
++    return json::parse(run_capture(command), nullptr, false);
++  }
++
++  std::string script_;
++  std::string dir_;
++  std::string error_;
++  pid_t pid_ = -1;
++  int port_ = 0;
++  int ctl_port_ = 0;
++};
++
++// One server for the whole test binary: started on first use, SIGTERM at exit.
++FakeServer & shared_server()
++{
++  static FakeServer server;
++  static const bool started = server.start();
++  (void)started;
++  return server;
++}
++
++class TtTest : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    ASSERT_TRUE(server().ok()) << server().error();
++    server().reset();
++  }
++  static FakeServer & server() { return shared_server(); }
++
++  // makes the server replay `reply` (a JSON object) from now on
++  void replay(const json & reply)
++  {
++    const std::string path = make_temp_dir() + "/reply.json";
++    write_file(path, reply.dump());
++    server().reset(path);
++  }
++};
++
++// ------------------------------------------------------------------------------------ inputs and replies
++
++struct Shape
++{
++  const char * name;
++  std::vector<int64_t> dims;
++};
++
++// The server's INPUT_SCHEMA, written out here on purpose: independent of the adapter's own table.
++const std::vector<Shape> & server_shapes()
++{
++  static const std::vector<Shape> shapes = {
++    {"sampled_trajectories", {1, 321, 81, 4}}, {"ego_agent_past", {1, 31, 4}},
++    {"ego_current_state", {1, 10}},            {"neighbor_agents_past", {1, 320, 31, 11}},
++    {"static_objects", {1, 5, 10}},            {"lanes", {1, 140, 20, 33}},
++    {"lanes_speed_limit", {1, 140, 1}},        {"route_lanes", {1, 25, 20, 33}},
++    {"route_lanes_speed_limit", {1, 25, 1}},   {"polygons", {1, 10, 40, 3}},
++    {"line_strings", {1, 60, 20, 4}},          {"goal_pose", {1, 4}},
++    {"ego_shape", {1, 3}},                     {"turn_indicators", {1, 31}},
++    {"delay", {1, 1}}};
++  return shapes;
++}
++
++// 15 raw tensors of batch 1: an ego at the origin heading +x at `vx`, a distinct filler pattern in every
++// tensor, and non-zero neighbour rows exactly at `neighbor_rows`.
++InputMap make_inputs(const std::vector<int> & neighbor_rows = {}, float vx = 5.0f)
++{
++  InputMap inputs;
++  int index = 0;
++  for (const auto & s : server_shapes()) {
++    std::vector<float> v(static_cast<std::size_t>(tt::element_count(s.dims)));
++    for (std::size_t i = 0; i < v.size(); ++i) {
++      v[i] = 0.001f * static_cast<float>(i % 997) + 0.5f * static_cast<float>(index);
++    }
++    inputs[s.name] = std::move(v);
++    ++index;
++  }
++  inputs["ego_current_state"] = {0.f, 0.f, 1.f, 0.f, vx, 0.f, 0.f, 0.f, 0.f, 0.f};
++  auto & neighbors = inputs["neighbor_agents_past"];
++  std::fill(neighbors.begin(), neighbors.end(), 0.0f);
++  const std::size_t row_size = 31 * 11;
++  for (int row : neighbor_rows) {
++    for (std::size_t i = 0; i < 11; ++i) {
++      neighbors[static_cast<std::size_t>(row) * row_size + i] = static_cast<float>(i + 1);
++    }
++  }
++  return inputs;
++}
++
++json array_envelope(const std::string & key, const std::vector<int64_t> & shape, const std::vector<float> & data)
++{
++  const tt::NamedF32 array{key, shape, data.empty() ? nullptr : data.data()};
++  return {
++    {"format", "npz"},
++    {"key", key},
++    {"dtype", "float32"},
++    {"shape", shape},
++    {"data", tt::npz_stored_base64({array})}};
++}
++
++// A server reply with the fields TtInference reads. poses: [80, 7]; agents: [rows.size(), 80, 5].
++json make_reply(
++  const std::vector<float> & poses, const std::vector<int> & rows, const std::vector<float> & agents,
++  const std::vector<float> & logits)
++{
++  return {
++    {"model", "diffusion-planner-p150"},
++    {"frame_id", "base_link"},
++    {"meta", {{"predicted_agent_rows", rows}, {"force_stop", false}}},
++    {"turn_indicator", {{"logits", logits}}},
++    {"predicted_agents",
++     array_envelope("predicted_agents", {static_cast<int64_t>(rows.size()), 80, 5}, agents)},
++    {"arrays", {{"poses", array_envelope("poses", {80, 7}, poses)}}}};
++}
++
++struct Plan
++{
++  std::vector<float> poses;      // [80, 7] x, y, yaw, cos, sin, velocity, acceleration
++  std::vector<int> rows;         // neighbour rows
++  std::vector<float> agents;     // [n, 80, 5] x, y, yaw, cos, sin
++  std::vector<float> logits;     // 5
++};
++
++// Every value is distinct per agent and time step, yaw/velocity/acceleration hold garbage that must
++// be ignored (only x, y, cos, sin are read).
++Plan make_plan(const std::vector<int> & rows)
++{
++  Plan plan;
++  plan.rows = rows;
++  for (int t = 0; t < 80; ++t) {
++    plan.poses.insert(
++      plan.poses.end(), {0.5f * static_cast<float>(t + 1), 0.01f * static_cast<float>(t + 1), 777.f,
++                         1.0f - 0.001f * static_cast<float>(t), 0.002f * static_cast<float>(t), 999.f,
++                         -999.f});
++  }
++  for (std::size_t k = 0; k < rows.size(); ++k) {
++    for (int t = 0; t < 80; ++t) {
++      const float kf = static_cast<float>(k + 1);
++      plan.agents.insert(
++        plan.agents.end(), {100.f * kf + 0.1f * static_cast<float>(t),
++                            -10.f * kf + 0.01f * static_cast<float>(t), 888.f, 0.5f + 0.1f * kf,
++                            0.25f - 0.05f * kf});
++    }
++  }
++  plan.logits = {-1.5f, 0.25f, 2.5f, -3.0f, 4.0f};
++  return plan;
++}
++
++json reply_of(const Plan & plan)
++{
++  return make_reply(plan.poses, plan.rows, plan.agents, plan.logits);
++}
++
++// ------------------------------------------------------------------------------------ TtInference
++
++class TtInferenceTest : public TtTest
++{
++protected:
++  std::unique_ptr<TtInference> make(int timeout_ms = 2000)
++  {
++    return std::make_unique<TtInference>(TtInferenceConfig{server().url(), timeout_ms});
++  }
++  static bool contains(const std::string & text, const std::string & part)
++  {
++    return text.find(part) != std::string::npos;
++  }
++};
++
++TEST_F(TtInferenceTest, SendsTheFifteenRawTensorsBitForBit)
++{
++  server().reset(server().data_file("response_3_neighbors.json"));
++  const auto inputs = make_inputs({3, 7, 12});
++  auto result = make()->infer(inputs);
++  ASSERT_TRUE(result) << result.error();
++
++  const auto stats = server().stats();
++  ASSERT_EQ(stats.at("predict_count").get<int>(), 1);
++  const auto & last = stats.at("last_request");
++  EXPECT_EQ(last.at("output_format").get<std::string>(), "npz");
++  EXPECT_EQ(last.at("params").at("velocity_smoothing_window").get<int>(), 1);
++  EXPECT_EQ(last.at("params").at("stopping_threshold").get<double>(), 0.0);
++  ASSERT_EQ(last.at("inputs").size(), 15u);
++  for (const auto & s : server_shapes()) {
++    ASSERT_TRUE(last.at("inputs").contains(s.name)) << s.name;
++    const auto & seen = last.at("inputs").at(s.name);
++    EXPECT_EQ(seen.at(0).get<std::vector<int64_t>>(), s.dims) << s.name;
++    const auto & values = inputs.at(s.name);
++    EXPECT_EQ(seen.at(1).get<std::uint32_t>(), crc32(values.data(), values.size() * sizeof(float)))
++      << s.name << ": the server did not receive the tensor bit for bit";
++  }
++  // wire details: POST /predict, JSON, no Expect header (libcurl would wait for 100-continue)
++  const auto & requests = stats.at("requests");
++  const auto & post = requests.at(requests.size() - 1);
++  EXPECT_EQ(post.at("method").get<std::string>(), "POST");
++  EXPECT_EQ(post.at("path").get<std::string>(), "/predict");
++  EXPECT_GT(post.at("body_bytes").get<int>(), 1700000);  // 1.31 MB of floats as base64
++  for (const auto & header : post.at("headers")) {
++    std::string name = header.at(0).get<std::string>();
++    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
++      return static_cast<char>(std::tolower(c));
++    });
++    EXPECT_NE(name, "expect");
++    if (name == "content-type") {
++      EXPECT_EQ(header.at(1).get<std::string>(), "application/json");
++    }
++  }
++}
++
++TEST_F(TtInferenceTest, AssemblesTheOutputFromTheReply)
++{
++  const std::vector<int> rows = {3, 7, 12};
++  const auto plan = make_plan(rows);
++  replay(reply_of(plan));
++  auto result = make()->infer(make_inputs(rows));
++  ASSERT_TRUE(result) << result.error();
++
++  const auto & predictions = result->outputs.first;
++  const auto & logits = result->outputs.second;
++  ASSERT_EQ(predictions.size(), static_cast<std::size_t>(321 * 80 * 4));
++  EXPECT_TRUE(result->is_denormalized);
++  EXPECT_EQ(logits, plan.logits);
++  EXPECT_TRUE(result->denoising_predictions.empty());
++  EXPECT_TRUE(result->denoising_timesteps.empty());
++  EXPECT_TRUE(result->guidance_triggered.empty());
++  EXPECT_GT(result->inference_time_ms, 0.0);
++
++  const auto at = [&](int agent, int t, int d) {
++    return predictions[static_cast<std::size_t>((agent * 80 + t) * 4 + d)];
++  };
++  for (int t = 0; t < 80; ++t) {
++    const float * p = &plan.poses[static_cast<std::size_t>(t * 7)];
++    EXPECT_EQ(at(0, t, 0), p[0]);  // x
++    EXPECT_EQ(at(0, t, 1), p[1]);  // y
++    EXPECT_EQ(at(0, t, 2), p[3]);  // cos, not yaw (column 2)
++    EXPECT_EQ(at(0, t, 3), p[4]);  // sin
++  }
++  for (std::size_t k = 0; k < rows.size(); ++k) {
++    for (int t = 0; t < 80; ++t) {
++      const float * p = &plan.agents[(k * 80 + static_cast<std::size_t>(t)) * 5];
++      const int agent = rows[k] + 1;  // by row, not by position in the array
++      EXPECT_EQ(at(agent, t, 0), p[0]);
++      EXPECT_EQ(at(agent, t, 1), p[1]);
++      EXPECT_EQ(at(agent, t, 2), p[3]);
++      EXPECT_EQ(at(agent, t, 3), p[4]);
++    }
++  }
++  // every other agent stays zero
++  for (int agent = 0; agent < 321; ++agent) {
++    if (agent == 0 || agent == 4 || agent == 8 || agent == 13) {
++      continue;
++    }
++    for (int i = 0; i < 80 * 4; ++i) {
++      ASSERT_EQ(predictions[static_cast<std::size_t>(agent * 80 * 4 + i)], 0.0f) << "agent " << agent;
++    }
++  }
++}
++
++TEST_F(TtInferenceTest, ReadsTheNumpyWrittenReplyOfTheRealServerFormat)
++{
++  // response_3_neighbors.json holds npz blobs written by numpy (ZIP64 local headers), like the server's
++  const auto fixture = json::parse(read_file(server().data_file("response_3_neighbors.json")));
++  server().reset(server().data_file("response_3_neighbors.json"));
++  auto result = make()->infer(make_inputs({3, 7, 12}));
++  ASSERT_TRUE(result) << result.error();
++
++  const auto poses = tt::decode_array(fixture.at("arrays").at("poses"));
++  const auto agents = tt::decode_array(fixture.at("predicted_agents"));
++  ASSERT_TRUE(poses && agents);
++  const auto & predictions = result->outputs.first;
++  EXPECT_EQ(predictions[0], poses->data[0]);
++  EXPECT_EQ(predictions[2], poses->data[3]);
++  EXPECT_EQ(predictions[static_cast<std::size_t>((79 * 4) + 3)], poses->data[79 * 7 + 4]);
++  EXPECT_EQ(predictions[static_cast<std::size_t>((4 * 80 + 10) * 4 + 1)], agents->data[(0 * 80 + 10) * 5 + 1]);
++  EXPECT_EQ(predictions[static_cast<std::size_t>((13 * 80 + 79) * 4 + 3)], agents->data[(2 * 80 + 79) * 5 + 4]);
++  EXPECT_EQ(result->outputs.second, fixture.at("turn_indicator").at("logits").get<std::vector<float>>());
++}
++
++TEST_F(TtInferenceTest, NeighbourRowsOfTheReplyMustMatchTheLocalRows)
++{
++  server().reset(server().data_file("response_3_neighbors.json"));  // says rows 3, 7, 12
++  for (const auto & rows : {std::vector<int>{0, 1}, std::vector<int>{3, 7}, std::vector<int>{}}) {
++    const auto result = make()->infer(make_inputs(rows));
++    ASSERT_FALSE(result);
++    EXPECT_TRUE(contains(result.error(), "predicted_agent_rows")) << result.error();
++  }
++}
++
++TEST_F(TtInferenceTest, ForceStopReplyIsAContractViolation)
++{
++  auto reply = reply_of(make_plan({}));
++  reply["meta"]["force_stop"] = true;
++  replay(reply);
++  const auto result = make()->infer(make_inputs());
++  ASSERT_FALSE(result);
++  EXPECT_TRUE(contains(result.error(), "force-stopped")) << result.error();
++}
++
++TEST_F(TtInferenceTest, MalformedRepliesAreErrorsNotCrashes)
++{
++  const std::vector<std::pair<std::string, std::function<void(json &)>>> breakages = {
++    {"frame_id", [](json & r) { r["frame_id"] = "map"; }},
++    {"meta", [](json & r) { r.erase("meta"); }},
++    {"force_stop missing", [](json & r) { r["meta"].erase("force_stop"); }},
++    {"arrays", [](json & r) { r.erase("arrays"); }},
++    {"poses shape",
++     [](json & r) { r["arrays"]["poses"] = array_envelope("poses", {79, 7}, std::vector<float>(79 * 7, 1.f)); }},
++    {"agents shape",
++     [](json & r) { r["predicted_agents"] = array_envelope("predicted_agents", {0, 79, 5}, {}); }},
++    {"logits", [](json & r) { r["turn_indicator"]["logits"] = std::vector<float>{1.f, 2.f, 3.f, 4.f}; }},
++    {"non-finite pose",
++     [](json & r) {
++       std::vector<float> poses(80 * 7, 1.f);
++       poses[3 * 7 + 1] = std::nanf("");
++       r["arrays"]["poses"] = array_envelope("poses", {80, 7}, poses);
++     }},
++    {"logits type", [](json & r) { r["turn_indicator"]["logits"] = "five"; }},
++    {"non-finite logits",  // 1e39 is a valid JSON number but becomes inf as a float
++     [](json & r) { r["turn_indicator"]["logits"] = json::array({1e39, 0.0, 0.0, 0.0, 0.0}); }},
++  };
++  for (const auto & [name, breakage] : breakages) {
++    auto reply = reply_of(make_plan({}));
++    breakage(reply);
++    replay(reply);
++    const auto result = make()->infer(make_inputs());
++    ASSERT_FALSE(result) << name;
++    EXPECT_EQ(result.error().rfind("tt: ", 0), 0u) << name << ": " << result.error();
++    if (name == "non-finite logits") {  // refused by its own guard, not by some other check
++      EXPECT_TRUE(contains(result.error(), "non-finite turn indicator logits")) << result.error();
++    }
++  }
++}
++
++TEST_F(TtInferenceTest, NormalisedInputsAreRefusedBeforeAnyRequest)
++{
++  auto inputs = make_inputs();
++  inputs["ego_current_state"][0] = -0.5f;  // (0 - 10) / 20: what normalize_input_data would write
++  const auto result = make()->infer(inputs);
++  ASSERT_FALSE(result);
++  EXPECT_TRUE(contains(result.error(), "normalised")) << result.error();
++  EXPECT_EQ(server().predict_count(), 0);
++  EXPECT_EQ(server().stats().at("connections").get<int>(), 0);
++
++  // a NaN pose is not the raw (0, 0, 1, 0) either (the node's check_input_map catches it first; a direct caller must be refused too)
++  for (std::size_t i = 0; i < 4; ++i) {
++    inputs = make_inputs();
++    inputs["ego_current_state"][i] = std::nanf("");
++    const auto nan_result = make()->infer(inputs);
++    ASSERT_FALSE(nan_result) << i;
++    EXPECT_TRUE(contains(nan_result.error(), "ego_current_state")) << nan_result.error();
++  }
++  EXPECT_EQ(server().predict_count(), 0);
++  EXPECT_EQ(server().stats().at("connections").get<int>(), 0);
++}
++
++TEST_F(TtInferenceTest, WrongInputsAreRefusedBeforeAnyRequest)
++{
++  auto inputs = make_inputs();
++  inputs.erase("delay");
++  auto result = make()->infer(inputs);
++  ASSERT_FALSE(result);
++  EXPECT_TRUE(contains(result.error(), "delay")) << result.error();
++
++  inputs = make_inputs();
++  inputs["lanes"].resize(inputs["lanes"].size() / 2);
++  result = make()->infer(inputs);
++  ASSERT_FALSE(result);
++  EXPECT_TRUE(contains(result.error(), "lanes")) << result.error();
++
++  inputs = make_inputs();  // batch size 2: every tensor twice as long
++  for (auto & [name, values] : inputs) {
++    values.insert(values.end(), values.begin(), values.end());
++  }
++  result = make()->infer(inputs);
++  ASSERT_FALSE(result);
++  EXPECT_TRUE(contains(result.error(), "batch size 1")) << result.error();
++  EXPECT_EQ(server().predict_count(), 0);
++}
++
++TEST_F(TtInferenceTest, ConstructorChecksTheConfigAndNeverContactsTheServer)
++{
++  EXPECT_THROW(TtInference(TtInferenceConfig{"", 80}), std::invalid_argument);
++  EXPECT_THROW(TtInference(TtInferenceConfig{"ftp://host:1", 80}), std::invalid_argument);
++  EXPECT_THROW(TtInference(TtInferenceConfig{"host:20000", 80}), std::invalid_argument);
++  EXPECT_THROW(TtInference(TtInferenceConfig{server().url(), 0}), std::invalid_argument);
++  EXPECT_THROW(TtInference(TtInferenceConfig{server().url(), -5}), std::invalid_argument);
++  EXPECT_NO_THROW(TtInference(TtInferenceConfig{server().url(), 80}));
++  EXPECT_NO_THROW(TtInference(TtInferenceConfig{"https://some-host.example:8443", 80}));
++  EXPECT_EQ(server().stats().at("connections").get<int>(), 0);
++}
++
++TEST_F(TtInferenceTest, UnreachableServerIsAnErrorAndTheNextCallsDoNotBlock)
++{
++  TtInference inference(TtInferenceConfig{"http://127.0.0.1:1", 80});  // nothing listens on port 1
++  const auto inputs = make_inputs();
++  for (int call = 0; call < 3; ++call) {
++    const auto start = std::chrono::steady_clock::now();
++    const auto result = inference.infer(inputs);
++    const auto elapsed_ms =
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    ASSERT_FALSE(result) << "call " << call;
++    EXPECT_EQ(result.error().rfind("tt: ", 0), 0u) << result.error();
++    EXPECT_LT(elapsed_ms, 300.0) << "call " << call << ": " << result.error();
++  }
++  EXPECT_EQ(inference.client_status().state, tt::State::Down);
++  const auto result = inference.infer(inputs);
++  ASSERT_FALSE(result);
++  EXPECT_TRUE(contains(result.error(), "down") || contains(result.error(), "nreachable")) << result.error();
++}
++
++TEST_F(TtInferenceTest, StartsAnsweringAfterTheServerWasStillStarting)
++{
++  replay(reply_of(make_plan({})));
++  server().ctl({{"starting", true}});
++  const auto inference = make(500);
++  const auto inputs = make_inputs();
++  const auto first = inference->infer(inputs);
++  ASSERT_FALSE(first);
++  EXPECT_EQ(inference->client_status().state, tt::State::Down);
++
++  server().ctl({{"starting", false}});
++  bool recovered = false;
++  const auto deadline = std::chrono::steady_clock::now() + 5s;
++  while (std::chrono::steady_clock::now() < deadline && !recovered) {
++    recovered = static_cast<bool>(inference->infer(inputs));
++    std::this_thread::sleep_for(std::chrono::milliseconds(50));
++  }
++  EXPECT_TRUE(recovered);
++  EXPECT_EQ(inference->client_status().state, tt::State::Up);
++}
++
++TEST_F(TtInferenceTest, ASlowServerCostsAtMostTheDeadlineAndThenTheDrainGuard)
++{
++  replay(reply_of(make_plan({})));
++  server().ctl({{"predict", {{"delay_ms", 600}}}});
++  const auto inference = make(100);
++  const auto inputs = make_inputs();
++  const auto start = std::chrono::steady_clock::now();
++  const auto slow = inference->infer(inputs);
++  const auto elapsed_ms =
++    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++  ASSERT_FALSE(slow);
++  EXPECT_TRUE(contains(slow.error(), "timeout")) << slow.error();
++  EXPECT_LT(elapsed_ms, 100.0 + 300.0);
++
++  const int predicts_before = server().predict_count();
++  const auto guarded = inference->infer(inputs);  // inside the 200 ms drain guard: no I/O at all
++  ASSERT_FALSE(guarded);
++  EXPECT_TRUE(contains(guarded.error(), "draining")) << guarded.error();
++  EXPECT_EQ(server().predict_count(), predicts_before);
++}
++
++// ------------------------------------------------------------------------------------ parity
++
++// The node's postprocessing on the poses that come back from the server must equal what the server
++// computes itself with the node's default parameters (window 8, threshold 0.3). The fixture holds, for
++// made-up raw poses, the server's own columns for both parameter sets (test/data/gen_tt_parity.py).
++struct Column
++{
++  std::array<double, 7> v;  // x, y, yaw, cos, sin, velocity, acceleration
++};
++
++struct ParityCase
++{
++  std::string name;
++  float vx;
++  std::vector<Column> tt_columns;       // the reply of a request with the tt parameters
++  std::vector<Column> default_columns;  // the server's own result for the node defaults
++};
++
++std::vector<Column> columns_from(const json & rows, const std::vector<std::string> & names)
++{
++  static const std::array<const char *, 7> wanted = {"x", "y", "yaw", "cos", "sin", "velocity", "acceleration"};
++  std::array<int, 7> index{};
++  for (std::size_t i = 0; i < wanted.size(); ++i) {
++    const auto it = std::find(names.begin(), names.end(), wanted[i]);
++    index[i] = it == names.end() ? -1 : static_cast<int>(it - names.begin());
++  }
++  std::vector<Column> out;
++  for (const auto & row : rows) {
++    Column c{};
++    for (std::size_t i = 0; i < wanted.size(); ++i) {
++      c.v[i] = index[i] >= 0 && index[i] < static_cast<int>(row.size()) ? row.at(index[i]).get<double>() : 0.0;
++    }
++    out.push_back(c);
++  }
++  return out;
++}
++
++std::vector<float> poses_of(const std::vector<Column> & columns)
++{
++  std::vector<float> poses;
++  for (const auto & c : columns) {
++    for (double v : c.v) {
++      poses.push_back(static_cast<float>(v));
++    }
++  }
++  return poses;
++}
++
++double wrap_angle(double a) { return std::atan2(std::sin(a), std::cos(a)); }
++
++double yaw_of(const geometry_msgs::msg::Quaternion & q)  // tf2::getYaw, which does not need a unit quaternion
++{
++  return std::atan2(2.0 * (q.x * q.y + q.w * q.z), q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z);
++}
++
++struct Tolerance
++{
++  double position;
++  double velocity;
++  double acceleration;
++};
++
++struct Errors
++{
++  double position = 0.0, yaw = 0.0, velocity = 0.0, acceleration = 0.0;
++};
++
++class TtParityTest : public TtInferenceTest
++{
++protected:
++  // inputs -> fake server (replays `tt_reply`) -> TtInference -> the node's parse_predictions and
++  // create_ego_trajectory with the given postprocessing parameters -> largest differences to the server's
++  // columns. `ego_to_map` is a rigid transform: velocity, acceleration and the ego-frame pose must not change.
++  Errors measure(
++    const std::string & name, const InputMap & inputs, const json & tt_reply,
++    const std::vector<Column> & expected, const Eigen::Matrix4d & ego_to_map, int64_t window = 8,
++    double threshold = 0.3)
++  {
++    Errors errors;
++    replay(tt_reply);
++    const auto result = make()->infer(inputs);
++    EXPECT_TRUE(result) << name << ": " << (result ? "" : result.error());
++    if (!result) {
++      return errors;
++    }
++    const auto agent_poses = postprocess::parse_predictions(result->outputs.first, ego_to_map);
++    geometry_msgs::msg::Point base;
++    base.x = ego_to_map(0, 3);
++    base.y = ego_to_map(1, 3);
++    base.z = ego_to_map(2, 3);
++    const bool enable_force_stop = inputs.at("ego_current_state")[4] > std::numeric_limits<double>::epsilon();
++    const auto trajectory = postprocess::create_ego_trajectory(
++      agent_poses, rclcpp::Time(123, 0), base, 0, window, enable_force_stop, threshold);
++    EXPECT_EQ(trajectory.points.size(), expected.size()) << name;
++
++    const Eigen::Matrix4d map_to_ego = ego_to_map.inverse();
++    // The published heading comes from an unnormalised quaternion (raw cos/sin have length != 1), so it
++    // is not simply rotated by the transform: yaw is compared for the identity transform only.
++    const bool compare_yaw = ego_to_map.isIdentity();
++    for (std::size_t i = 0; i < std::min(expected.size(), trajectory.points.size()); ++i) {
++      const auto & p = trajectory.points[i];
++      const Eigen::Vector4d in_ego = map_to_ego * Eigen::Vector4d(p.pose.position.x, p.pose.position.y, 0.0, 1.0);
++      errors.position = std::max(
++        {errors.position, std::abs(in_ego.x() - expected[i].v[0]), std::abs(in_ego.y() - expected[i].v[1])});
++      if (compare_yaw) {
++        errors.yaw = std::max(errors.yaw, std::abs(wrap_angle(yaw_of(p.pose.orientation) - expected[i].v[2])));
++      }
++      errors.velocity = std::max(errors.velocity, std::abs(p.longitudinal_velocity_mps - expected[i].v[5]));
++      errors.acceleration = std::max(errors.acceleration, std::abs(p.acceleration_mps2 - expected[i].v[6]));
++    }
++    return errors;
++  }
++
++  void check(
++    const std::string & name, const InputMap & inputs, const json & tt_reply,
++    const std::vector<Column> & expected, const Eigen::Matrix4d & ego_to_map, const Tolerance & tol)
++  {
++    const Errors e = measure(name, inputs, tt_reply, expected, ego_to_map);
++    std::cout << "[ PARITY   ] " << name << ": max |node - server| position " << e.position << " m, yaw "
++              << e.yaw << " rad, velocity " << e.velocity << " m/s, acceleration " << e.acceleration
++              << " m/s^2 over " << expected.size() << " points\n";
++    EXPECT_LE(e.position, tol.position) << name;
++    EXPECT_LE(e.yaw, tol.position) << name;
++    EXPECT_LE(e.velocity, tol.velocity) << name;
++    EXPECT_LE(e.acceleration, tol.acceleration) << name;
++  }
++};
++
++std::vector<ParityCase> load_synthetic_cases()
++{
++  const fs::path file = fs::path(__FILE__).parent_path() / "data" / "tt_parity_synthetic.json";
++  const auto doc = json::parse(read_file(file.string()), nullptr, false);
++  std::vector<ParityCase> cases;
++  if (!doc.is_object()) {
++    return cases;
++  }
++  const std::vector<std::string> names = doc.at("columns").get<std::vector<std::string>>();
++  for (const auto & c : doc.at("cases")) {
++    cases.push_back(
++      {c.at("name").get<std::string>(), c.at("vx").get<float>(),
++       columns_from(c.at("tt_columns"), names), columns_from(c.at("default_columns"), names)});
++  }
++  return cases;
++}
++
++TEST_F(TtParityTest, NodePostprocessingEqualsTheServerOnSyntheticPlans)
++{
++  const auto cases = load_synthetic_cases();
++  ASSERT_EQ(cases.size(), 3u) << "test/data/tt_parity_synthetic.json is missing or unreadable";
++  bool force_stop_seen = false;
++  for (const auto & c : cases) {
++    const auto reply = make_reply(poses_of(c.tt_columns), {}, {}, {0.f, 0.f, 0.f, 0.f, 1.f});
++    check(c.name, make_inputs({}, c.vx), reply, c.default_columns, Eigen::Matrix4d::Identity(), {1e-5, 1e-4, 1e-3});
++    force_stop_seen = force_stop_seen || c.default_columns.back().v[5] == 0.0;
++  }
++  EXPECT_TRUE(force_stop_seen) << "no case exercises the force stop";
++}
++
++TEST_F(TtParityTest, TheComparisonDetectsAWrongPostprocessing)
++{
++  // negative control: the node run with window 1 and threshold 0 (the parameters the server was asked for)
++  // must NOT match the server's default-parameter columns, or the parity test above would prove nothing
++  double worst_velocity = 0.0, worst_position = 0.0;
++  for (const auto & c : load_synthetic_cases()) {
++    const auto reply = make_reply(poses_of(c.tt_columns), {}, {}, {0.f, 0.f, 0.f, 0.f, 1.f});
++    const Errors e = measure(c.name, make_inputs({}, c.vx), reply, c.default_columns, Eigen::Matrix4d::Identity(), 1, 0.0);
++    worst_velocity = std::max(worst_velocity, e.velocity);
++    worst_position = std::max(worst_position, e.position);
++  }
++  EXPECT_GT(worst_velocity, 0.5);  // braking_to_stop: smoothing and the force stop change the speed profile
++  EXPECT_GT(worst_position, 0.1);  // ... and freeze the poses after the stop
++}
++
++TEST_F(TtParityTest, VelocityAndAccelerationDoNotDependOnTheEgoToMapTransform)
++{
++  Eigen::Matrix4d ego_to_map = Eigen::Matrix4d::Identity();
++  const double yaw = 0.7;
++  ego_to_map.block<2, 2>(0, 0) << std::cos(yaw), -std::sin(yaw), std::sin(yaw), std::cos(yaw);
++  ego_to_map(0, 3) = 3639.8;
++  ego_to_map(1, 3) = 73596.6;  // map-sized coordinates: double precision must be kept
++  for (const auto & c : load_synthetic_cases()) {
++    const auto reply = make_reply(poses_of(c.tt_columns), {}, {}, {0.f, 0.f, 0.f, 0.f, 1.f});
++    check(c.name + " (rotated, translated)", make_inputs({}, c.vx), reply, c.default_columns, ego_to_map, {1e-5, 1e-4, 1e-3});
++  }
++}
++
++// $TTAW_FIXTURES: <case>.inputs.npz (stored npz, the 15 raw tensors), <case>.tt.response.json (the reply to a
++// request with the tt parameters, output_format npz) and <case>.default.response.json (the reply to the same
++// inputs with default parameters). Recorded by the chip window (design P1-6); the files of this layout that
++// gen_tt_parity.py --fixture-dir writes are made up.
++TEST_F(TtParityTest, NodePostprocessingEqualsTheServerOnRecordedResponses)
++{
++  const char * dir = std::getenv("TTAW_FIXTURES");
++  if (dir == nullptr || *dir == '\0') {
++    GTEST_SKIP() << "TTAW_FIXTURES is not set";
++  }
++  std::vector<std::string> cases;
++  for (const auto & entry : fs::directory_iterator(dir)) {
++    const std::string file = entry.path().filename().string();
++    const std::string suffix = ".tt.response.json";
++    if (file.size() > suffix.size() && file.compare(file.size() - suffix.size(), suffix.size(), suffix) == 0) {
++      cases.push_back(file.substr(0, file.size() - suffix.size()));
++    }
++  }
++  if (cases.empty()) {
++    GTEST_SKIP() << "no *.tt.response.json in " << dir;
++  }
++  std::sort(cases.begin(), cases.end());
++  for (const auto & name : cases) {
++    const std::string base = std::string(dir) + "/" + name;
++    const auto npz = tt::npz_read(read_file(base + ".inputs.npz"));
++    ASSERT_TRUE(npz) << name << ": " << tt::describe(npz.error());
++    InputMap inputs;
++    for (const auto & s : server_shapes()) {
++      ASSERT_TRUE(npz->count(s.name)) << name << ": " << s.name << " missing in the inputs npz";
++      inputs[s.name] = npz->at(s.name).data;
++    }
++    const auto tt_reply = json::parse(read_file(base + ".tt.response.json"));
++    const auto reference = json::parse(read_file(base + ".default.response.json"));
++    const auto expected = columns_from(reference.at("trajectory"), reference.at("columns").get<std::vector<std::string>>());
++    // the reference trajectory is rounded to 4 decimals (velocity and acceleration are derived from the
++    // unrounded poses by the node), so the tolerances are those of that rounding, not of float arithmetic
++    check(name, inputs, tt_reply, expected, Eigen::Matrix4d::Identity(), {1e-3, 1e-3, 3e-3});
++  }
++}
++
++// ------------------------------------------------------------------------------------ core
++
++// diffusion_planner.param.json as far as the core reads it: version, normalisers (state mean 0, std 1)
++std::string write_args_dir()
++{
++  const std::string dir = make_temp_dir();
++  write_file(
++    dir + "/diffusion_planner.param.json",
++    R"({"major_version": 5, "observation_normalizer": {}, "state_normalizer": {"mean": [0, 0, 0, 0], "std": [1, 1, 1, 1]}})");
++  return dir;
++}
++
++DiffusionPlannerParams make_params(const std::string & dir, const std::string & url)
++{
++  DiffusionPlannerParams params{};
++  params.model_type = "multi_step";
++  params.base_model_directory = dir;
++  params.args_filename = "diffusion_planner.param.json";
++  params.backend = "tt";
++  params.tt_server_url = url;
++  params.tt_request_timeout_ms = 2000;
++  params.trt_precision = "fp32";
++  params.planning_frequency_hz = 10.0;
++  params.batch_size = 1;
++  params.temperature_list = {0.0};
++  params.velocity_smoothing_window = 8;
++  params.stopping_threshold = 0.3;
++  params.turn_indicator_keep_offset = -1.25f;
++  params.turn_indicator_hold_duration = 1.0;
++  params.line_string_max_step_m = 5.0;
++  params.dpm_solver_steps = 10;
++  return params;
++}
++
++autoware::vehicle_info_utils::VehicleInfo make_vehicle_info()
++{
++  return autoware::vehicle_info_utils::createVehicleInfo(0.39, 0.42, 2.74, 1.63, 1.0, 1.03, 0.1, 0.1, 2.5, 0.7);
++}
++
++class TtCoreTest : public TtInferenceTest
++{
++protected:
++  void SetUp() override
++  {
++    TtInferenceTest::SetUp();
++    dir_ = write_args_dir();
++  }
++  std::string dir_;
++};
++
++TEST_F(TtCoreTest, LoadsTheTtBackendWithoutTheServerAndTurnsAReplyIntoPlannerOutput)
++{
++  // the server is unreachable while the model loads: a throw here would disable inference for good
++  DiffusionPlannerCore core(make_params(dir_, "http://127.0.0.1:1"), make_vehicle_info());
++  core.resolve_model_paths();
++  EXPECT_NO_THROW(core.load_model());
++  EXPECT_TRUE(core.is_model_loaded());
++  const auto unreachable = core.run_inference(make_inputs());
++  ASSERT_FALSE(unreachable);
++  EXPECT_EQ(unreachable.error().rfind("tt: ", 0), 0u) << unreachable.error();
++
++  // the same core against the server: inference result -> create_planner_output (unchanged TensorRT-path code)
++  auto plan = make_plan({});
++  plan.logits = {-5.f, -5.f, 6.f, -5.f, -5.f};  // ENABLE_LEFT wins by far, also after the keep offset
++  replay(reply_of(plan));
++  DiffusionPlannerCore core2(make_params(dir_, server().url()), make_vehicle_info());
++  core2.resolve_model_paths();
++  core2.load_model();
++  const auto inference = core2.run_inference(make_inputs({}, 5.0f));
++  ASSERT_TRUE(inference) << inference.error();
++
++  FrameContext frame;
++  frame.ego_kinematic_state.twist.twist.linear.x = 5.0;
++  frame.ego_to_map_transform = Eigen::Matrix4d::Identity();
++  frame.frame_time = rclcpp::Time(10, 0);
++  const auto output = core2.create_planner_output(*inference, frame, frame.frame_time, UUID{});
++  ASSERT_EQ(output.trajectory.points.size(), 80u);
++  EXPECT_EQ(output.candidate_trajectories.candidate_trajectories.size(), 1u);
++  EXPECT_TRUE(output.predicted_objects.objects.empty());
++  for (int t = 0; t < 80; ++t) {
++    EXPECT_NEAR(output.trajectory.points[static_cast<std::size_t>(t)].pose.position.x, plan.poses[static_cast<std::size_t>(t * 7)], 1e-6);
++  }
++  EXPECT_EQ(output.turn_indicators_command.command, TurnIndicatorsCommand::ENABLE_LEFT);  // the raw logits arrived
++}
++
++TEST_F(TtCoreTest, OnlyBatchSizeOneAndAValidConfigAreAccepted)
++{
++  auto params = make_params(dir_, server().url());
++  params.batch_size = 2;
++  params.temperature_list = {0.0, 0.0};
++  DiffusionPlannerCore batch2(params, make_vehicle_info());
++  batch2.resolve_model_paths();
++  EXPECT_THROW(batch2.load_model(), std::invalid_argument);
++  EXPECT_FALSE(batch2.is_model_loaded());
++
++  params = make_params(dir_, "ftp://wrong");
++  DiffusionPlannerCore bad_url(params, make_vehicle_info());
++  bad_url.resolve_model_paths();
++  EXPECT_THROW(bad_url.load_model(), std::invalid_argument);
++
++  params = make_params(dir_, server().url());
++  params.dpm_solver_steps = 20;  // ignored with a WARN: the server always runs 10 steps
++  DiffusionPlannerCore steps20(params, make_vehicle_info());
++  steps20.resolve_model_paths();
++  EXPECT_NO_THROW(steps20.load_model());
++  EXPECT_TRUE(steps20.is_model_loaded());
++}
++
++// ------------------------------------------------------------------------------------ node
++
++class TtNodeTest : public TtInferenceTest
++{
++protected:
++  void SetUp() override
++  {
++    TtInferenceTest::SetUp();
++    if (!rclcpp::ok()) {
++      rclcpp::init(0, nullptr);
++    }
++    dir_ = write_args_dir();
++  }
++  void TearDown() override { rclcpp::shutdown(); }
++
++  rclcpp::NodeOptions options(const std::string & backend) const
++  {
++    rclcpp::NodeOptions options;
++    options.parameter_overrides(
++      {{"wheel_radius", 0.39},
++       {"wheel_width", 0.42},
++       {"wheel_base", 2.74},
++       {"wheel_tread", 1.63},
++       {"front_overhang", 1.0},
++       {"rear_overhang", 1.03},
++       {"left_overhang", 0.1},
++       {"right_overhang", 0.1},
++       {"vehicle_height", 2.5},
++       {"max_steer_angle", 0.7},
++       {"model.base_model_directory", dir_},
++       {"model.backend", backend},
++       {"model.tt.server_url", server().url()}});
++    return options;
++  }
++
++  // calls ~/service/<name> of the planner node and returns the reply
++  std_srvs::srv::SetBool::Response::SharedPtr call(
++    const std::shared_ptr<DiffusionPlanner> & planner, const std::string & name, bool value)
++  {
++    auto client_node = std::make_shared<rclcpp::Node>("tt_guidance_client");
++    rclcpp::executors::SingleThreadedExecutor executor;
++    executor.add_node(planner);
++    executor.add_node(client_node);
++    auto client = client_node->create_client<std_srvs::srv::SetBool>("/diffusion_planner/service/" + name);
++    if (!client->wait_for_service(5s)) {
++      return nullptr;
++    }
++    auto request = std::make_shared<std_srvs::srv::SetBool::Request>();
++    request->data = value;
++    auto future = client->async_send_request(request);
++    if (executor.spin_until_future_complete(future, 5s) != rclcpp::FutureReturnCode::SUCCESS) {
++      return nullptr;
++    }
++    return future.get();
++  }
++
++  std::string dir_;
++};
++
++TEST_F(TtNodeTest, GuidanceServicesAnswerSuccessFalseUnderTt)
++{
++  const auto planner = std::make_shared<DiffusionPlanner>(options("tt"));
++  for (const char * name :
++       {"set_start_guidance_enabled", "set_stop_guidance_enabled", "set_centerline_guidance_enabled"}) {
++    const auto response = call(planner, name, true);
++    ASSERT_NE(response, nullptr) << name;
++    EXPECT_FALSE(response->success) << name;
++    EXPECT_TRUE(contains(response->message, "not supported with model.backend tt")) << response->message;
++  }
++}
++
++TEST_F(TtNodeTest, GuidanceServicesAreUnchangedUnderTheDefaultBackend)
++{
++  // backend tensorrt cannot load here (no model files, no GPU in the --no-gpu build container): the node
++  // reports it and keeps running, and the services behave as before
++  const auto planner = std::make_shared<DiffusionPlanner>(options("tensorrt"));
++  const auto response = call(planner, "set_start_guidance_enabled", true);
++  ASSERT_NE(response, nullptr);
++  EXPECT_TRUE(response->success);
++  EXPECT_EQ(response->message, "Start guidance enabled");
++}
++
++TEST_F(TtNodeTest, ParameterCallbackKnowsTheTtBackendAndItsParameters)
++{
++  const auto planner = std::make_shared<DiffusionPlanner>(options("tt"));
++  auto result = planner->set_parameter(rclcpp::Parameter("model.backend", "bogus"));
++  EXPECT_FALSE(result.successful);
++  EXPECT_TRUE(contains(result.reason, "'tt'")) << result.reason;
++
++  result = planner->set_parameter(rclcpp::Parameter("model.tt.request_timeout_ms", 0));
++  EXPECT_FALSE(result.successful);  // the reload refuses it
++  EXPECT_TRUE(contains(result.reason, "request_timeout_ms")) << result.reason;
++  result = planner->set_parameter(rclcpp::Parameter("model.tt.server_url", "ftp://wrong"));
++  EXPECT_FALSE(result.successful);
++  EXPECT_TRUE(contains(result.reason, "server_url")) << result.reason;
++
++  // a failed reload keeps the requested values (as for every other model parameter): the node needs them
++  // corrected, here both in one call, and then works again
++  const auto fixed = planner->set_parameters_atomically(
++    {rclcpp::Parameter("model.tt.server_url", server().url()),
++     rclcpp::Parameter("model.tt.request_timeout_ms", 120)});
++  EXPECT_TRUE(fixed.successful) << fixed.reason;
++}
++
++}  // namespace
++}  // namespace autoware::diffusion_planner::test
