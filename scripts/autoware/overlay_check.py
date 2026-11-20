@@ -61,6 +61,9 @@ def fingerprint(args):
     for name in plan["select"]:
         pkgdir, pkg = src_pk[name]
         key = repo_of(pkgdir, plan["repos"])
+        if key is None:  # a clear error instead of a KeyError; a repo-less branch is deferred (design 5.2, Phase 4)
+            sys.exit(f"overlay_check: package {name} ({pkgdir}) is in none of the imported repos {sorted(plan['repos'])}: "
+                     "place it below an imported repo (overlay_sync.sh apply puts autoware_tt_client under universe/autoware_universe/ttaw)")
         repo = plan["repos"][key]["path"]
         head = op.git(repo, "rev-parse", "HEAD").strip()
         dirty = bool(op.git(repo, "status", "--porcelain", "--", pkgdir).strip())

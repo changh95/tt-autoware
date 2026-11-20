@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>autoware_tt_client</name>
+  <version>0.1.0</version>
+  <description>ROS-free HTTP client for Tenstorrent model servers (tt-autoware overlay): deadline-bound POST /predict, /health probe, Unknown/Up/Down state machine with backoff, base64 and a stored-npz writer/reader</description>
+  <maintainer email="noreply@example.com">tt-autoware</maintainer>
+  <license>Apache License 2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>libcurl-dev</depend>
+  <depend>libexpected-dev</depend>
+  <depend>nlohmann-json-dev</depend>
+  <depend>zlib</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

@@ -13,6 +13,21 @@
 #   scripts/autoware/run_planning_sim.sh [options] [-- extra ros2 launch args...]
 #     --planner stock|diffusion_planner   rule-based planner (default) or the Diffusion Planner on TensorRT
 #                                         (planning_setting:=diffusion_planner; engines are built on first use, ~35 s)
+#     --backend tensorrt|tt               Diffusion Planner backend (default tensorrt = the Phase 0 baseline). tt = Phase 1: the planner node
+#                                         sends the 15 input tensors to the Tenstorrent server (model.backend: "tt") instead of running TensorRT.
+#                                         tt implies --planner diffusion_planner and changes three defaults: --name ttaw-aw-psim-tt,
+#                                         --ws $TTAW_HOME/aw_ws_tt (the Phase 1 staging workspace, built by overlay_sync.sh; it holds the
+#                                         patched planner, so provenance says BASELINE: NO (planner patched ...)). Under tt the script
+#                                         (1) refuses to start while any OTHER ttaw-aw-* container runs (a second Autoware stack disturbs both;
+#                                         it never stops them), (2) skips the encoder-ONNX check and checks that diffusion_planner.param.json
+#                                         exists instead, (3) generates the parameter file (stock diffusion_planner.param.yaml with
+#                                         model.backend: "tt" and model.tt.server_url, make_tt_param.py) and passes it as
+#                                         diffusion_planner_param_path:=..., (4) checks GET /health of the server from inside the container before
+#                                         launching (TTAW_SIM_TT_HEALTH=0 skips it). Not combinable with --cuda-graph.
+#     --tt-url URL                        server URL under --backend tt (default http://tt-model-diffusion-planner-p150-default:20000, the name
+#                                         scripts/tt/ttserve.sh start ... --attach-net ttaw makes reachable from the ttaw network)
+#     --no-gpu                            start the container WITHOUT a GPU device (run.sh --no-gpu), set CUDA_VISIBLE_DEVICES empty in it and do not
+#                                         sample the host GPU; provenance records both and the absence of /dev/nvidia* (Phase 1 CUDA-free runs)
 #     --route short|medium|long           sample-map-planning route (default short: ~91 m; medium ~237 m; long ~430 m)
 #     --start "x y z yaw" --goal "x y z yaw"   explicit map-frame poses (then --map must be the matching map directory)
 #     --dummy-vehicle METRES              put a stationary dummy car this far ahead; success = stops in front of it
@@ -28,8 +43,8 @@
 #     --reuse                             reuse a running ttaw-aw-sim container instead of recreating it (keeps the apt
 #                                         installed demo_nodes_cpp for the diffusion planner; the mounts must be the ones this script sets)
 #     --map NAME                          directory under $AUTOWARE_DATA/maps (default sample-map-planning)
-#     --ws DIR                            overlay workspace (default $TTAW_HOME/aw_ws, built by build_overlay.sh)
-#     --name NAME                         container name (default ttaw-aw-sim)
+#     --ws DIR                            overlay workspace (default $TTAW_HOME/aw_ws, built by build_overlay.sh; aw_ws_tt under --backend tt)
+#     --name NAME                         container name (default ttaw-aw-sim; ttaw-aw-psim-tt under --backend tt)
 #     --wait SEC                          stack start-up limit (default 150)
 #     --drive-timeout SEC                 driving limit (default 240)
 #     --min-distance M                    distance criterion: the ego travelled at least this far (default 50)
@@ -39,10 +54,13 @@
 #     -h, --help
 #
 # OUTPUT  $TTAW_HOME/logs/aw_sim/<UTC>_<label>/ : launch.log, drive.json (+_odom.csv), gpu.csv, gpu_summary.txt,
-#         gpu_apps.txt, provenance.txt (BASELINE: yes only when the overlay from build_overlay.sh is used), launch_errors.txt.
+#         gpu_apps.txt, provenance.txt (BASELINE: yes only when the overlay from build_overlay.sh is used; NO (planner patched ...) for the
+#         Phase 1 TT variant; no gpu.csv / gpu_apps.txt under --no-gpu; under --backend tt also dp_tt.param.yaml and tt_health.txt), launch_errors.txt.
 #         Exit code 0 = the route state became ARRIVED (with --dummy-vehicle: the vehicle stopped before it; with --accept-distance-only also
 #         "drove >= --min-distance"). The RESULT line names the criterion: ARRIVED, DISTANCE_ONLY (drove, did not arrive), DUMMY_STOP or NONE.
 #
+# PHASE 1 (--backend tt)  needs the staging workspace built by scripts/autoware/overlay_sync.sh (init, apply, build) and a healthy server
+#   (scripts/tt/ttserve.sh start diffusion-planner --attach-net ttaw, or the fake server of the rehearsal). Details: docs/phase1/README.md.
 # PREREQUISITES  scripts/autoware/build_overlay.sh (pinned baseline; without it the prebuilt image packages are used and the
 #   run is labelled NOT the baseline), scripts/data/fetch_autoware_samples.sh and fetch_ml_models.sh (diffusion planner only).
 #   The diffusion planner additionally needs ros-humble-demo-nodes-cpp, which the image lacks: the script installs it with
@@ -55,12 +73,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/sim_common.sh"
 
 PLANNER=stock; ROUTE=short; START=""; GOAL=""; DUMMY=0; CUDA_GRAPH=0; RVIZ=0; DRIVE=1
+BACKEND=tensorrt; TT_URL=""; TT_URL_DEFAULT=http://tt-model-diffusion-planner-p150-default:20000; WS_SET=0; NAME_SET=0; PLANNER_SET=0
 MAP=sample-map-planning; WAIT=150; DRIVE_TIMEOUT=240; MIN_DIST=50; ACCEPT_DIST=0; LABEL=""
 EXTRA=()
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --planner) PLANNER="${2:?}"; shift 2 ;;
+    --planner) PLANNER="${2:?}"; PLANNER_SET=1; shift 2 ;;
+    --backend) BACKEND="${2:?}"; shift 2 ;;
+    --tt-url) TT_URL="${2:?}"; shift 2 ;;
+    --no-gpu) SIM_GPU=0; shift ;;
     --route) ROUTE="${2:?}"; shift 2 ;;
     --start) START="${2:?}"; shift 2 ;;
     --goal) GOAL="${2:?}"; shift 2 ;;
@@ -72,8 +94,8 @@ while [ $# -gt 0 ]; do
     --keep) SIM_KEEP=1; shift ;;
     --reuse) SIM_REUSE=1; shift ;;
     --map) MAP="${2:?}"; shift 2 ;;
-    --ws) SIM_WS="${2:?}"; shift 2 ;;
-    --name) SIM_NAME="${2:?}"; shift 2 ;;
+    --ws) SIM_WS="${2:?}"; WS_SET=1; shift 2 ;;
+    --name) SIM_NAME="${2:?}"; NAME_SET=1; shift 2 ;;
     --wait) WAIT="${2:?}"; shift 2 ;;
     --drive-timeout) DRIVE_TIMEOUT="${2:?}"; shift 2 ;;
     --min-distance) MIN_DIST="${2:?}"; shift 2 ;;
@@ -84,22 +106,44 @@ while [ $# -gt 0 ]; do
     *) sim_die "unknown option '$1' (see --help)" ;;
   esac
 done
+case "$BACKEND" in tensorrt|tt) ;; *) sim_die "--backend must be tensorrt or tt" ;; esac
+if [ "$BACKEND" = tt ]; then
+  [ "$PLANNER_SET" = 0 ] || [ "$PLANNER" = diffusion_planner ] || sim_die "--backend tt implies --planner diffusion_planner (got --planner $PLANNER)"
+  PLANNER=diffusion_planner
+  [ "$CUDA_GRAPH" = 0 ] || sim_die "--cuda-graph is a TensorRT option and cannot be combined with --backend tt"
+  [ "$NAME_SET" = 1 ] || SIM_NAME=ttaw-aw-psim-tt
+  [ "$WS_SET" = 1 ] || SIM_WS="$TTAW_HOME/aw_ws_tt"
+  [ -n "$TT_URL" ] || TT_URL="$TT_URL_DEFAULT"
+else
+  [ -z "$TT_URL" ] || sim_die "--tt-url needs --backend tt"
+fi
 case "$PLANNER" in stock|diffusion_planner) ;; *) sim_die "--planner must be stock or diffusion_planner" ;; esac
 case "$ROUTE" in short|medium|long) ;; *) sim_die "--route must be short, medium or long" ;; esac
 sim_dds_env   # validates --dds
 [[ "$SIM_NAME" =~ ^ttaw- ]] || sim_die "container name must start with ttaw-"
 [ -f "$AUTOWARE_DATA/maps/$MAP/lanelet2_map.osm" ] || sim_die "map $AUTOWARE_DATA/maps/$MAP missing (run scripts/data/fetch_autoware_samples.sh)"
-if [ "$PLANNER" = diffusion_planner ]; then
+if [ "$BACKEND" = tt ]; then
+  # no ONNX files are read under tt, only the args file (core.cpp load_model); the server holds the weights
+  [ -f "$AUTOWARE_DATA/ml_models/diffusion_planner/v5.0/diffusion_planner.param.json" ] || sim_die "diffusion_planner.param.json missing under $AUTOWARE_DATA/ml_models/diffusion_planner/v5.0 (run scripts/data/fetch_ml_models.sh)"
+  # one simulator stack at a time (SC:53-55); never reach SC:68-71 (docker stop of a same-named container) for somebody else's container
+  others="$(sim_other_stacks | paste -sd' ' -)" || sim_die "cannot list the running containers (docker ps failed)"
+  [ -z "$others" ] || sim_die "refusing to start: other ttaw-aw-* containers are running: $others (a second Autoware stack disturbs both; this script does not stop them)"
+elif [ "$PLANNER" = diffusion_planner ]; then
   [ -f "$AUTOWARE_DATA/ml_models/diffusion_planner/v5.0/diffusion_planner_encoder.onnx" ] || sim_die "diffusion planner models missing (run scripts/data/fetch_ml_models.sh)"
 fi
-[ -d "$SIM_WS/install" ] || sim_log "WARNING: $SIM_WS/install does not exist: the prebuilt image packages will be used (NOT the pinned baseline); run scripts/autoware/build_overlay.sh"
+if [ "$BACKEND" = tt ]; then
+  [ -d "$SIM_WS/install" ] || sim_die "$SIM_WS/install does not exist: build the Phase 1 variant first (scripts/autoware/overlay_sync.sh init, apply, build)"
+elif [ ! -d "$SIM_WS/install" ]; then
+  sim_log "WARNING: $SIM_WS/install does not exist: the prebuilt image packages will be used (NOT the pinned baseline); run scripts/autoware/build_overlay.sh"
+fi
 
 DLABEL=""; [ "$DUMMY" != 0 ] && DLABEL="_dummy${DUMMY%.*}"
-sim_new_run_dir "planning_${PLANNER}_${ROUTE}${DLABEL}${LABEL:+_$LABEL}"
+sim_new_run_dir "planning_${PLANNER}$([ "$BACKEND" = tt ] && echo _tt)_${ROUTE}${DLABEL}${LABEL:+_$LABEL}"
 trap 'sim_container_down' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM   # a trapped signal must END the script (the EXIT trap then stops the container once)
 
 sim_container_up
 sim_provenance
+echo "planner: $PLANNER backend: $BACKEND${TT_URL:+ tt_url: $TT_URL} gpu: $SIM_GPU" >>"$SIM_RUN_DIR/provenance.txt"
 
 LAUNCH_ARGS=(ros2 launch autoware_launch planning_simulator.launch.xml
   "map_path:=/root/autoware_data/maps/$MAP" vehicle_model:=sample_vehicle sensor_model:=sample_sensor_kit
@@ -107,6 +151,28 @@ LAUNCH_ARGS=(ros2 launch autoware_launch planning_simulator.launch.xml
 TIMING_RE='/planning/.*/debug/processing_time_ms$|diffusion_planner.*debug/inference_time_ms$|diffusion_planner.*debug/processing_time_ms$'
 if [ "$PLANNER" = diffusion_planner ]; then
   LAUNCH_ARGS+=(planning_setting:=diffusion_planner)
+  if [ "$BACKEND" = tt ]; then
+    # before the apt step below: a missing server must fail in seconds, not after the apt install
+    if [ "${TTAW_SIM_TT_HEALTH:-1}" = 1 ]; then
+      sim_log "checking $TT_URL/health from inside the container"
+      sim_exec python3 -c 'import json, sys, urllib.request
+url = sys.argv[1].rstrip("/") + "/health"
+try:
+    body = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=5).read().decode()
+    ok = json.loads(body).get("status") == "ok"
+except Exception as exc:
+    body, ok = "%s: %s" % (type(exc).__name__, exc), False
+print("GET %s -> %s" % (url, body.strip()[:300]))
+sys.exit(0 if ok else 1)' "$TT_URL" >"$SIM_RUN_DIR/tt_health.txt" 2>&1 || { cat "$SIM_RUN_DIR/tt_health.txt" >&2
+        sim_die "the TT server at $TT_URL is not healthy (start it: scripts/tt/ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw; TTAW_SIM_TT_HEALTH=0 skips this check)"; }
+      sim_log "$(cat "$SIM_RUN_DIR/tt_health.txt")"
+    else
+      sim_log "WARNING: TTAW_SIM_TT_HEALTH=0: the server health check is skipped"
+    fi
+    sim_exec bash -c 'python3 /ttaw_scripts/make_tt_param.py --src "$(ros2 pkg prefix autoware_planning_config)/share/autoware_planning_config/config/neural_net_planner/diffusion_planner.param.yaml" --dst "$0/dp_tt.param.yaml" --server-url "$1"' \
+      "$SIM_RUN_CDIR" "$TT_URL" || sim_die "could not generate the tt parameter file"
+    LAUNCH_ARGS+=("diffusion_planner_param_path:=$SIM_RUN_CDIR/dp_tt.param.yaml")
+  fi
   # autoware_planning_launch starts a demo_nodes_cpp/parameter_blackboard for the diffusion planner; the image does not ship it.
   if ! sim_exec bash -c 'ros2 pkg prefix demo_nodes_cpp >/dev/null 2>&1'; then
     [ "${TTAW_SIM_APT:-1}" = 1 ] || sim_die "ros-humble-demo-nodes-cpp is missing and TTAW_SIM_APT=0"
@@ -130,7 +196,7 @@ if ! sim_wait_stack "$WAIT" /api/localization/initialize /api/routing/set_route_
   sim_error_summary launch; sim_gpu_summary; exit 2
 fi
 if [ "$PLANNER" = diffusion_planner ]; then
-  # the node is a lifecycle-less component: give the TensorRT engines time to load (first start builds them, ~35 s)
+  # the node is a lifecycle-less component: give the TensorRT engines time to load (first start builds them, ~35 s; none under tt)
   for _ in $(seq 1 40); do
     sim_exec bash -c "ros2 node list 2>/dev/null | grep -q diffusion_planner_node" && break; sleep 3
   done

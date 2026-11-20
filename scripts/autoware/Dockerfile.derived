@@ -1,0 +1,30 @@
+# Dockerfile.derived - the tt-autoware derived Autoware image (Phase 1, work item P1-2).
+#
+# One layer on top of the prebuilt Autoware image: ros-humble-demo-nodes-cpp. planning_setting:=diffusion_planner needs it for the
+# demo_nodes_cpp/parameter_blackboard stand-in (autoware_planning_launch 0.53); the image lacks it, so run_planning_sim.sh otherwise
+# installs it with apt inside every container (about 30 s plus network; docs/phase0/autoware.md, part "diffusion planner").
+#
+# NOTHING else changes: no overlay workspace, no CUDA/TensorRT change, no ENTRYPOINT/USER/ENV/CMD change (run.sh replaces the
+# entrypoint anyway), no extra package beyond what apt resolves for demo-nodes-cpp. Build it with scripts/autoware/build_derived_image.sh
+# (real Docker only; the script tags it ttaw-autoware:humble-2.0.0-dp and checks that the base image is unchanged), select it with
+#   TTAW_AW_IMAGE=ttaw-autoware:humble-2.0.0-dp scripts/autoware/run_planning_sim.sh ...   (or run.sh --image ...)
+# run.sh's default image stays the stock one.
+#
+# The build context is empty on purpose (the script feeds this file on stdin): there is no COPY/ADD.
+ARG BASE_IMAGE=ghcr.io/autowarefoundation/autoware:universe-devel-cuda-humble-2.0.0
+FROM ${BASE_IMAGE}
+ARG BASE_IMAGE
+
+# apt index and cached .debs are removed in the same layer (the base image ships with an empty /var/lib/apt/lists, so this restores that
+# state). DEBIAN_FRONTEND is set for this RUN only and does not leak into the runtime environment.
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ros-humble-demo-nodes-cpp; \
+    dpkg-query -W -f='installed: ${Package} ${Version}\n' ros-humble-demo-nodes-cpp; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+LABEL org.opencontainers.image.title="ttaw-autoware" \
+      org.opencontainers.image.description="Autoware universe-devel-cuda-humble-2.0.0 plus ros-humble-demo-nodes-cpp (tt-autoware Phase 1, P1-2)" \
+      ttaw.base-image="${BASE_IMAGE}"

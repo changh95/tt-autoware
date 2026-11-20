@@ -21,6 +21,7 @@
 #   4 colcon build --packages-select <plan>  (Release, BUILD_TESTING=OFF, CMAKE_CUDA_ARCHITECTURES=120)
 #   5 overlay_check.py fingerprint -> overlay_fingerprint.txt (every overlay package with its git revision)
 #   6 overlay_check.py verify + `ros2 pkg prefix` of the key packages; sizes and wall time -> overlay_build_history.log
+#   (--tests adds step 4b between 4 and 5: rebuild only the named packages with BUILD_TESTING=ON, then colcon test for them)
 #
 # USAGE
 #   scripts/autoware/build_overlay.sh [options]
@@ -33,11 +34,19 @@
 #     --workers N         colcon --parallel-workers                               (default: 8)
 #     --jobs N            MAKEFLAGS=-jN per package                               (default: 6)
 #     --cuda-arch A       CMAKE_CUDA_ARCHITECTURES                                (default: 120 = RTX 5090 / Blackwell)
+#     --tests "PKG..."    after the normal build (BUILD_TESTING=OFF for every package) rebuild ONLY these packages with
+#                         -DBUILD_TESTING=ON (same other cmake arguments) and run colcon test / colcon test-result for them only
+#                         (repeatable; names separated by blanks or commas; each must be in the build selection). The result
+#                         goes to <ws>/overlay_test_result.txt and the history log. Steps 5 and 6 still run. Exit code 4 = the
+#                         test build failed, 5 = tests ran and some failed (only when everything else passed). The next build
+#                         WITHOUT --tests flips these packages back to BUILD_TESTING=OFF (cmake reconfigure and rebuild).
 #     --no-rosdep         skip step 3
 #     --verify            do not build: re-check the existing workspace (steps 5 and 6)
 #     --promote-to DIR    after a successful build in --ws, move src build install log and the overlay_* files
 #                         into DIR (refuses if DIR/install exists). Use it to build in a private staging dir while
-#                         another container, which sources DIR/install on every start, is running.
+#                         another container, which sources DIR/install on every start, is running. Refused for a workspace that
+#                         holds the marker file .ttaw-no-promote (overlay_sync.sh init creates it in $TTAW_HOME/aw_ws_tt: the
+#                         Phase 1 staging workspace must never replace the TensorRT baseline).
 #     --name NAME         container name                                          (default: ttaw-aw-build)
 #     --dry-run           print the run.sh command and stop
 #   Environment: TTAW_AW_IMAGE (image override), TTAW_HOME / AUTOWARE_DATA (see scripts/env.sh).
@@ -78,6 +87,7 @@ VERIFY_ONLY=0
 PROMOTE=""
 NAME=ttaw-aw-build
 DRY=0
+TESTS=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -89,6 +99,7 @@ while [ $# -gt 0 ]; do
     --workers)        [ $# -ge 2 ] || die "--workers needs a value"; WORKERS="$2"; shift 2 ;;
     --jobs)           [ $# -ge 2 ] || die "--jobs needs a value"; JOBS="$2"; shift 2 ;;
     --cuda-arch)      [ $# -ge 2 ] || die "--cuda-arch needs a value"; CUDA_ARCH="$2"; shift 2 ;;
+    --tests)          [ $# -ge 2 ] || die "--tests needs a value"; TESTS="$TESTS $2"; shift 2 ;;
     --no-rosdep)      ROSDEP=0; shift ;;
     --verify)         VERIFY_ONLY=1; shift ;;
     --promote-to)     [ $# -ge 2 ] || die "--promote-to needs a value"; PROMOTE="$2"; shift 2 ;;
@@ -100,6 +111,9 @@ while [ $# -gt 0 ]; do
 done
 [ "$MODE" = delta ] || [ "$MODE" = full ] || die "--mode must be delta or full"
 [ ${#PINS[@]} -gt 0 ] || PINS=(autoware_diffusion_planner autoware_lidar_centerpoint)
+TESTS="$(printf '%s' "$TESTS" | tr ',' ' ' | xargs -n1 2>/dev/null | sort -u | paste -sd' ' -)"   # blanks/commas -> one sorted, unique blank-separated list
+[ -z "$TESTS" ] || [[ "$TESTS" =~ ^[A-Za-z0-9_\ -]+$ ]] || die "--tests: package names only (letters, digits, _ and -): '$TESTS'"
+[ -z "$TESTS" ] || [ "$VERIFY_ONLY" = 0 ] || die "--tests cannot be combined with --verify"
 KEY_PKGS=("${PINS[@]}")
 case " ${PINS[*]} " in *" autoware_launch "*) ;; *) KEY_PKGS+=(autoware_launch) ;; esac
 
@@ -113,6 +127,7 @@ if [ "$IN_CONTAINER" = 0 ]; then
   for p in "${PINS[@]}"; do FWD+=(--pin "$p"); done
   [ "$ROSDEP" = 1 ] || FWD+=(--no-rosdep)
   [ "$VERIFY_ONLY" = 0 ] || FWD+=(--verify)
+  [ -z "$TESTS" ] || FWD+=(--tests "$TESTS")
   VOLS=(-v "$SCRIPT_DIR:/ttaw_scripts:ro")
   REPOS_IN=/ttaw_scripts/$(basename "$REPOS"); UNDERLAY_IN=/ttaw_scripts/$(basename "$UNDERLAY_REPOS")
   if [ "$(cd "$(dirname "$REPOS")" && pwd)" != "$SCRIPT_DIR" ]; then
@@ -132,6 +147,7 @@ if [ "$IN_CONTAINER" = 0 ]; then
        -- bash /ttaw_scripts/build_overlay.sh --inner "${FWD[@]}")
   if [ "$DRY" = 1 ]; then printf '%q ' "${CMD[@]}"; echo; exit 0; fi
   if [ -n "$PROMOTE" ] && [ -e "$PROMOTE/install" ]; then die "--promote-to: $PROMOTE/install already exists"; fi
+  if [ -n "$PROMOTE" ] && [ -e "$WS/.ttaw-no-promote" ]; then die "--promote-to: $WS is a staging workspace that must never be promoted (marker .ttaw-no-promote)"; fi
   TTAW_AW_QUIET=1 "${CMD[@]}"
   if [ -n "$PROMOTE" ]; then
     mkdir -p "$PROMOTE"
@@ -307,6 +323,48 @@ if [ "$RC" != 0 ]; then
   exit "$RC"
 fi
 
+# ---- 4b. tests (only with --tests) -------------------------------------------------------------------------
+TEST_RC=0; TEST_NOTE=""
+if [ -n "$TESTS" ]; then
+  read -r -a TEST_PKGS <<<"$TESTS"
+  for p in "${TEST_PKGS[@]}"; do
+    case " ${SELECTED[*]} " in *" $p "*) ;; *) die "--tests: $p is not in the build selection ($SELECT); pin it (--pin $p) or choose a selected package" ;; esac
+  done
+  log "4b/6 tests: colcon build --packages-select ${TEST_PKGS[*]} with BUILD_TESTING=ON, then colcon test"
+  TTR=/ws/overlay_test_result.txt
+  { echo "# overlay_test_result: written by build_overlay.sh --tests at $(date -u +%FT%TZ)"; echo "# packages: ${TEST_PKGS[*]}"; } >"$TTR"
+  set +e
+  nice -n 10 colcon build --base-paths src --packages-select "${TEST_PKGS[@]}" \
+    --parallel-workers "$WORKERS" --continue-on-error \
+    --event-handlers console_start_end+ console_stderr- status- summary+ desktop_notification- \
+    --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON "-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCH" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+  BRC=$?
+  if [ "$BRC" != 0 ]; then
+    TEST_RC=4; TEST_NOTE="test build FAILED (rc=$BRC)"; echo "# $TEST_NOTE" >>"$TTR"
+  else
+    # colcon test needs the build environment of the workspace: a fresh shell that sources the overlay like run.sh does
+    nice -n 10 bash -c '
+      set +u
+      . /opt/ros/humble/setup.bash; . /opt/autoware/setup.bash; . /ws/install/setup.bash
+      set -u
+      cd /ws
+      exec colcon test --base-paths src --packages-select "$@" --parallel-workers 2 --event-handlers console_cohesion+ summary+ desktop_notification-
+    ' _ "${TEST_PKGS[@]}"
+    TRC=$?
+    for p in "${TEST_PKGS[@]}"; do
+      echo "== colcon test-result $p (build/$p)" | tee -a "$TTR"
+      colcon test-result --test-result-base "build/$p" --all 2>&1 | tee -a "$TTR" || true
+    done
+    # colcon test-result exits non-zero on failures too; the Summary line is the record
+    SUMMARY="$(grep -E '^Summary:' "$TTR" | paste -sd';' - | sed 's/Summary: //g')"
+    if [ "$TRC" != 0 ] || [ -z "$SUMMARY" ] || grep -E '^Summary:' "$TTR" | grep -qvE ' 0 errors, 0 failures'; then TEST_RC=5; fi
+    TEST_NOTE="colcon test rc=$TRC; ${SUMMARY:-no Summary line}"
+    echo "# $TEST_NOTE" >>"$TTR"
+  fi
+  set -e
+  log "  tests: $TEST_NOTE (full result: $TTR)"
+fi
+
 # ---- 5/6. fingerprint, verify, sizes -----------------------------------------------------------------------
 log "5/6 fingerprint + verify"
 set +e
@@ -314,6 +372,7 @@ fingerprint_and_verify
 VRC=$?
 set -e
 SIZES="$(du -sh --apparent-size src build install log 2>/dev/null | tr '\t' ' ' | paste -sd, - || true)"
-echo "$(date -u +%FT%TZ) mode=$MODE packages=${#SELECTED[@]} workers=$WORKERS jobs=$JOBS cuda_arch=$CUDA_ARCH build_rc=$RC verify_rc=$VRC colcon_wall=$((TE - TB))s total_wall=$(( $(date +%s) - T0 ))s sizes(apparent): $SIZES" | tee -a "$HISTORY"
-log "6/6 done (verify rc=$VRC)"
-exit "$VRC"
+echo "$(date -u +%FT%TZ) mode=$MODE packages=${#SELECTED[@]} workers=$WORKERS jobs=$JOBS cuda_arch=$CUDA_ARCH build_rc=$RC verify_rc=$VRC colcon_wall=$((TE - TB))s total_wall=$(( $(date +%s) - T0 ))s${TESTS:+ tests=[$TESTS] test_rc=$TEST_RC ($TEST_NOTE)} sizes(apparent): $SIZES" | tee -a "$HISTORY"
+log "6/6 done (verify rc=$VRC${TESTS:+, test rc=$TEST_RC})"
+[ "$VRC" = 0 ] || exit "$VRC"
+exit "$TEST_RC"

@@ -1,0 +1,14 @@
+# overlay/: what Phase 1 adds to the pinned Autoware overlay
+
+The Phase 0 overlay workspace `$TTAW_HOME/aw_ws` (universe `9ceaccf`, launch `f8385426`, TensorRT backend) is the baseline Phase 2
+compares against and is never edited. The Phase 1 changes live here, in the repository, and are synced by
+`scripts/autoware/overlay_sync.sh` into a separate staging workspace `$TTAW_HOME/aw_ws_tt` that is never promoted.
+
+| Path | Content | Where it ends up in `aw_ws_tt/src/universe/autoware_universe/` |
+| --- | --- | --- |
+| `src/<package>/` | new ROS 2 packages (`autoware_tt_client`) | `ttaw/<package>/` (below an imported repo on purpose: `overlay_check.py` resolves the package to that repo) |
+| `patches/0001-diffusion-planner-tt-backend.patch` | changes to `planning/autoware_diffusion_planner` (`TtInference`, the `tt` backend branch, tests, README) | applied with `git apply` at the pinned commit; written by `overlay_sync.sh export` |
+
+Workflow, plain-command equivalents and the rules: `docs/phase1/README.md`; design: `docs/phase1/design.md` section 5.2.
+`overlay/src` is the source of truth for new packages (edit here, then `overlay_sync.sh apply`); the planner patch is the source of truth
+for planner changes (edit in `aw_ws_tt`, then `overlay_sync.sh export`).

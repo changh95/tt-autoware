@@ -3,7 +3,7 @@
 #
 # Container lifecycle, background launch of the Autoware stack inside the container, readiness wait, graceful stop,
 # provenance and a 1 Hz nvidia-smi sampler. Everything goes through scripts/autoware/run.sh (real rootless Docker, container
-# name ttaw-aw-sim by default, GPU through CDI, CUDA_VISIBLE_DEVICES left unset).
+# name ttaw-aw-sim by default, GPU through CDI, CUDA_VISIBLE_DEVICES left unset; SIM_GPU=0: no GPU device, CUDA_VISIBLE_DEVICES empty).
 #
 # Conventions
 #   host log root   $TTAW_HOME/logs/aw_sim            -> /ttaw_logs in the container
@@ -17,6 +17,9 @@ source "$SIM_SCRIPT_DIR/../env.sh"
 
 SIM_NAME="${SIM_NAME:-ttaw-aw-sim}"
 SIM_WS="${SIM_WS:-$TTAW_HOME/aw_ws}"
+# SIM_GPU=0 (run_planning_sim.sh --no-gpu): the container gets no GPU device at all (run.sh --no-gpu) and CUDA_VISIBLE_DEVICES is set EMPTY in it;
+# no host nvidia-smi sampling. Default 1 = GPU through CDI as before.
+SIM_GPU="${SIM_GPU:-1}"
 SIM_LOG_ROOT="${SIM_LOG_ROOT:-$TTAW_HOME/logs/aw_sim}"
 SIM_X11=0
 SIM_REUSE=0
@@ -32,7 +35,7 @@ SIM_ENV=()
 sim_log() { echo "[sim $(date +%H:%M:%S)] $*" >&2; }
 sim_die() { echo "run_*_sim.sh: $*" >&2; exit 1; }
 
-# sim_dds_env   fill SIM_ENV (K=V list given to the container and to every exec) from SIM_DDS
+# sim_dds_env   fill SIM_ENV (K=V list given to the container and to every exec) from SIM_DDS (and CUDA_VISIBLE_DEVICES= from SIM_GPU=0)
 sim_dds_env() {
   SIM_ENV=()
   case "$SIM_DDS" in
@@ -41,6 +44,14 @@ sim_dds_env() {
     fastrtps) SIM_ENV=(RMW_IMPLEMENTATION=rmw_fastrtps_cpp) ;;
     *) sim_die "--dds must be relaxed, unicast or fastrtps" ;;
   esac
+  case "$SIM_GPU" in 1) ;; 0) SIM_ENV+=(CUDA_VISIBLE_DEVICES=) ;; *) sim_die "SIM_GPU must be 0 or 1" ;; esac
+}
+
+# sim_other_stacks   print the names of the running ttaw-aw-* containers other than $SIM_NAME (simulators, builds, probes), one per line;
+# returns 2 when docker ps fails. run_planning_sim.sh --backend tt refuses to start while any exists (SC:68-71 would otherwise stop one of them).
+sim_other_stacks() {
+  local all; all="$(docker ps --filter 'name=^ttaw-aw-' --format '{{.Names}}' 2>/dev/null)" || return 2
+  printf '%s\n' "$all" | grep -vx -e "$SIM_NAME" -e '' || true
 }
 
 # sim_exec CMD...   run a command inside the running container (ROS + Autoware + overlay sourced by run.sh)
@@ -70,10 +81,11 @@ sim_container_up() {
     docker stop -t 30 "$SIM_NAME" >/dev/null
   fi
   local x11=(); [ "$SIM_X11" = 1 ] && x11=(--x11)
+  local gpu=(); [ "$SIM_GPU" = 1 ] || gpu=(--no-gpu)
   local e=() v
   for v in "${SIM_ENV[@]}"; do e+=(-e "$v"); done
-  sim_log "starting container $SIM_NAME (ws=$SIM_WS, dds=$SIM_DDS)"
-  TTAW_AW_QUIET=1 "$SIM_SCRIPT_DIR/run.sh" --detach --name "$SIM_NAME" --ws "$SIM_WS" "${x11[@]}" "${e[@]}" \
+  sim_log "starting container $SIM_NAME (ws=$SIM_WS, dds=$SIM_DDS, gpu=$SIM_GPU)"
+  TTAW_AW_QUIET=1 "$SIM_SCRIPT_DIR/run.sh" --detach --name "$SIM_NAME" --ws "$SIM_WS" "${gpu[@]}" "${x11[@]}" "${e[@]}" \
     -v "$SIM_SCRIPT_DIR:/ttaw_scripts:ro" -v "$SIM_LOG_ROOT:/ttaw_logs" >/dev/null
 }
 
@@ -82,13 +94,12 @@ sim_container_down() {
   [ "$SIM_STACK_UP" = 1 ] && sim_stop_stack
   [ -n "$SIM_GPU_PID" ] && { kill "$SIM_GPU_PID" 2>/dev/null || true; SIM_GPU_PID=""; }
   if [ "$SIM_KEEP" = 1 ]; then
-    sim_log "--keep: container $SIM_NAME left running (docker stop $SIM_NAME to end it; $SIM_EXEC_HINT)"
+    sim_log "--keep: container $SIM_NAME left running (docker stop $SIM_NAME to end it; scripts/autoware/run.sh --name $SIM_NAME --exec -- ros2 topic list)"
   else
     docker stop -t 30 "$SIM_NAME" >/dev/null 2>&1 || true
     docker rm "$SIM_NAME" >/dev/null 2>&1 || true
   fi
 }
-SIM_EXEC_HINT="scripts/autoware/run.sh --name $SIM_NAME --exec -- ros2 topic list"
 
 # sim_new_run_dir LABEL   create <root>/<utc>_<label>; sets SIM_RUN_DIR (host) and SIM_RUN_CDIR (container)
 sim_new_run_dir() {
@@ -104,10 +115,14 @@ SIM_PROV_PKGS="autoware_launch autoware_planning_launch autoware_diffusion_plann
 
 # sim_baseline_verdict FILE   read the "  <package> <prefix>" lines of a provenance file and print ONE line:
 #   BASELINE: yes ...      every package in SIM_PROV_PKGS resolved to an existing prefix under /ws/install (the overlay)
-#   BASELINE: NO ...       resolved, but at least one is the prebuilt image (/opt/autoware) or another non-overlay prefix
+#   BASELINE: NO ...       resolved, but at least one is the prebuilt image (/opt/autoware) or another non-overlay prefix, and/or the
+#                          "pkg" row of autoware_diffusion_planner (copied from overlay_fingerprint.txt, tab separated: pkg name version repo
+#                          commit WORKTREE why prefix) says worktree = dirty: the planner is patched, i.e. the Phase 1 TT variant
+#                          ("planner patched", with the first 12 hex digits of the patch sha256 line of overlay_sync.sh when recorded)
 #   BASELINE: UNKNOWN ...  a package is missing from the file or "not found" (container not started, ros2 failed): nothing is claimed
+# Provenance files without a planner row (every file written before Phase 1) keep their old verdicts.
 sim_baseline_verdict() {
-  local f="$1" p v bad="" pre=""
+  local f="$1" p v bad="" pre="" wt="" psha="" why=""
   for p in $SIM_PROV_PKGS; do
     v="$(sed -n -E "/^  $p +/{s///p;q}" "$f" 2>/dev/null || true)"
     case "$v" in
@@ -116,8 +131,14 @@ sim_baseline_verdict() {
       *) bad="$bad $p" ;;      # empty (line missing), "NOT FOUND ...", "Package ... not found", an error text
     esac
   done
-  if [ -n "$bad" ]; then echo "BASELINE: UNKNOWN (no existing prefix for:$bad; is the container up and the overlay built?)"
-  elif [ -n "$pre" ]; then echo "BASELINE: NO (prebuilt image packages, not the overlay:$pre)"
+  wt="$(awk -F'\t' '$1 ~ /^ *pkg$/ && $2 == "autoware_diffusion_planner" { print $6; exit }' "$f" 2>/dev/null || true)"
+  if [ -n "$bad" ]; then echo "BASELINE: UNKNOWN (no existing prefix for:$bad; is the container up and the overlay built?)"; return; fi
+  [ -z "$pre" ] || why="prebuilt image packages, not the overlay:$pre"
+  if [ "$wt" = dirty ]; then
+    psha="$(grep -m1 -oE '^  [0-9a-f]{64}  [^ ]*[.]patch' "$f" 2>/dev/null | awk '{ print substr($1, 1, 12) }' || true)"
+    why="${why:+$why; }planner patched: autoware_diffusion_planner worktree is dirty, TT variant, patch sha256 ${psha:-not recorded}"
+  fi
+  if [ -n "$why" ]; then echo "BASELINE: NO ($why)"
   else echo "BASELINE: yes (overlay /ws/install shadows the image for all of: $SIM_PROV_PKGS)"; fi
 }
 
@@ -127,17 +148,22 @@ sim_provenance() {
     echo "date_utc: $(date -u +%FT%TZ)"
     echo "image: $(docker inspect -f '{{.Config.Image}} {{.Image}}' "$SIM_NAME" 2>/dev/null)"
     echo "ws: $SIM_WS"
-    [ -f "$SIM_WS/overlay_fingerprint.txt" ] && { echo "overlay_fingerprint:"; grep -E '^(# (generated|image|manifest|underlay|mode)|repo)' "$SIM_WS/overlay_fingerprint.txt" | sed 's/^/  /'; }
+    # the pkg rows of the two Phase 1 packages decide the "planner patched" verdict (tab separated, like in the fingerprint)
+    [ -f "$SIM_WS/overlay_fingerprint.txt" ] && { echo "overlay_fingerprint:"; grep -E $'^(# (generated|image|manifest|underlay|mode)|repo|pkg\t(autoware_diffusion_planner|autoware_tt_client)\t)' "$SIM_WS/overlay_fingerprint.txt" | sed 's/^/  /'; }
+    [ -f "$SIM_WS/overlay_patch.sha256" ] && { echo "overlay_patch_sha256 (written by overlay_sync.sh):"; sed 's/^/  /' "$SIM_WS/overlay_patch.sha256"; }
     echo "package prefixes (/ws/install = overlay built by build_overlay.sh at the pinned autoware_universe 9ceaccf, /opt/autoware = prebuilt image):"
     sim_exec bash -c 'for p in '"$SIM_PROV_PKGS"'; do d="$(ros2 pkg prefix $p 2>&1 | tail -1)"; [ -d "$d" ] || d="NOT FOUND ($d)"; printf "  %-34s %s\n" "$p" "$d"; done'
     echo "dds: $SIM_DDS ${SIM_ENV[*]:-}"
-    echo "gpu: $(nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv,noheader 2>/dev/null)"
+    if [ "$SIM_GPU" = 1 ]; then echo "gpu: $(nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total --format=csv,noheader 2>/dev/null)"
+    else echo "gpu: none (container started with --no-gpu; the host GPU is not used)"; fi
     echo "CUDA_VISIBLE_DEVICES in container: [$(sim_exec bash -c 'echo ${CUDA_VISIBLE_DEVICES-unset}')]"
+    [ "$SIM_GPU" = 1 ] || echo "nvidia device nodes in container: [$(sim_exec bash -c 'ls /dev/nvidia* 2>/dev/null | paste -sd" " -')]"
   } >"$SIM_RUN_DIR/provenance.txt" 2>&1 || true
   local verdict; verdict="$(sim_baseline_verdict "$SIM_RUN_DIR/provenance.txt")"
   echo "$verdict" >>"$SIM_RUN_DIR/provenance.txt"
   case "$verdict" in
     "BASELINE: yes"*) ;;
+    "BASELINE: NO (planner patched"*) sim_log "NOTE: $verdict; this run is the Phase 1 TT variant (aw_ws_tt), not the TensorRT baseline" ;;
     "BASELINE: NO"*) sim_log "WARNING: $verdict; this run is NOT the pinned baseline (run scripts/autoware/build_overlay.sh first)" ;;
     *) sim_log "WARNING: $verdict; see provenance.txt" ;;
   esac
@@ -145,6 +171,7 @@ sim_provenance() {
 
 # sim_gpu_sampler_start  1 Hz nvidia-smi samples of the whole GPU into $SIM_RUN_DIR/gpu.csv (host side, no extra container)
 sim_gpu_sampler_start() {
+  [ "$SIM_GPU" = 1 ] || return 0          # --no-gpu: the host GPU is not part of the run
   command -v nvidia-smi >/dev/null 2>&1 || return 0
   nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.memory,memory.used,clocks.sm,power.draw,temperature.gpu --format=csv -l 1 \
     >"$SIM_RUN_DIR/gpu.csv" 2>/dev/null &
@@ -173,6 +200,7 @@ EOF
 
 # sim_gpu_apps   record which processes nvidia-smi sees on the GPU (proves the container's processes use the 5090)
 sim_gpu_apps() {
+  [ "$SIM_GPU" = 1 ] || return 0
   { echo "--- nvidia-smi (host view) $(date -u +%T)"; nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv 2>&1
     echo "--- same pids inside the container namespace:"; sim_exec bash -c 'nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv 2>&1 | head -20' 2>&1; } \
     >>"$SIM_RUN_DIR/gpu_apps.txt" || true
