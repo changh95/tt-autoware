@@ -15,10 +15,8 @@
 # USAGE
 #   scripts/autoware/run_logging_sim.sh [options] [-- extra ros2 launch args...]
 #     --lidar-model centerpoint|centerpoint/centerpoint_tiny   lidar_detection_model (default centerpoint = base model)
-#     --rate R                  bag playback rate (default 1.0 = real time). 0.2, the rate the Autoware docs use for this bag, stays selectable but
-#                               often FAILS on this host: at 0.2x the top 128-channel lidar clouds often do not arrive (healthy in 0 of 7 stack
-#                               starts of the independent verification, 1 of 2 in a later re-check; 1.0x: 3 of 4 healthy at the first attempt
-#                               plus 2 of 2 later). Small samples, so treat the rate dependence as an observation. 1.0 is the default, see NOTES
+#     --rate R                  bag playback rate (default 1.0 = real time; 0.2 is the rate the Autoware docs use). With the host net.core.rmem_max
+#                               raised (see NOTES) both rates are healthy; with the Ubuntu default the 128-channel top lidar loses its clouds at any rate
 #     --no-traffic-light        use_traffic_light_recognition:=false (the sample bag has no camera; default is the stock stack, which
 #                               still loads the traffic-light detector/classifier TensorRT engines)
 #     --no-init-gnss            do not call /api/localization/initialize (perception still runs, localization does not)
@@ -51,20 +49,23 @@
 # NOTES  * Pose: the bag has no pose; the helper asks /api/localization/initialize with an empty pose list (= initialise from GNSS) and
 #     retries until NDT can align. CenterPoint needs the map->base_link transform (it densifies in the map frame), so it publishes
 #     nothing before that succeeded ("Fail to preprocess and skip to detect").
-#   * Top lidar flake (open issue, root cause NOT found): the sample bag carries a 128-channel top lidar. On this host, in 13 of 20
-#     monitored stack starts (3 sessions, base and tiny model, 0.2x and 1.0x, three DDS setups) that lidar's cloud never or only
-#     sporadically reaches the concatenation node ("transformed_raw_points[.../top/pointcloud_before_sync] is nullptr, skipping
-#     pointcloud publish"), NDT then often has "No InputSource", and CenterPoint gets (almost) empty clouds (observed 11-42 % non-empty
-#     lists, mean 0.1-0.7 objects instead of 92-98 % and 10-11) even though it keeps publishing at 10 Hz. Healthy runs are
-#     indistinguishable from bad ones until the top cloud shows up (or not). Tried without effect: --dds unicast (6/15 healthy, was 1/4
-#     with the relaxed config), --dds fastrtps (0/1), priming /clock before the bag (1/3), --bag-first (1/3), a single stack in the
-#     container (leftover stacks were killed from then on). Not yet tried: host net.core.rmem_max >= 5 MB (needs root, see the track
-#     report) with the image's stock CycloneDDS config. Mitigation built in: every attempt is judged (early: steady top stream within
-#     --top-wait s; late: logging_verdict.py on the detection lists) and an unhealthy one restarts the whole stack, up to --attempts.
+#   * Top lidar flake (CAUSE FOUND 2026-11-21: the CycloneDDS socket receive buffer is too small). The sample bag carries a 128-channel top
+#     lidar whose messages are about 760 KB (left and right: 92 KB). With the Ubuntu default net.core.rmem_max=212992 the kernel grants a
+#     receive socket 2 x 212992 = 425984 bytes; fragments of the big message are dropped, it is never reassembled, the top cloud never reaches
+#     the concatenation node ("transformed_raw_points[.../top/pointcloud_before_sync] is nullptr, skipping pointcloud publish"), NDT then often
+#     has "No InputSource", and CenterPoint gets (almost) empty clouds (11-42 % non-empty lists, mean 0.1-0.7 objects instead of 92-100 % and
+#     10-12) even though it keeps publishing at 10 Hz. Evidence, same day and host, -r 0.2, --attempts 1 --top-wait 0, host rmem_max raised:
+#       image stock config, buffer min=10MB granted (5 runs)               5 of 5 healthy, 0 "nullptr, skipping" lines, top lidar 10 Hz
+#       same config with the cap max="208kB" (= the old 425984 bytes) (5)  0 of 5 healthy, 296-297 "nullptr, skipping" lines per run
+#     and, still raised, the default invocation (-r 1.0, --dds unicast, whose xml asks max=10MB): 3 of 3 healthy at the first attempt.
+#     Before the sysctl (small buffer): 0.2x healthy in 0 of 7 and 1 of 2 verified starts, 1.0x in 3 of 4 and 2 of 2. That rate dependence
+#     is NOT explained by the buffer finding (small samples; mechanism unknown); with the buffer fixed every run so far was healthy at both rates.
+#     FIX (needs root, host-global, cannot be set from a container): sudo sysctl -w net.core.rmem_max=2147483647 and persist it:
+#       echo 'net.core.rmem_max=2147483647' | sudo tee /etc/sysctl.d/99-ttaw-dds.conf
+#     Without it the script prints a WARNING at start and the attempts restart the stack in vain. Mitigation kept: every attempt is judged
+#     (early: steady top stream within --top-wait s; late: logging_verdict.py on the detection lists) and an unhealthy one restarts the whole
+#     stack, up to --attempts. Tried without effect before the cause was known: --dds unicast, --dds fastrtps, priming /clock, --bag-first.
 #     Planning simulators are not affected (no big sensor messages).
-#   * Rate: the flake depends on --rate. Independent verification: 0.2x healthy in 0 of 7 stack starts, 1.0x healthy at the first attempt in
-#     3 of 4; the author's own tally over both rates was 7 of 20. Hence the default 1.0. That is an observation, not an explanation: the root
-#     cause is still unknown, and 1.0x is no guarantee (the --attempts restarts stay).
 # PREREQUISITES  scripts/autoware/build_overlay.sh, scripts/data/fetch_autoware_samples.sh, scripts/data/fetch_ml_models.sh
 #   (lidar_centerpoint; the traffic-light bundles too unless --no-traffic-light). TensorRT engines are built on first start and cached
 #   next to the ONNX files in $AUTOWARE_DATA (scripts/autoware/build_trt_engines.sh pre-builds them, ~15 min for everything).
@@ -119,6 +120,10 @@ EOF
 WINDOW="$(python3 -c "print(int(float('$BAG_DURATION_S') / float('$RATE')) + 30)")"
 
 sim_dds_env   # validates --dds before anything is created
+RMEM_NOW="$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)"
+if [ "$RMEM_NOW" -lt 5242880 ]; then
+  sim_log "WARNING: host net.core.rmem_max=$RMEM_NOW is below 5 MB: the 760 KB messages of the 128-channel top lidar will most likely lose fragments and the run will be UNHEALTHY (cause of the known flake, see NOTES). Fix: sudo sysctl -w net.core.rmem_max=2147483647 (persist in /etc/sysctl.d/99-ttaw-dds.conf)"
+fi
 sim_new_run_dir "logging_${LIDAR_MODEL//\//-}_r${RATE}${LABEL:+_$LABEL}"
 trap 'sim_container_down' EXIT; trap 'exit 130' INT; trap 'exit 143' TERM   # a trapped signal must END the script (the EXIT trap then stops the container once)
 sim_container_up
@@ -137,11 +142,11 @@ TIMING_RE='lidar_centerpoint.*/debug/|/debug/(processing_time_ms|pipeline_latenc
 MON_ARGS=(--use-sim-time --seconds "$WINDOW" --rate-regex "$RATE_RE" --timing "$TIMING_RE" --report "$SIM_RUN_CDIR/monitor.json")
 [ "$INIT_GNSS" = 1 ] && MON_ARGS+=(--init-gnss)
 
-# Known flake on this host (see NOTES in the header): in a large share of the stack starts the Nebula decoder of the 128-channel top
-# lidar never (or only sporadically) produces a cloud, the concatenation node then drops frames ("transformed_raw_points[top] is
-# nullptr"), NDT gets no input and CenterPoint sees (almost) empty clouds. Each attempt is therefore judged twice: early (does the top
-# lidar chain deliver a steady stream within TOP_WAIT s of the bag start?) and at the end (verdict on the detection lists). An unhealthy
-# attempt is logged, kept (launch_attemptN.log, monitor_attemptN.json) and the whole stack restarted, up to --attempts times.
+# Known flake (cause: host net.core.rmem_max too small for the 760 KB top-lidar messages, see NOTES in the header): the Nebula decoder of
+# the 128-channel top lidar then never (or only sporadically) produces a cloud, the concatenation node drops frames ("transformed_raw_points[top]
+# is nullptr"), NDT gets no input and CenterPoint sees (almost) empty clouds. Each attempt is judged twice: early (does the top lidar chain
+# deliver a steady stream within TOP_WAIT s of the bag start?) and at the end (verdict on the detection lists). An unhealthy attempt is
+# logged, kept (launch_attemptN.log, monitor_attemptN.json) and the whole stack restarted, up to --attempts times.
 ATTEMPT=0; rc=0
 sim_gpu_sampler_start
 ( while sleep 1; do echo "$(date +%T) $(cut -d' ' -f1-3 /proc/loadavg)"; done >"$SIM_RUN_DIR/host_loadavg.txt" 2>/dev/null ) &

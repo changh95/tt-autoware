@@ -62,7 +62,9 @@
 #     "failed to create domain". So when the host rmem_max is below 5242880 this script points
 #     CYCLONEDDS_URI at cyclonedds_ttaw.xml (same config, small minimum buffer). After the host admin runs
 #       sudo sysctl -w net.core.rmem_max=2147483647
-#     the stock config is used again automatically. Override with TTAW_AW_DDS=stock|relaxed|auto;
+#     the stock config is used again automatically. The small buffer is not just a workaround: it is the cause of the logging
+#     simulator's lost top-lidar clouds (760 KB messages, see run_logging_sim.sh NOTES), so raise rmem_max for perception work.
+#     Override with TTAW_AW_DDS=stock|relaxed|auto;
 #     TTAW_AW_QUIET=1 silences the note run.sh prints when it picks the relaxed config.
 #   * DDS stays inside one container (lo only). To run several processes, use --detach + --exec.
 #     --net host is accepted but then neither NET_ADMIN nor --sysctl is applied and the host's lo has no
@@ -204,7 +206,7 @@ case "${TTAW_AW_DDS:-auto}" in
   stock)   ;;
   relaxed) ARGS+=(-v "$SCRIPT_DIR/cyclonedds_ttaw.xml:/etc/ttaw/cyclonedds.xml:ro" -e CYCLONEDDS_URI=file:///etc/ttaw/cyclonedds.xml) ;;
   auto)    if [ "$RMEM" -lt 5242880 ]; then
-             [ "$DRY" = 1 ] || [ "${TTAW_AW_QUIET:-0}" = 1 ] || echo "[run.sh] host net.core.rmem_max=$RMEM < 5242880: using relaxed CycloneDDS config (cyclonedds_ttaw.xml); see --help NOTES" >&2
+             [ "$DRY" = 1 ] || [ "${TTAW_AW_QUIET:-0}" = 1 ] || echo "[run.sh] host net.core.rmem_max=$RMEM < 5242880: using relaxed CycloneDDS config (cyclonedds_ttaw.xml). The small receive buffer makes the 128-channel top lidar of the logging-simulator sample bag lose clouds; raise it: sudo sysctl -w net.core.rmem_max=2147483647 (see --help NOTES)" >&2
              ARGS+=(-v "$SCRIPT_DIR/cyclonedds_ttaw.xml:/etc/ttaw/cyclonedds.xml:ro" -e CYCLONEDDS_URI=file:///etc/ttaw/cyclonedds.xml)
            fi ;;
   *)       die "TTAW_AW_DDS must be stock, relaxed or auto" ;;

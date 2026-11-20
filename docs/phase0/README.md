@@ -14,7 +14,7 @@ track document: `tt.md` at the end, `autoware.md` part 5, which also covers the 
 | --- | --- | --- |
 | 5090, stock Planning simulator | **pass.** Drives the 91 / 225 / 417 m routes to ARRIVED, `/planning/trajectory` 10.0 Hz. (It uses no TensorRT: dummy perception and the rule-based planner.) | `autoware.md` part 4 |
 | 5090, Planning simulator with the Diffusion Planner (`planning_setting:=diffusion_planner`, TensorRT) | **pass.** Same three routes to ARRIVED, 10.0 Hz, `inference_time_ms` median 8.8 ms | part 4 |
-| 5090, Logging simulator with CenterPoint (TensorRT) | **conditional pass.** Healthy runs publish 9.1 to 9.7 detection lists per second, 92 to 100 percent non-empty, 10 to 12 objects on average, `processing_time_ms` 3.5 ms. But the sample bag's 128-channel top lidar often does not deliver clouds (flaky, root cause unknown); the script detects an unhealthy start, retries and reports honestly. Default is now real time (`-r 1.0`), healthy in 5 of 6 verified first attempts; the Autoware docs' `-r 0.2` was healthy in 1 of 9 verified starts (small samples, so the rate dependence is an observation, not an established cause) | part 4 and 5 |
+| 5090, Logging simulator with CenterPoint (TensorRT) | **pass with the host `net.core.rmem_max` raised** (fails without it, see the flake below). Healthy runs publish 9.1 to 10.2 detection lists per second, 92 to 100 percent non-empty, 10 to 12 objects on average, `processing_time_ms` 3.5 to 3.9 ms. The long-standing flake (the sample bag's 128-channel top lidar often delivered no clouds) was caused by the CycloneDDS receive buffer: the top lidar's messages are about 760 KB and the default `rmem_max` limits a socket to 425984 bytes. Same day, same host, one config attribute changed, `-r 0.2`, five runs each: 10 MB buffer 5 of 5 healthy (top lidar 10 Hz, 0 "nullptr, skipping" lines), old effective buffer 0 of 5 (296 to 297 lines per run); the default invocation (`-r 1.0`) was healthy 3 of 3. The script now warns at start when `rmem_max` is below 5 MB. The sysctl is not persistent yet (see open item 1) | part 5 and `autoware.md` known problem 1 |
 | p150a, Diffusion Planner server answers a sample request | **pass** (`dispatch=eth`, grid 12x10, ADE/FDE 0.0079 / 0.0192 m against the package's fp32 CPU reference, not against TensorRT) | `tt.md` part 2 |
 | p150a, CenterPoint server answers a sample request | **pass** for base and tiny: base 10/10, tiny 3/3 detections vs the reference (recall and precision 1.0) | `tt.md` part 3 |
 
@@ -48,7 +48,8 @@ Plan corrections from the earlier read-only recon are in `recon-findings.md` and
 - Autoware is the prebuilt `universe-devel-cuda-humble-2.0.0` image plus a 55-package overlay of universe `9ceaccf` and launch
   `f8385426` (7 minutes cold). The image's Diffusion Planner and CenterPoint already equal `9ceaccf`; 12 packages differ.
 - The host `net.core.rmem_max` (212992) breaks the image's stock CycloneDDS config (every ROS 2 process dies), so `run.sh` and the
-  simulator scripts use a relaxed config from the repo. An optional `sudo sysctl` removes the workaround.
+  simulator scripts use a relaxed config from the repo. That small buffer is also the cause of the logging-simulator flake (above), so the
+  `sudo sysctl` below is needed for perception work, not just a convenience.
 - `planning_setting:=diffusion_planner` needs `ros-humble-demo-nodes-cpp`, which the image lacks; the scripts `apt-get install` it
   inside each new container (30 s, needs network).
 - At this Autoware pin the final planner output is `/planning/trajectory` (not `/planning/scenario_planning/trajectory`), and the
@@ -60,10 +61,9 @@ Plan corrections from the earlier read-only recon are in `recon-findings.md` and
 
 ## Open items and decisions for the user
 
-1. **The logging simulator flake.** The decisive experiment needs sudo: `sudo sysctl -w net.core.rmem_max=2147483647` (not persistent;
-   reverts at reboot), then compare like with like: `scripts/autoware/run_logging_sim.sh --rate 0.2 --dds relaxed --attempts 1 --top-wait 0` five times before and five
-   times after the sysctl (control: 1 healthy of 9 verified starts at 0.2x). Do not compare with the 7 of 20 recorded earlier: that mixes both
-   rates and three DDS setups. The verifier's counters argue against UDP buffer overflow, so it may change nothing.
+1. **Make the host setting permanent.** `net.core.rmem_max` is currently raised at runtime only (done by the user on 2026-11-21) and reverts at reboot,
+   after which the logging simulator is unhealthy again. Persist it (needs sudo): `echo 'net.core.rmem_max=2147483647' | sudo tee /etc/sysctl.d/99-ttaw-dds.conf`.
+   The flake experiment itself is finished (`autoware.md` known problem 1); the Planning simulators and the TT servers do not need the setting.
 2. **A derived Autoware image** with `ros-humble-demo-nodes-cpp` (a `FROM` line plus one `apt-get`, selected through `TTAW_AW_IMAGE`)
    would remove the network dependency of Diffusion Planner mode. Recommended for Phase 1; not done because it changes the image strategy.
 3. **Diffusion Planner baseline.** Decide whether the stationary-car behaviour above is acceptable as the baseline the TT side must
@@ -95,7 +95,7 @@ scripts/autoware/build_overlay.sh                     # pinned overlay (about 7 
 scripts/autoware/build_trt_engines.sh                 # TensorRT engines for this GPU (about 15 min cold)
 scripts/autoware/run_planning_sim.sh --planner stock --route short
 scripts/autoware/run_planning_sim.sh --planner diffusion_planner --route short
-scripts/autoware/run_logging_sim.sh                   # real time; exit 0 = healthy
+scripts/autoware/run_logging_sim.sh                   # real time; exit 0 = healthy; needs the host net.core.rmem_max raised (open item 1)
 scripts/tt/ttserve.sh preflight diffusion-planner     # then: start --wait, smoke, stop (takes the chip lock itself)
 ```
 

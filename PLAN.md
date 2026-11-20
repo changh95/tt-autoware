@@ -179,7 +179,7 @@ Phase 0 착수 전에 Machine 1에서 읽기 전용 정찰을 했고, 핵심 주
 - 커널 업데이트 고정(또는 업데이트 때마다 `tenstorrent` DKMS 재확인), 오래된 DKMS 2.5.0 항목 정리.
 - 지연 측정용 CPU governor를 `performance`로 변경.
 - `gh` 토큰의 tenstorrent 조직 SAML 재승인(현재는 익명 `curl`/`git` 사용).
-- 호스트 `net.core.rmem_max`(현재 212992)를 올리는 것(`sudo sysctl -w net.core.rmem_max=2147483647`, 재부팅하면 원복). 이미지의 기본 CycloneDDS 설정이 5 MB 이상을 요구해서 이 머신에서는 우리가 만든 완화 설정을 쓰고 있다. 정찰 때는 "한 컨테이너 안에서 돌리니 불필요"라고 적었지만 틀렸다. 로깅 시뮬레이터의 상단 라이다 플레이크(아래 Phase 0 실행 결과)가 이 버퍼 크기와 관련 있는지 가려내는 가장 싼 실험이기도 하다.
+- 호스트 `net.core.rmem_max`(현재 212992)를 올리는 것(`sudo sysctl -w net.core.rmem_max=2147483647`, 재부팅하면 원복). 이미지의 기본 CycloneDDS 설정이 5 MB 이상을 요구해서 이 머신에서는 우리가 만든 완화 설정을 쓰고 있다. 정찰 때는 "한 컨테이너 안에서 돌리니 불필요"라고 적었지만 틀렸다. 로깅 시뮬레이터의 상단 라이다 플레이크(아래 Phase 0 실행 결과)가 이 버퍼 크기와 관련 있는지 가려내는 가장 싼 실험이기도 하다. (결과: 이 플레이크의 원인으로 확인됨. 아래 Phase 0 실행 결과 참조.)
 
 진행 상황과 측정 결과는 `docs/phase0/`에 쌓는다.
 
@@ -193,7 +193,7 @@ Phase 0 착수 전에 Machine 1에서 읽기 전용 정찰을 했고, 핵심 주
 | --- | --- |
 | 5090, 스톡 Planning simulator | 통과. 91, 225, 417m 경로를 도착까지 주행, 출력 10Hz |
 | 5090, Diffusion Planner(TensorRT) Planning simulator | 통과. 같은 3개 경로 도착, `inference_time_ms` 중앙값 8.8ms |
-| 5090, CenterPoint(TensorRT) Logging simulator | 조건부 통과. 정상일 때 검출 리스트 9.1~9.7Hz, 비어 있지 않은 비율 92~100%, `processing_time_ms` 3.5ms. 다만 샘플 bag의 128채널 상단 라이다 클라우드가 자주 들어오지 않는 플레이크가 있다(원인 미상). 스크립트가 비정상 시작을 감지해 재시도하고, 끝까지 비정상이면 실패(종료 코드 1)로 보고한다. 기본 재생 속도를 1.0(실시간)으로 바꿨다 |
+| 5090, CenterPoint(TensorRT) Logging simulator | 통과(호스트 `net.core.rmem_max` 상향 전제). 정상일 때 검출 리스트 9.1~10.2Hz, 비어 있지 않은 비율 92~100%, `processing_time_ms` 3.5~3.9ms. 샘플 bag의 128채널 상단 라이다 클라우드가 자주 들어오던 플레이크의 **원인은 CycloneDDS 수신 버퍼가 작아서**였다(메시지 약 760KB, 기본 `rmem_max`로는 소켓당 425984바이트). 같은 날 같은 호스트에서 설정 하나만 바꿔 비교했다(0.2배속, 5회씩): 버퍼 10MB 5/5 정상(상단 라이다 10Hz, "nullptr, skipping" 0건), 이전 실효값(약 416KB)으로 되돌리면 0/5(실행마다 296~297건). 기본 호출(1.0배속)도 3/3 정상. sysctl 없이는 여전히 비정상으로 끝나며, 스크립트가 시작 때 경고한다. 영구 설정은 사용자가 `/etc/sysctl.d`에 넣어야 한다 |
 | p150a, Diffusion Planner 서버 | 통과. 서버 총 26.5ms(디바이스 21.0ms), 기준 궤적과 ADE/FDE 0.0079/0.0192m |
 | p150a, CenterPoint 서버 | 통과(base, tiny). 샘플 24.0ms / 14.3ms, PandaSet 2-sweep 클라우드 56.4ms / 47.0ms |
 
@@ -201,7 +201,7 @@ Phase 0 착수 전에 Machine 1에서 읽기 전용 정찰을 했고, 핵심 주
 
 - 가장 큰 불확실성이던 5090(sm_120)의 TensorRT 10.8은 문제가 없었다. DP, CenterPoint(base, tiny), YOLOX, 신호등 모델의 엔진이 모두 빌드되어 돌고, 수치는 onnxruntime과 TF32/fp16 허용 오차(rel-L2 1e-7~1.2e-2) 안에서 일치한다. 예외: 고정 범위 int8 YOLOX는 fp32 대비 cosine 0.94/0.78이고 sm_120 int8 커널 문제와 분리하지 못했으며, YOLOX-tiny와 보행자 신호 분류기는 ORT 기준이 없다. 또 **Diffusion Planner 엔진은 Autoware 플러그인(`IPluginV3`)을 아예 쓰지 않는다**. 위 정찰 결과의 "플러그인이 가장 큰 불확실성"은 해소되었다.
 - 이미지의 Diffusion Planner와 CenterPoint는 `9ceaccf`와 소스가 같다. 오버레이는 12개 패키지가 다른 부분과 Phase 1에서 고칠 부분을 담는다. 55개 패키지, 콜드 빌드 7분.
-- 호스트 `net.core.rmem_max`(212992) 때문에 이미지의 기본 CycloneDDS 설정으로는 모든 ROS 2 프로세스가 죽는다. 레포의 완화 설정을 자동으로 쓴다.
+- 호스트 `net.core.rmem_max`(212992) 때문에 이미지의 기본 CycloneDDS 설정으로는 모든 ROS 2 프로세스가 죽는다. 레포의 완화 설정을 자동으로 쓴다. 그런데 이 작은 버퍼가 로깅 시뮬레이터 플레이크의 원인이기도 했다. 인지 작업에는 `sudo sysctl -w net.core.rmem_max=2147483647`이 사실상 필수다(Planning simulator와 TT 서버는 필요 없다).
 - `planning_setting:=diffusion_planner`는 이미지에 없는 `ros-humble-demo-nodes-cpp`를 요구해서, 스크립트가 컨테이너마다 apt로 설치한다. Phase 1에서 파생 이미지를 만드는 것이 낫다(사용자 결정).
 - 이 Autoware 버전의 최종 플래너 출력 토픽은 `/planning/trajectory`다(`/planning/scenario_planning/trajectory`는 없다).
 - 이 머신에서 다시 잰 서버 부팅(펌웨어 19.15.0.0, 단일 측정): Diffusion Planner 콜드 120초 / 웜 9.3초, CenterPoint 콜드 30초(tiny 24초) / 웜 12.3초. Phase 5의 모델 교체 장면은 웜 9~13초를 기준으로 설계한다.
@@ -210,7 +210,7 @@ Phase 0 착수 전에 Machine 1에서 읽기 전용 정찰을 했고, 핵심 주
 
 **사용자 결정이 필요한 것**
 
-- 로깅 시뮬레이터 플레이크 원인을 가리는 실험: `sudo sysctl -w net.core.rmem_max=2147483647`(재부팅하면 원복) 후 `scripts/autoware/run_logging_sim.sh --rate 0.2 --dds relaxed --attempts 1 --top-wait 0`을 sysctl 전후로 5번씩 실행해 서로 비교한다(대조: 0.2배속에서 검증된 시작 9번 중 1번 정상). 앞서 기록한 7/20은 두 재생 속도와 세 DDS 설정을 섞은 값이라 비교 대상이 아니다. 독립 검증의 카운터는 UDP 버퍼 부족 가설에 불리해서, 바뀌지 않을 수도 있다.
+- 호스트 설정 영구화: 지금 `rmem_max`는 런타임 값이라 재부팅하면 212992로 돌아가 로깅 시뮬레이터가 다시 비정상이 된다. `echo 'net.core.rmem_max=2147483647' | sudo tee /etc/sysctl.d/99-ttaw-dds.conf`로 영구화한다(sudo 필요). 플레이크 실험 자체는 끝났다. 근거는 `docs/phase0/autoware.md`의 "Known problems" 1번이다.
 - Autoware 파생 이미지(`ros-humble-demo-nodes-cpp` 포함) 도입 여부.
 - 법무 검토 목록: PandaSet HF 미러, CC BY 4.0과 Dataset Terms, 샘플 rosbag, PandaSet 카메라 프레임(번호판이 식별된다).
 - `tt update`의 부작용 정리: 깨진 `~/.local/bin/tt-smi`와 `~/.tenstorrent-venv/bin/hf`, 실패 상태의 `tenstorrent-hugepages.service`, 오래된 DKMS 2.5.0 항목. 사용자의 다른 실험들(다른 tt-metal 체크아웃과 `tt-model` 이미지)은 펌웨어 19.15.0.0에서 시험하지 않았다.
