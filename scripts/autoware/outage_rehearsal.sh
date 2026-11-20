@@ -21,6 +21,14 @@
 # USAGE  scripts/autoware/outage_rehearsal.sh [--hold 8] [--settle 20] [--route short] [--label NAME] [--no-drill]
 #                                             [--trigger-speed 3] [--fallback-s 25] [--drive-timeout 90] [--fake NAME] [--sim NAME] [-- extra run_planning_sim.sh args]
 #   --no-drill   everything except step 5 (a baseline run: does the loop work against the fake server at all)
+#   --real NAME  (P1-7 run B, chip window W1) the server is the ALREADY RUNNING container NAME (the real tt-model container, started by
+#                scripts/tt/ttserve.sh ... --attach-net ttaw). No fake is started; the drill runs on NAME; this script never stops, removes or
+#                restarts it (its cleanup only reconnects it to the network if the drill left it disconnected). Extra records in real mode:
+#                `flock -n LOCK true` from this shell at the start of the drill, mid-hold, end of the hold and after the settle time (the chip lock
+#                must stay HELD: rc 1), the host loopback /health (--loopback-url, default http://127.0.0.1:20000/health) instead of the
+#                fake's, and `docker logs --timestamps NAME` of the drill window (drill_server_log.txt). --tt-url defaults to http://NAME:20000.
+#   --lock FILE  lock file for the --real flock checks (default $TTAW_CHIP_LOCK)
+#   --loopback-url URL   health URL on the host loopback for --real (default http://127.0.0.1:20000/health)
 # Output: the run directory of run_planning_sim.sh ($TTAW_HOME/logs/aw_sim/<UTC>_planning_diffusion_planner_tt_<route>_<label>/) gets
 #   drill.txt, drill_*.json (inspect, fake stats), recorder.jsonl, loadavg.txt, outage_report.{txt,json}; the console is <run dir>.console.txt next to it.
 # Environment: TTAW_SIM_ALLOW_OTHER_STACKS=1 is passed through to run_planning_sim.sh (see its header).
@@ -29,6 +37,7 @@ SD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../env.sh
 source "$SD/../env.sh"
 
+REAL=""; LOCKF=""; LOOPBACK="http://127.0.0.1:20000/health"; FAKE_OWNED=1; NEED_RECONNECT=0
 FAKE=ttaw-p15b-fake; SIM=ttaw-p15b-psim; NET=ttaw; HOLD=8; SETTLE=20; ROUTE=short; LABEL="n$(date +%H%M%S)"; DRILL=1
 TRIG_SPEED=3; FALLBACK=25; DRIVE_TIMEOUT=90; EXTRA=()
 FAKE_DIR="$(cd "$SD/../../overlay/src/autoware_tt_client/test" && pwd)"
@@ -44,6 +53,9 @@ while [ $# -gt 0 ]; do
     --fallback-s) FALLBACK="${2:?}"; shift 2 ;;
     --drive-timeout) DRIVE_TIMEOUT="${2:?}"; shift 2 ;;
     --fake) FAKE="${2:?}"; shift 2 ;;
+    --real) REAL="${2:?}"; shift 2 ;;
+    --lock) LOCKF="${2:?}"; shift 2 ;;
+    --loopback-url) LOOPBACK="${2:?}"; shift 2 ;;
     --sim) SIM="${2:?}"; shift 2 ;;
     -h|--help) sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     --) shift; EXTRA=("$@"); break ;;
@@ -52,10 +64,18 @@ while [ $# -gt 0 ]; do
 done
 log() { echo "[rehearsal $(date +%H:%M:%S)] $*" >&2; }
 now() { date -u +%s.%N; }
-for c in "$FAKE" "$SIM"; do
-  [[ "$c" =~ ^ttaw- ]] || { echo "container names must start with ttaw-" >&2; exit 2; }
-  docker inspect "$c" >/dev/null 2>&1 && { echo "container $c exists; refusing (remove it yourself if it is a leftover of yours)" >&2; exit 3; }
-done
+if [ -n "$REAL" ]; then
+  FAKE="$REAL"; FAKE_OWNED=0; : "${LOCKF:=${TTAW_CHIP_LOCK:-}}"
+  [ "$(docker inspect -f '{{.State.Running}}' "$FAKE" 2>/dev/null)" = true ] || { echo "--real: container $FAKE is not running" >&2; exit 3; }
+  [ -n "$LOCKF" ] || { echo "--real needs a lock file to check (--lock FILE or TTAW_CHIP_LOCK)" >&2; exit 2; }
+  [[ "$SIM" =~ ^ttaw- ]] || { echo "container names must start with ttaw-" >&2; exit 2; }
+  docker inspect "$SIM" >/dev/null 2>&1 && { echo "container $SIM exists; refusing" >&2; exit 3; }
+else
+  for c in "$FAKE" "$SIM"; do
+    [[ "$c" =~ ^ttaw- ]] || { echo "container names must start with ttaw-" >&2; exit 2; }
+    docker inspect "$c" >/dev/null 2>&1 && { echo "container $c exists; refusing (remove it yourself if it is a leftover of yours)" >&2; exit 3; }
+  done
+fi
 
 RUN=""; SIMPID=""; REC_PID=""; LOAD_PID=""; CONSOLE="$TTAW_HOME/logs/aw_sim/rehearsal_${LABEL}.console.txt"
 mkdir -p "$TTAW_HOME/logs/aw_sim"
@@ -63,24 +83,39 @@ cleanup() {
   [ -n "$LOAD_PID" ] && kill "$LOAD_PID" 2>/dev/null
   [ -n "$REC_PID" ] && kill "$REC_PID" 2>/dev/null
   if [ -n "$SIMPID" ] && kill -0 "$SIMPID" 2>/dev/null; then log "stopping run_planning_sim.sh (its trap stops the stack and the container)"; kill -TERM "$SIMPID" 2>/dev/null; wait "$SIMPID" 2>/dev/null; fi
-  for c in "$SIM" "$FAKE"; do
-    if docker inspect "$c" >/dev/null 2>&1; then docker stop -t 30 "$c" >/dev/null 2>&1; docker rm "$c" >/dev/null 2>&1; fi
-  done
+  # the --real server is never stopped or removed; if the drill left it off the network, put it back
+  if [ "$NEED_RECONNECT" = 1 ]; then log "cleanup: reconnecting $FAKE to $NET"; docker network connect "$NET" "$FAKE" 2>&1 | sed 's/^/  /' >&2; fi
+  if docker inspect "$SIM" >/dev/null 2>&1; then docker stop -t 30 "$SIM" >/dev/null 2>&1; docker rm "$SIM" >/dev/null 2>&1; fi
+  if [ "$FAKE_OWNED" = 1 ] && docker inspect "$FAKE" >/dev/null 2>&1; then docker stop -t 30 "$FAKE" >/dev/null 2>&1; docker rm "$FAKE" >/dev/null 2>&1; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT; trap 'exit 143' TERM
 
-py_get() { docker exec "$FAKE" python3 -I -c 'import sys, urllib.request as u; sys.stdout.write(u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=5).read().decode())' "$1"; }
+py_get() {
+  if [ "$FAKE_OWNED" = 1 ]; then
+    docker exec "$FAKE" python3 -I -c 'import sys, urllib.request as u; sys.stdout.write(u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=5).read().decode())' "$1"
+  else   # the real server: only its loopback publish, from the host (never docker exec into the tt-model container)
+    python3 -I -c 'import sys, urllib.request as u; sys.stdout.write(u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=5).read().decode())' "$LOOPBACK"
+  fi
+}
+flock_check() {   # real mode: the chip lock must stay held (rc 1). `flock -n` on a FREE lock would take it for an instant and rc would be 0.
+  local rc=0; flock -n "$LOCKF" true || rc=$?
+  rec "flock_n_$1=rc$rc at $(now) ($([ "$rc" = 1 ] && echo 'HELD, as required' || echo 'NOT HELD or error'))"
+}
 inspect_line() { docker inspect -f 'id={{.Id}} started={{.State.StartedAt}} running={{.State.Running}} restarts={{.RestartCount}} nets={{range $k,$v := .NetworkSettings.Networks}}{{$k}}:{{$v.IPAddress}},{{end}}' "$FAKE" 2>&1; }
 
-# ---- 1. fake server
+# ---- 1. the server: the fake (started here) or the real container (--real)
+if [ "$FAKE_OWNED" = 1 ]; then
 log "starting the fake server container $FAKE on $NET (no GPU)"
 TTAW_AW_QUIET=1 "$SD/run.sh" --no-gpu --detach --name "$FAKE" --ws "$WS" -v "$FAKE_DIR:/ttaw_fake:ro" -- \
   python3 -I -B /ttaw_fake/fake_ttaw_server.py --host 0.0.0.0 --port 20000 --ctl-port 20001 --response /ttaw_fake/data/response_empty_scene.json >/dev/null || { echo "cannot start $FAKE" >&2; exit 4; }
 for _ in $(seq 1 30); do py_get http://127.0.0.1:20000/health >/dev/null 2>&1 && break; sleep 0.5; done
 py_get http://127.0.0.1:20000/health >/dev/null 2>&1 || { echo "fake server did not come up" >&2; exit 4; }
+else
+py_get >/dev/null 2>&1 || log "WARNING: --real: $LOOPBACK not answering"
+fi
 FAKE_IP0="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$FAKE")"
-log "fake server up, $NET address $FAKE_IP0"
+log "server $FAKE up, $NET address $FAKE_IP0"
 
 # ---- 2. the closed loop
 log "starting run_planning_sim.sh --backend tt --no-gpu --route $ROUTE --tt-url http://$FAKE:20000 --name $SIM (console $CONSOLE)"
@@ -118,20 +153,24 @@ done
 # ---- 5. the drill
 D="$RUN/drill.txt"; : >"$D"
 rec() { echo "$*" >>"$D"; }
+fake_stats() { [ "$FAKE_OWNED" = 1 ] && py_get http://127.0.0.1:20001/stats >"$RUN/drill_fake_stats_$1.json" 2>&1; return 0; }   # the fake's own records; none for the real server
 if [ "$DRILL" = 1 ] && [ -f "$RUN/outage_trigger" ]; then
   rec "hold_requested_s=$HOLD"; rec "settle_s=$SETTLE"; rec "network=$NET"; rec "fake=$FAKE"; rec "sim=$SIM"
   rec "inspect_before=$(inspect_line)"
   docker network inspect "$NET" -f '{{range .Containers}}{{.Name}} {{.IPv4Address}}; {{end}}' >"$RUN/drill_network_before.txt" 2>&1
-  py_get http://127.0.0.1:20001/stats >"$RUN/drill_fake_stats_before.json" 2>&1
+  fake_stats before
   docker stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' >"$RUN/drill_docker_stats_before.txt" 2>&1
   rec "loadavg_before=$(cut -d' ' -f1-3 /proc/loadavg)"
+  [ "$FAKE_OWNED" = 0 ] && { rec "server_loopback_health_before=$(py_get 2>&1 | tr -d '\n' | cut -c1-200)"; flock_check start; }
+  NEED_RECONNECT=$((1 - FAKE_OWNED)); T_D0="$(now)"
   docker network disconnect "$NET" "$FAKE"; rc_d=$?; T_D="$(now)"
   rec "t_disconnect_returned=$T_D"; rec "disconnect_rc=$rc_d"
   log "disconnected $FAKE from $NET at $T_D (rc $rc_d)"
   T_MID="$(awk -v t="$T_D" -v h="$HOLD" 'BEGIN{printf "%.6f", t + h/2}')"
   sleep "$(awk -v n="$(now)" -v t="$T_MID" 'BEGIN{d=t-n; print (d>0?d:0)}')"
   rec "mid_hold_stamp=$(now)"; rec "inspect_mid_hold=$(inspect_line)"
-  py_get http://127.0.0.1:20001/stats >"$RUN/drill_fake_stats_mid.json" 2>&1
+  [ "$FAKE_OWNED" = 0 ] && flock_check mid_hold
+  fake_stats mid
   rec "fake_loopback_health_mid_hold=$(py_get http://127.0.0.1:20000/health 2>&1 | tr -d '\n' | cut -c1-200)"
   rec "sim_view_mid_hold=$(TTAW_AW_QUIET=1 "$SD/run.sh" --name "$SIM" --exec -- python3 -c "
 import socket
@@ -144,10 +183,12 @@ for h in ('$FAKE', '$FAKE_IP0'):
 " </dev/null 2>&1 | paste -sd'|' -)"
   T_END="$(awk -v t="$T_D" -v h="$HOLD" 'BEGIN{printf "%.6f", t + h}')"
   sleep "$(awk -v n="$(now)" -v t="$T_END" 'BEGIN{d=t-n; print (d>0?d:0)}')"
-  py_get http://127.0.0.1:20001/stats >"$RUN/drill_fake_stats_end_hold.json" 2>&1
+  fake_stats end_hold
   rec "inspect_end_hold=$(inspect_line)"
+  [ "$FAKE_OWNED" = 0 ] && flock_check end_hold
   rec "t_connect_start=$(now)"
   docker network connect "$NET" "$FAKE"; rc_c=$?; T_C="$(now)"
+  [ "$rc_c" = 0 ] && NEED_RECONNECT=0
   rec "t_connect_returned=$T_C"; rec "connect_rc=$rc_c"
   log "reconnected $FAKE to $NET at $T_C (rc $rc_c); actual hold $(awk -v a="$T_D" -v b="$T_C" 'BEGIN{printf "%.3f", b-a}') s"
   rec "inspect_after=$(inspect_line)"
@@ -155,12 +196,17 @@ for h in ('$FAKE', '$FAKE_IP0'):
   sleep "$SETTLE"
   rec "t_settle_end=$(now)"
   rec "inspect_final=$(inspect_line)"
-  py_get http://127.0.0.1:20001/stats >"$RUN/drill_fake_stats_final.json" 2>&1
+  if [ "$FAKE_OWNED" = 0 ]; then
+    flock_check after_settle
+    rec "server_loopback_health_after=$(py_get 2>&1 | tr -d '\n' | cut -c1-200)"
+    docker logs --timestamps --since "${T_D0%.*}" "$FAKE" >"$RUN/drill_server_log.txt" 2>&1   # the server's own log of the drill window (reads the log, touches nothing)
+  fi
+  fake_stats final
   docker network inspect "$NET" -f '{{range .Containers}}{{.Name}} {{.IPv4Address}}; {{end}}' >"$RUN/drill_network_after.txt" 2>&1
 else
   log "no drill (--no-drill or no trigger)"; rec "drill=skipped"
   sleep "$SETTLE"
-  py_get http://127.0.0.1:20001/stats >"$RUN/drill_fake_stats_final.json" 2>&1
+  fake_stats final
 fi
 
 # ---- 6. let the drive finish, then stop everything

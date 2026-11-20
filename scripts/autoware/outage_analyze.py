@@ -377,9 +377,42 @@ if ib and ia:
         % ("unchanged" if same_id else "CHANGED", "unchanged (%s)" % ib.get("started") if same_start else "CHANGED", REPORT["container"]["running_throughout"], ib.get("restarts")))
     say("  networks: before %s, inside the hold %s, after %s" % (ip(ib) or "-", ip(imid) or "(none)", ip(ia) or "-"))
 for k in ("inspect_before", "inspect_mid_hold", "inspect_end_hold", "inspect_after", "inspect_final", "fake_loopback_health_mid_hold", "sim_view_mid_hold",
+          "server_loopback_health_before", "server_loopback_health_after", "flock_n_start", "flock_n_mid_hold", "flock_n_end_hold", "flock_n_after_settle",
           "disconnect_rc", "connect_rc", "loadavg_before", "loadavg_after_connect", "run_planning_sim_rc"):
     if k in drill:
         say("  %s: %s" % (k, drill[k][:400]))
+
+# ---------------------------------------------------------------- the REAL server's own log (outage_rehearsal.sh --real: docker logs --timestamps)
+if os.path.exists(P("drill_server_log.txt")) and TD is not None and TC is not None:
+    import datetime
+    say("")
+    say("== the real server's log of the drill window (docker logs --timestamps; stamps are docker's receipt times, UTC, same host clock)")
+    rows = []
+    for line in open(P("drill_server_log.txt"), errors="replace"):
+        m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z (.*)", line)
+        if not m:
+            continue
+        t = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc).timestamp() + float("0" + (m.group(2) or ".0"))
+        rows.append((t, m.group(3).rstrip()))
+    posts = [(t, x) for t, x in rows if "POST /predict" in x]
+    gets = [(t, x) for t, x in rows if "GET /health" in x]
+    say("  %d log lines, %d 'POST /predict', %d 'GET /health'" % (len(rows), len(posts), len(gets)))
+    REPORT["server_log"] = {"lines": len(rows), "post_predict": len(posts), "get_health": len(gets)}
+    if posts:
+        before = [t for t, _ in posts if t <= TD]
+        mid = [t for t, _ in posts if TD < t < TC]
+        after = [t for t, _ in posts if t >= TC]
+        say("  POST /predict lines: %d up to the disconnect stamp, %d between the stamps, %d after the reconnect stamp" % (len(before), len(mid), len(after)))
+        REPORT["server_log"].update(predict_before=len(before), predict_between_stamps=len(mid), predict_after=len(after))
+        if mid:
+            say("  POST /predict BETWEEN THE STAMPS at %s s after the disconnect (a request that was already on the server when the path went away, or this script's probe)" % [round(t - TD, 3) for t in mid[:6]])
+        if after:
+            gaps = [round(b - a, 3) for a, b in zip(after, after[1:])]
+            say("  first POST /predict after the reconnect: %.3f s after the reconnect; gaps between the first 8 after it: %s s" % (after[0] - TC, gaps[:8]))
+            say("  (a stale request abandoned at the start of the outage would show as a POST arriving after the reconnect while the new client is still on probation: rehearsal N saw one 1.2 to 5 s after the reconnect)")
+    other = [x for _, x in rows if "POST /predict" not in x and "GET /health" not in x]
+    if other:
+        say("  other log lines (first 6): " + " | ".join(o[:140] for o in other[:6]))
 
 # ---------------------------------------------------------------- survival, drive result, load
 say("")

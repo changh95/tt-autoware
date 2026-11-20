@@ -11,11 +11,11 @@ still to come (P1-4 to P1-8 fill them; nothing below claims a result of those it
 | P1-1 CUDA-free load probe | done, see `design.md` section 6 (RESULT line) | `$TTAW_HOME/logs/p1_1/launch.log` |
 | P1-2 derived image | not part of this page | `scripts/autoware/Dockerfile.derived`, `build_derived_image.sh` (written by another lane; not reviewed here) |
 | **P1-3 scaffolding, staging workspace, build tooling, provenance, simulator flags** | **done, verified below (a)-(e)** | this page, "P1-3 verification record" |
-| P1-4 `autoware_tt_client`, probe CLI, fake server, rehearsal R | TODO | fills "Client" below |
+| P1-4 `autoware_tt_client`, probe CLI, fake server, rehearsal R | library, probe CLI, fake server and tests exist and were built and run in the P1-5 session (client: 49 tests, 0 failures) and against the real server in P1-6/P1-7; no separate P1-4 record and no record of the probe-level rehearsal R on this page (UNVERIFIED here; its node-level successors N and run B are recorded) | `overlay/src/autoware_tt_client/`, sections "P1-5", "Rehearsal N results", "P1-6 and P1-7 results" |
 | **P1-5 `TtInference`, planner patch, planner tests, README section** | **done, verified below ("P1-5")** | `overlay/patches/0001-diffusion-planner-tt-backend.patch` (sha256 `f8ba72a367b0`); scratch harness `$TTAW_HOME/logs/p1_5/` |
 | **P1-5b node-level outage rehearsal N** | **done (4 drills against the fake server, all chip-free), see "Rehearsal N results" at the end** | `scripts/autoware/outage_{rehearsal.sh,recorder.py,analyze.py}`; run directories `$TTAW_HOME/logs/aw_sim/*_planning_diffusion_planner_tt_short_{n0base,n1,n2,n4h5,n5h10}/` |
-| P1-6, P1-7 chip window W1 | TODO | |
-| P1-8 measure and record (`count_backend_diff.sh`, `backend-diff.md`, PLAN.md) | TODO | `count_backend_diff.sh` is not written yet |
+| **P1-6, P1-7 chip window W1** | **done 2026-11-21 (one server session, 12 min): wire contract, fixtures, latency, CUDA-free closed loop ARRIVED, outage drill on the real server. The 80 ms deadline rule (4.7) does NOT pass in full (idle p99 42.86 ms against 40 ms): the default is not frozen** | section "P1-6 and P1-7 results (chip window W1)" |
+| **P1-8 measure and record** (`count_backend_diff.sh`, `backend-diff.md`, PLAN.md) | **done: changed-lines table from real diffs, two routes agree; PLAN.md Phase 1 updated** | section "Changed lines (P1-8)", `docs/phase1/backend-diff.md` |
 
 ## The two workspaces and the rule between them
 
@@ -216,6 +216,8 @@ fake server from there, through `AMENT_PREFIX_PATH` or `$TTAW_FAKE_SERVER`); one
 
 ### Changed lines (design 5.4; `git diff --numstat` of the patch against the pin and `git apply --numstat` agree, `export` checks it)
 
+Superseded by the section "Changed lines (P1-8)" at the end of this page (computed by `scripts/autoware/count_backend_diff.sh`, with row G measured and the code-only counts made exact); the P1-5 figures below stay as recorded then.
+
 Counts are added + removed lines; "code" drops blank and comment-only lines (`//`, `/* */` continuation lines, `#`). Raw `-w` total 2,311 against 2,313: the one re-indented
 `normalize_input_data` line. Produced by `$TTAW_HOME/logs/p1_5/count_lines.py` from the exported patch (scratch).
 
@@ -311,7 +313,7 @@ flips them back to OFF), `overlay_test_result.txt` holds the last `--tests` resu
 
 ## Client (P1-4), rehearsals and chip window (P1-5b, P1-6, P1-7), measurements (P1-8)
 
-Empty on purpose: each item adds its section here with the command that produced every number (design P1-8: every number in the docs cites the run). P1-5b has its section below ("Rehearsal N results").
+Placeholder kept from P1-3. The results are in the sections below: "Rehearsal N results" (P1-5b), "P1-6 and P1-7 results (chip window W1)" and "Changed lines (P1-8)" at the end of this page, each with the command that produced its numbers (design P1-8: every number in the docs cites the run). There is no separate P1-4 section: see the status table.
 
 ## Rehearsal N results
 
@@ -439,3 +441,237 @@ is by entry count and modification times, not by that hash.
 - The stale-request mechanism (retransmission) is inferred from the arrival times, not traced.
 - The measured recovery depends on where the reconnect falls in the backoff cycle (0 to 2.1 s); four samples cover three phases, not the distribution.
 - For P1-7 run B: the same `outage_rehearsal.sh` steps apply (replace the fake by the real container name and add the `flock -n` checks); expect the emergency stop of the table above, one stale `/predict` in the server log after the reconnect, and a recovery of about 1.9 s with the 8 s hold.
+
+## P1-6 and P1-7 results (chip window W1)
+
+Work items P1-6 (real-server wire contract, fixtures, latency) and P1-7 (CUDA-free closed loop, outage drill on the real server), design 6, 7.3 and 4.7. Run on Machine 1,
+2026-11-20 21:41Z to 21:54Z (host clock KST, 06:41 to 06:54 on 2026-11-21): ONE server session, `ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw` at 21:41:38Z, one
+`ttserve.sh stop diffusion-planner` at 21:53:50Z (12 min 14 s from the start call to the last post-stop check; the chip lock was free at the start, lock wait 0.1 s). Everything below was run unless it says
+UNVERIFIED. Raw material (console logs, probe outputs, scripts, `wire_results.json`): `$TTAW_HOME/logs/p1_6/`; run directories `$TTAW_HOME/logs/aw_sim/20261120T214548Z_..._tt_short_p17a`, `..._p17a2`,
+`..._p17b` (and `..._p17dry`, `..._p17regr`, the chip-free script tests). Every Autoware container was `--no-gpu` (each `provenance.txt`: `gpu: none`, `CUDA_VISIBLE_DEVICES in container: []`,
+`nvidia device nodes in container: []`, `BASELINE: NO (planner patched ..., patch sha256 f8ba72a367b0)`). The planner is the P1-5 patch built in `aw_ws_tt` (unchanged, `overlay_sync.sh status`: worktree equals the tracked patch),
+the client is `autoware_tt_client` 0.1.0 as built there; nothing in `aw_ws` was mounted or written.
+
+### The server session
+
+| Step | Result |
+| --- | --- |
+| `ttserve.sh preflight diffusion-planner` | OK: FW 19.15.0.0, KMD 2.11.0, 3 of 4 1G hugepages free, lock free (`flock -n` succeeded), port free; only `ttaw-aw-viz` (owner, no chip) running |
+| `start ... --attach-net ttaw` | READY 9.3 s after the start call (warm boot, as Phase 0: 9.3 s), exit 0 (not 4), `boot_ms` 6,901, warm-up 2,426 ms; `/info`: `dispatch=eth grid=12x10 cqs=1 fallback=None`; in-network URL `http://tt-model-diffusion-planner-p150-default:20000`; the container sat on `bridge` (172.17.0.2) and `ttaw` (172.18.0.4) |
+| `flock -n $TTAW_CHIP_LOCK true` from my shell | FAILED (= held) at 21:41:52Z, and at all four drill checks below |
+| `ttserve.sh stop` | `clean shutdown 1.3 s` (total 1.5 s), SIGTERM only; post-stop: container removed, flock free, fuser empty, 3 of 4 hugepages free, `tt-smi -s` FW 19.15.0.0, 0 kernel-log lines. `status`, `preflight` and `flock -n` (21:53:59Z) say the chip is free. No `kill -9`, `tt-smi -r`, `docker kill`; no other container of the owner was touched |
+
+### P1-6: wire contract against the real server
+
+Method. Fixtures: `scripts/tt/dp_make_fixture_inputs.py` converted the two package samples to STORED npz (15 float32 members, 1,317,548 B each, 1,756,732 B as base64; request body 1,756,868 B with the tt parameters).
+`scripts/tt/dp_wire_contract.py` (host python3 + numpy, stdlib HTTP, loopback publish) sent default-parameter and tt-parameter requests for both samples, error requests and repeats; the C++ side was `tt_client_probe`
+(`/ws/install/autoware_tt_client/lib/autoware_tt_client/tt_client_probe`) in the `--no-gpu` container `ttaw-p16-probe` on `ttaw` (the in-network path of the node). Scripts are the scratch copies that ran, with one path made relative to `$TTAW_HOME`.
+
+Claims of design 3 and 4 against the real server (CONFIRMED unless it says otherwise):
+
+| Claim | Observed |
+| --- | --- |
+| `GET /health` always 200 with `status`, `model`, `device`, `error` | CONFIRMED: `{"status":"ok","model":"diffusion-planner-p150","device":{...},"error":null}`; `/v1/health` identical; `/info` has `runtime_params` (window 8, threshold 0.3, keep offset -1.25, `return_denoising_steps` false), `input.batch_size` 1, `max_body_bytes` 268,435,456. `starting`/`error` statuses were not observable (the server was never restarted): UNVERIFIED on the real server, read in `app.py` |
+| `/predict` framing `{"inputs":{"format":"npz","data":b64},"params":{...},"output_format":"npz"}` | CONFIRMED, HTTP 200 for both samples with the 1.75 MB body (no size problem; limit is 256 MB) |
+| `Content-Type: application/json` is needed | CONFIRMED: no header or `text/plain` -> 422 (`model_attributes_type`) |
+| npz reply layout | CONFIRMED: keys `columns, frame_id ("base_link"), meta, model, num_poses, predicted_agents, timing_ms, trajectory, turn_indicator, arrays`; `arrays` has only `poses`: `{"format":"npz","key":"poses","dtype":"float32","shape":[80,7],"data":b64}`; `predicted_agents` `[n,80,5]` (88 and 12 neighbours); the JSON `trajectory` rounded to 4 decimals equals the rounded `arrays.poses` in both samples. `meta` also carries `predicted_agent_columns`, `time_from_start_s`, `valid_counts` |
+| `meta.predicted_agent_rows` = non-zero rows of `neighbor_agents_past` (the local cross-check rule) | CONFIRMED in both samples (88 of 88 rows, 12 of 12) |
+| `meta.force_stop` is false with `stopping_threshold=0` | CONFIRMED (both samples); raw poses: `arrays.poses` vs the default-parameter reply differ by at most 5e-5 in x, y, yaw, cos, sin (the 4-decimal rounding) and by 0.35 m/s and 3.4 m/s^2 (kashiwanoha_dense) or 0.36 m/s and 2.46 m/s^2 (straight_road) in velocity and acceleration (smoothing off vs on) |
+| `turn_indicator.logits` are RAW (before the keep offset) | CONFIRMED: the log-ratios of consecutive `probabilities` minus those of the returned `logits` are 0, 0, 0 and exactly -1.25 (index 4 against 3) in both samples, i.e. `probabilities` = softmax of the logits with the keep offset -1.25 added at index 4 and the returned `logits` carry no offset (the `probabilities` sum to 0.9999, a uniform 1e-4 server quirk, so a direct comparison shows 1e-4). 5 values, float32 precision |
+| npz blobs in replies are STORED with ZIP64 local headers | CONFIRMED and EXTENDED: both `arrays.poses` and `predicted_agents` have compression 0, local-header size fields `0xffffffff`, extra field 20 bytes. CORRECTION to the committed fake-server fixture `response_3_neighbors.json`: its `arrays.poses` has plain 32-bit sizes (`0x940`); the real server's does not. The C++ reader handles both (the parity test below reads the real blobs) |
+| Error codes | 400 with `{"detail": "<text>"}` for request-content errors (no `inputs`; `inputs.arrays` missing for json; bad base64; junk npz; missing key `lanes`; wrong shape `(1,9)`; `velocity_smoothing_window` 0 or 80; `stopping_threshold` -1; unknown param `bogus`; non-int window); 422 with `{"detail":[{type,loc,msg,...}]}` (a LIST, not a string) for malformed JSON, empty body, wrong content type, unknown `inputs.format`/`output_format`; 404 unknown path; 405 `GET /predict`. float64 tensors are ACCEPTED (200). 503 `model is still starting` and 500 `inference failed` were not provoked (would need a restart or a device fault): UNVERIFIED on the real server |
+| Determinism | NEW: two identical requests give bitwise equal `poses`, `predicted_agents` and `logits` (both samples); and the C++ probe's reply equals the Python client's bit for bit in poses, agents, logits and rows (both samples) |
+| `Expect: 100-continue` (design 4.3, measured "with and without") | The server answers a raw `Expect: 100-continue` request with `HTTP/1.1 100 Continue` after 1.0 ms. The probe with libcurl's default `Expect` (`--with-expect`): 19 calls rtt p50 41.92 ms, 0 errors; with the header removed: 19 calls p50 41.49 ms. No 1 s stall, so with this server the pitfall of 4.3 does not occur; keeping the header disabled costs nothing (it is the safe choice for any server that does not answer 100) |
+| Keep-alive (design 4.3: uvicorn's idle timeout UNVERIFIED) | NEW: a kept connection was reused after gaps of 3 s and 4.5 s and replaced by a NEW connection after 5.5 s and 10 s (probe `newconn=1`, connect 0.16 ms), with no error and no extra latency (rtt 43.0 to 43.9 ms): the server closes idle connections at about 5 s (uvicorn's default `timeout_keep_alive`; not read from the process). libcurl detected the closed connection before sending, so no failed tick was seen in 4 idle-gap cases; a request racing the exact 5 s boundary was not tried. At the node's 10 Hz the connection is never idle (0 new connections in 600 probe calls) |
+| ADE/FDE against `*.reference.json` within the smoke gates (ADE <= 0.3, FDE <= 1.0 m) | kashiwanoha_dense ADE 0.0079 m, FDE 0.0192 m (identical to the Phase 0 smoke); straight_road ADE 0.0089 m, FDE 0.0015 m. Both are fp32-CPU-reference distances, not TensorRT distances |
+| First request after READY (4.7 note) | 52.9 ms client round trip (server total 44.6, decode 17.9), the second 43.0 ms: no large one-off cost like the CenterPoint server's |
+
+Fixtures (outside git, `$TTAW_DATA/fixtures/dp_tt/`, layout of `TTAW_FIXTURES`; the raw server bytes): `kashiwanoha_dense.inputs.npz` 1,317,548 B, `kashiwanoha_dense.tt.response.json` 197,443 B,
+`kashiwanoha_dense.default.response.json` 193,985 B, `straight_road.inputs.npz` 1,317,548 B, `straight_road.tt.response.json` 34,909 B, `straight_road.default.response.json` 31,445 B (3,092,878 B in all; `*.npz` is git-ignored).
+`$TTAW_DATA/fixtures/dp_tt_scratch/` (two files of about 197 KB and 35 KB, the probe's two replies; they are the only retained copy of the bitwise C++-probe vs Python-client comparison, keep them as evidence or regenerate) is scratch. sha256 prefixes of the inputs: `92bd28013cf96acb`, `e1733fe255e0f8b2`.
+
+Parity test on the recorded real responses (design 3; `TtParityTest.NodePostprocessingEqualsTheServerOnRecordedResponses`, run in the `--no-gpu` container with `TTAW_FIXTURES=/ttaw_data/fixtures/dp_tt`,
+`cd /ws/build/autoware_diffusion_planner && ROS_DOMAIN_ID=77 ./test_diffusion_planner --gtest_filter=...`): PASSED.
+`kashiwanoha_dense`: max |node - server| position 4.95e-5 m, yaw 4.87e-5 rad, velocity 4.94e-5 m/s, acceleration 4.91e-5 m/s^2 over 80 points; `straight_road`: 4.88e-5 m, 4.95e-5 rad, 4.98e-5 m/s, 4.99e-5 m/s^2.
+These are the 4-decimal rounding of the server's JSON `trajectory` (tolerances 1e-3, 1e-3, 3e-3), the same order as the made-up-fixture run of P1-5 (5e-5). The node's `parse_predictions` + `create_ego_trajectory` on a real tt-parameter reply therefore
+reproduce the server's own default-parameter velocity and acceleration on two real scenes (one with 88 neighbours). As the design says, this does not compare TT with TensorRT.
+
+### P1-6: latency of the 1.75 MB request (design 4.6, 4.7)
+
+Client: `tt_client_probe --url http://tt-model-diffusion-planner-p150-default:20000 --npz kashiwanoha_dense.inputs.npz --params tt --output-format npz --n 301 --period-ms 100 --timeout-ms 500` in `ttaw-p16-probe` (10 Hz pacing; the 500 ms
+timeout is only there so that the distribution is measured; the call one is dropped: it also carries the health probe and the connect, 43.0 ms idle, 45.5 ms loaded). 300 calls per condition, 0 errors, 0 new connections.
+Idle: host load average 0.5 before and 0.7 after. Loaded: 8 busy-loop processes (`bash -c 'while :; do :; done'`, un-niced) started 6 s before and running throughout (60 s limit); `top` right after the run showed 26.8 % user over the 32 hardware threads (about 8.6 busy cores);
+the 1-minute load average rose from 1.8 to 4.8 only because it lags. Scene: kashiwanoha_dense (88 neighbours, 197 KB reply, the heavier of the two replies; the request is 1.75 MB for every scene). Percentiles by linear interpolation; files `lat_idle.txt`, `lat_loaded.txt`, `lat_*.stats.json`
+(`scripts/tt/dp_probe_latency_stats.py`).
+
+| ms (n = 300) | idle p50 | idle p95 | idle p99 | idle max | loaded p50 | loaded p95 | loaded p99 | loaded max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| client round trip | 41.48 | 42.08 | 42.86 | 43.25 | 42.76 | 50.74 | 56.04 | 57.78 |
+| server `timing_ms.total` | 37.19 | 37.79 | 38.60 | 38.99 | 37.91 | 45.56 | 50.70 | 52.63 |
+| server `timing_ms.decode` | 13.45 | 13.97 | 14.74 | 15.17 | 13.89 | 21.72 | 25.90 | 27.34 |
+| round trip minus server total | 4.24 | 4.62 | 4.78 | 4.89 | 4.82 | 5.48 | 5.76 | 6.16 |
+
+The fastest idle request took 40.63 ms; 0 idle and 49 loaded requests were at or above 45 ms, 16 loaded requests above 50 ms, none above 58 ms. For comparison Phase 0 (150 KB body, 20 requests, FW 19.12): server total 26.6 ms, decode 3.45 ms, round trip 28.7 ms.
+So the 1.75 MB body costs about 10 ms in the server's `decode` stage (3.45 -> 13.45 ms; this is base64 + npz decoding, the stage the design named as UNMEASURED in 4.6) plus about 4 ms outside the server's stage clock (the FastAPI JSON body parse that runs before the handler, the 1.75 MB transfer, the client's reply parse), and the device stage is not larger (21.7 ms in the first tt-parameter request of this scene, 18.8 ms for the other scene, against 21.0 ms in Phase 0; single requests, not a distribution). Under 8 busy cores the server's decode stage grows (p99 25.9 ms) and so does the tail; the median hardly moves.
+
+Verdict on the 80 ms `request_timeout_ms` rule (design 4.7), rule as written: (a) idle round-trip p99 <= 40 ms: **FAILS** (p99 42.86 ms; even the fastest of the 300 idle requests, 40.63 ms, is above 40 ms, so this is a shift of the whole distribution, not a tail
+outlier; the 40 ms figure came from the 150 KB measurement); (b) loaded p99 <= 60 ms: met (56.04 ms); (c) loaded max below 80 ms: met (57.78 ms, none of the 300 reached 80 ms). Because (a) fails, **the default is not frozen**
+by the rule: it stays the provisional 80 ms in the code and the numbers go to the owner (design 4.7: choose among a larger deadline up to 100 ms minus the 3.6 ms non-inference share, a raw-octet route that removes most of the 13.5 ms decode, an async worker thread, or revising the
+40 ms threshold). What the data say about 80 ms itself: the worst request of 600 (idle and loaded) was 57.8 ms, 22 ms under the deadline; in the closed loops below the node-side `inference_time_ms` had max 42.4, 43.1 and 44.8 ms over 1,042 cycles with the whole planning stack running, and no client `timeout` line occurred outside the drill window
+(design 4.7: such a line would reopen the decision). That is evidence that 80 ms works on this machine with margin, not a pass of rule (a). Limits: 8 busy loops are not the full Autoware stack (the closed loops are the closer test), one machine, one session, 10 Hz pacing for 30 s per condition, no CPU-governor change.
+
+### P1-7 run A: the CUDA-free closed loop, `backend: tt`
+
+Command (the design's, plus a name and label): `TTAW_SIM_ALLOW_OTHER_STACKS=1 scripts/autoware/run_planning_sim.sh --backend tt --no-gpu --route short --ws $TTAW_HOME/aw_ws_tt --tt-url http://tt-model-diffusion-planner-p150-default:20000 --name ttaw-p17a-psim --label p17a`.
+Result: **RESULT criterion=ARRIVED**, 90.65 m in 34.6 s (31.6 s to ARRIVED), v_max 4.39 m/s; the Phase 2 reference with the Diffusion Planner on TensorRT is 90.4 m (`docs/phase0/autoware.md:398`). A second clean run with the recorder (`outage_rehearsal.sh --real ... --no-drill`, label `p17a2`) ARRIVED as well: 90.62 m in 34.5 s.
+
+| Quantity (`drive.json`) | run A (`p17a`) | run A2 (`p17a2`) |
+| --- | --- | --- |
+| `/planning/trajectory` rate | 10.001 Hz, period p50 100.0 ms, p95 101.1 ms, max 106.7 ms (n=346) | 10.001 Hz, p50 99.98, p95 101.3, max 105.8 ms (n=345) |
+| candidate trajectories (`.../diffusion_planner/candidate_trajectories`) | 10.0 Hz (n=346) | 383 messages in the recorder |
+| `inference_time_ms` (node, whole `infer()`: encode, round trip, decode) | median 40.44, mean 40.54, p95 41.39, max 42.37 ms | median 40.54, p95 41.62, max 43.12 ms |
+| node `processing_time_ms` | median 44.30, p95 45.40, max 46.88 ms | median 44.40, p95 45.54, max 46.71 ms |
+| planning validator / evaluator / trajectory modifier `processing_time_ms` median | 0.42 / 0.40 / 0.60 ms | |
+
+(TensorRT baseline, Phase 0: `inference_time_ms` median 8.8 ms, `processing_time_ms` 12.3 to 12.5 ms. The TT node cycle is 44 ms of the 100 ms period.) No pass/fail threshold: Phase 2 owns these. The replies on this empty road have no neighbours, so they are smaller than the 197 KB of the latency test.
+CUDA-free evidence: `/dev/nvidia*` absent and `CUDA_VISIBLE_DEVICES` empty in the container (`provenance.txt`); 0 lines `Inference will be disabled` / `Model not loaded` / `cudaError` in `launch.log` of A, A2 and B; 0 `process has died` (the whole planning stack ran in the GPU-less container: the open item of design 9, "whether any node other than the planner needs a GPU", is closed for this launch file and route);
+the node logged `Backend tt: inference on the server http://tt-model-diffusion-planner-p150-default:20000 (no model files ...` and the client `Unknown -> Up: first request succeeded`, and nothing else (no `Up -> Down`, no timeout) in A and A2.
+`inference_status` (A2 recorder): WARN x84 before the first inference (`Map data not loaded` 1, `No input data available for inference` 83), then OK x383 to the end of the run, no ERROR. The stack's other messages are the stock end-of-route ones (`trajectory has invalid point size (1)` after arrival, also in the Phase 0 TensorRT runs) and the usual `VehicleCmdFilter` noise.
+
+### P1-7 run B: the outage drill on the REAL server container
+
+How. The P1-5b script got a `--real NAME` mode (see "Changes to scripts" below); command: `TTAW_SIM_ALLOW_OTHER_STACKS=1 scripts/autoware/outage_rehearsal.sh --real tt-model-diffusion-planner-p150-default --hold 8 --settle 25 --drive-timeout 75 --label p17b --sim ttaw-p17b-psim`.
+It starts the simulator (`run_planning_sim.sh --backend tt --no-gpu ...`) and the recorder, waits for the trigger (ego faster than 3 m/s for 1 s: 4.14 m/s), then from the host: `flock -n` check, `docker network disconnect ttaw tt-model-diffusion-planner-p150-default`
+(stamp T0 = 1795211545.322 = 21:52:25.32Z), `flock -n` and loopback `/health` mid-hold, `flock -n` at the end of the hold, `docker network connect ttaw ...` (T1 = 1795211553.471), 25 s of observation, `flock -n` and `/health` again. The script never stops or removes the server container.
+Both docker commands returned 0.
+
+| Quantity (design 7.3 definitions) | Run B (real server) | Rehearsal N (fake, 4 drills) |
+| --- | --- | --- |
+| hold T1 - T0 | 8.149 s | 8.154 s (n1) |
+| detection delay (`Up -> Down` log stamp - T0) | **0.247 s** (design: within 1 s; estimate 0.3 to 0.5 s) | 0.277 to 0.370 s |
+| recovery (`Down -> Up` log stamp - T1) | **1.839 s** (design: at most 2 s plus one cycle = 2.1 s) | 0.718 to 1.927 s (1.87 to 1.93 s with the 8 s hold) |
+| logged outage; cross-check hold + recovery - detection | 9.74 s (7 probes); 9.741 s | 9.71 s; 9.711 s |
+| `inference_status` first ERROR after T0 / last ERROR / first OK | +0.046 / +9.846 / +9.992 s (101 ERROR messages in the outage window, 99 of them after T0, the first being the timeout one at -0.07 s; first OK 0.004 s after `Down -> Up`; 267 messages after, 0 not OK) | +0.01 to +0.08 / ... / +10.03 to +12.09 s |
+| planner trajectory gap (last before, first after) | -0.207 s to +9.996 s (10.20 s) | 10.20 s for the 8 s hold |
+| node never blocked: `inference_status` cycle interval from T0 - 0.5 s to T1 + 3 s | median 0.100 s, max 0.146 s (116 intervals) | max 0.165 to 0.167 s |
+
+Client sequence in the first second (from `inference_status`, one message per cycle; the stamp T0 is taken when the docker command returns, so the network went away slightly before it): -0.07 s `timeout: no reply within 80 ms`, -0.05 s and +0.05 s two `backoff: draining after a timeout`, +0.17 s `connect timed out (20 ms)`, +0.25 s `Could not resolve host: tt-model-diffusion-planner-p150-default` (third failure: Down),
+then probes at the backoff ladder 0.1, 0.3, 0.7, 1.5, 1.9, 1.9, 1.9 s, all failing with the name-resolution error, until the first probe after the reconnect (at +9.99 s: `GET /health` from the node's container, then `POST /predict` on probation) gave `Down -> Up: server answers again after an outage of 9.74 s, 7 probe(s)`. Exactly three client lines (`Unknown -> Up`, `Up -> Down`, `Down -> Up`); one `process started` for the planner, 0 `process has died`.
+
+What the real server's container and chip did (the V5 expectations of the design):
+- **The chip lock stayed held**: `flock -n $TTAW_CHIP_LOCK true` returned 1 (failed = held) at the start of the drill (T0 - 0.2 s), mid-hold (+4.0 s), at the end of the hold (+8.0 s) and after the settle time (+33 s), and at 21:41:52Z at the beginning of the window. `ttserve.sh status` before the drill: holder alive, `phase=ready`.
+- The container kept running: `docker inspect` before, mid-hold, end of hold, after and at the end of the run: the same id (`9f6f6466da25...`) and `StartedAt` (`2026-11-20T21:41:39.086503156Z`), `running=true`, `RestartCount 0`. Networks: `bridge:172.17.0.2,ttaw:172.18.0.4` before, `bridge:172.17.0.2` inside the hold, the same two addresses after the reconnect: **the container kept its `ttaw` address** (answers the IP question of design 4.3 for the real server; the simulator container was 172.18.0.5).
+- The loopback publish kept answering: `GET http://127.0.0.1:20000/health` -> `{"status":"ok",...}` before the drill, in the middle of the hold and after the settle time. From the simulator container inside the hold the name did not resolve (`Temporary failure in name resolution`) and the old address timed out, as with the fake.
+- The server's own log (`docker logs --timestamps`, uvicorn access lines): all 235 `POST /predict` in the window returned 200; the last one before the disconnect was 0.22 s before T0; none between T0 and T1; the first after the reconnect 1.839 s after T1 (the node's probation request, 0.040 s after the `GET /health` of its probe at 1.799 s); then 233 requests with gaps of 0.097 to 0.103 s (none off cadence).
+  **No stale request was seen**: rehearsal N (and the fake-server regression run of the edited script, `p17regr`: a whole 1,756,457-byte `POST /predict` 2.19 s after the reconnect) saw a request abandoned at the start of the outage arrive on the old connection after the reconnect; the real server's access log shows no extra request. A request that never completes its body would not appear in an access log, so
+  this says "no completed stale request", not "no stale bytes"; why the two servers differ was not traced. Design 7.3's expectation of "one extra `/predict` after the reconnect" is therefore NOT met on the real server (good news for the device slot).
+- The chip itself: not touched by the drill; the device kept serving at the same latency before and after (client `inference_time_ms` unchanged; max 44.76 ms over the whole run B).
+
+Downstream reaction (design 4.5, "UNVERIFIED until the drill"; times after T0; the column N is the range of the four fake-server drills of rehearsal N):
+
+| Step | Run B | N |
+| --- | --- | --- |
+| last `/planning/trajectory` before | -0.207 s | -0.11 to -0.20 s |
+| `topic_state_monitor_scenario_planning_trajectory` ERROR | +0.834 s | +0.82 to +0.98 s |
+| MRM `MRM_OPERATING` / `EMERGENCY_STOP` | +0.946 s | +0.92 to +1.06 s |
+| ego speed below 0.1 m/s (4.32 m/s at T0) | +3.65 s | +3.71 to +3.83 s |
+| MRM `MRM_SUCCEEDED` | +3.746 s | +3.72 to +3.86 s |
+| first new `/planning/trajectory` | +9.996 s | +5.87 to +12.10 s (hold-dependent) |
+| MRM back to `NORMAL` / `NONE` | +11.046 s | +11.04 to +13.12 s |
+| ego speed 5 s after `Down -> Up` | 3.37 m/s | 3.67 to 3.72 m/s |
+
+The reaction is the one of rehearsal N with a REAL plan: no candidate trajectory, no planner output, no `/planning/trajectory` between the stamps; the control command kept publishing (487 messages between the stamps); the stack's component state monitor timed out the trajectory (1 s), the MRM handler ran an emergency stop (the ego stopped in 3.65 s, 12.9 m driven from T0 to T1 + 5 s) and released it 1.05 s after the first new trajectory; the operation mode stayed AUTONOMOUS; the planning validator never left OK during the outage
+(its `trajectory_validation_size` ERRORs at +30 s are the stock end-of-route ones); `inference_status` returned to OK without a restart (the file-based claim of design 4.5 holds on the real server). **The vehicle still ARRIVED**: `criterion=ARRIVED`, 90.79 m in 45.2 s (A: 34.6 s), `run_planning_sim.sh` rc 0. The policy (publish nothing, no hold-last) is NOT changed here; it is the owner's call (8.1 item 3), and this is the information 4.5 asked for twice (rehearsal and real server agree).
+
+### Deviations, scope and what is still UNVERIFIED
+
+Deviations from the design (small):
+1. Container names `ttaw-p16-probe`, `ttaw-p17a-psim`, `ttaw-p17a2-psim`, `ttaw-p17b-psim` (task rule `ttaw-<item>-<something>`) instead of `ttaw-aw-psim-tt`; all removed. `TTAW_SIM_ALLOW_OTHER_STACKS=1` was set for every simulator run because the owner's idle RViz session `ttaw-aw-viz` was running (started 3 hours earlier, not touched; load average stayed between 0.5 and 4.8 during the window, 0.7 to 1.6 during run B).
+2. Run B and A2 use `outage_rehearsal.sh --real`, a mode added for this window; an extra run A2 (design has one run A) because `run_planning_sim.sh` alone records no `inference_status`. Run A itself is the plain script call.
+3. The latency client was `tt_client_probe` on the loopback of the `ttaw` network from a probe container, 1 call dropped, deadline 500 ms for the measurement; the load was 8 busy host loops, not a simulator stack (the closed loops above were run separately). The probe sends the numpy-written stored npz; the C++ writer of `TtInference` (`npz_stored_base64`) was exercised against the real server by every request of runs A, A2 and B (all 200, `inference_status` OK), not by a bit-for-bit comparison with a real scene.
+4. The recorded fixtures are the raw bytes of the Python client's replies (`dp_wire_contract.py`), not `tt_client_probe --out` (which re-serialises the JSON); the two were compared bitwise on the arrays.
+5. One drill (8 s hold) instead of the four of N: the designed run B.
+
+Not exercised (UNVERIFIED): `503 starting` and `500` replies of the real server; a SIGTERM with a request in flight (`ttserve.sh stop` ran idle, 1.3 s); an outage shorter than the 1 s topic timeout or starting at standstill; a real `ttserve.sh stop`/`start` during a run (excluded by the design); a request racing the 5 s keep-alive boundary; a three-route completion or any TT-vs-TensorRT trajectory comparison (Phase 2); the effect of the CPU governor; latency with the shared chip busy with another experiment's work (the chip was ours alone in the window).
+The rule (a) of 4.7 failed, so the 80 ms default is not frozen and the choice among the four options listed above is open for the owner; nothing in the code was changed for it.
+
+### Changes to scripts and files made in this window
+
+- `scripts/autoware/outage_rehearsal.sh`: option `--real NAME` (the server is the already running container NAME; no fake; the drill acts on it; `--lock FILE`, `--loopback-url URL`; `flock -n` checks at the start, mid-hold, end of hold and after the settle time; host loopback `/health` instead of the fake's; `docker logs --timestamps` of the drill window into `drill_server_log.txt`;
+  cleanup never stops or removes NAME and reconnects it to the network if the drill left it disconnected). The fake-server path is unchanged in behaviour (regression run `p17regr`, hold 4 s: detection 0.294 s, recovery 1.652 s, the stale request reproduced). The `--real` path was first rehearsed against a stand-in container (`p17dry`) with a scratch lock file; the stand-in survived and stayed attached.
+- `scripts/autoware/outage_analyze.py`: prints the `flock_n_*` records, the loopback health records and a section for `drill_server_log.txt` (POST/GET counts before, between and after the stamps, first request after the reconnect, cadence).
+- New: `scripts/tt/dp_make_fixture_inputs.py`, `scripts/tt/dp_wire_contract.py`, `scripts/tt/dp_probe_latency_stats.py` (the scratch scripts that produced the numbers above; the first and second need host numpy, the second needs the server on the loopback).
+- Not edited: `docs/phase1/design.md`, the status table at the top of this file (its P1-6/P1-7 row still says TODO), `aw_ws` (baseline), any git state.
+
+## Changed lines (P1-8)
+
+Work item P1-8 (design 5.4). Run on Machine 1, 2026-11-21 (system clock UTC 2026-11-20 22:07), host only: no container, no chip, no GPU, no server. The staging checkout `$TTAW_HOME/aw_ws_tt` and the
+repository were only READ (no `git add`, no commit; `aw_ws`, the baseline, was not touched). Exact command:
+
+```
+source scripts/env.sh
+scripts/autoware/count_backend_diff.sh      # defaults: --ws $TTAW_HOME/aw_ws_tt  --patch overlay/patches/0001-diffusion-planner-tt-backend.patch  --base 482590a  --out docs/phase1/backend-diff.md
+```
+
+It exits 0 only when every route check below passed, writes `docs/phase1/backend-diff.md` (this table plus per-file tables for the planner patch, the client and the glue, the baseline files and the
+scripts that changed but are NOT counted) and prints it. A second run gave byte-identical output. Added + removed lines of real diffs; RAW = every line, CODE = without blank and comment-only lines, `-w` = `git diff -w`.
+
+| Row | Content | Files | Added | Removed | Raw | Raw -w | Code | Code -w |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **H** | **Autoware node, production code** (adapter + edits to existing planner files) | 8 | 430 | 9 | **439** | 437 | **333** | 331 |
+| H1 | new adapter files (`tt_inference.hpp`, `tt_inference.cpp`) | 2 | 360 | 0 | 360 | 360 | 259 | 259 |
+| H2 | edits in existing files (core, node, CMake, package.xml, schema) | 6 | 70 | 9 | 79 | 77 | 74 | 72 |
+| T | planner tests (`test/**`) and the planner README section | 4 | 1,874 | 0 | 1,874 | 1,874 | 1,668 | 1,668 |
+| C | shared client `autoware_tt_client`: source, tests, package files (reusable by later modules) | 21 | 4,383 | 0 | 4,383 | 4,383 | 3,771 | 3,771 |
+| G | repository glue, not Autoware code (G1 + G2) | 16 | 2,641 | 26 | 2,667 | 2,667 | 2,137 | 2,137 |
+| G1 | staging workspace, build, provenance, simulator flags, derived image, this script | 10 | 1,475 | 26 | 1,501 | 1,501 | 1,134 | 1,134 |
+| G2 | outage rehearsal and chip-window measurement helpers | 6 | 1,166 | 0 | 1,166 | 1,166 | 1,003 | 1,003 |
+| **F** | full count: H + T + C + G | 49 | 9,328 | 35 | **9,363** | 9,361 | **7,909** | 7,907 |
+| B1 | baseline, **NOT removed**: TensorRT backend files of the pinned planner (`wc -l`) | 6 | - | - | 1,216 | - | 953 | - |
+| B2 | baseline: ONNX Runtime backend files (`wc -l`), the precedent for a second backend; not compiled in this overlay | 2 | - | - | 600 | - | 507 | - |
+
+Booth sentence (design 5.4: it must carry the three qualifiers "in the Autoware node", "the TensorRT code is not removed", "the server's Python is not counted"):
+
+> **In the Autoware node, giving the Diffusion Planner a server-backed `backend: tt` took 439 changed lines of production code** (430 added, 9 removed; 333 without blank and comment-only lines): 360 lines in one new adapter file pair and 79 lines of edits to existing planner files. **The TensorRT backend code is not removed** (1,216 lines of it stay in place and still compile). **The server's Python (solver, postprocessing) is not counted.** Tests (1,874), the shared client library (4,383) and repository glue (2,667) are listed next to it, full count 9,363.
+
+The comparison that is honest is H next to B2: 439 lines (333 code) for the server-backed `tt` backend in this node against 600 lines (507 code) for the existing ONNX Runtime backend. H is not a fraction of B1: B1 is shown for scale and nothing was deleted from it.
+
+What agreed (the script fails and writes nothing otherwise):
+
+- PASS: the tracked patch applies to the pristine pinned package (git apply --binary on a copy of `git archive HEAD`)
+- PASS: the staging checkout's package directory equals the pinned package with the patch applied (12 files differ from the pin, same set and same bytes)
+- PASS: route 1 (git diff --no-index, pin vs staging checkout) = route 2 (git apply --numstat of the patch; pin vs patched copy), raw, -w and code, per file (12 files, +2304 -9 = 2313 lines raw)
+- PASS: overlay/src/autoware_tt_client equals the copy synced into the staging checkout (22 files, same bytes)
+- PASS: client: git diff against /dev/null = line count, for overlay/src and for the staging copy (22 files)
+- PASS: glue: git diff --no-index (files at 482590a vs the working tree) = git diff --numstat 482590a / line count (16 files)
+
+Independent plain-command checks run by hand (not by the script): `git apply --numstat overlay/patches/0001-...patch` summed over the 8 production files gives +430 -9 = 439 (the whole patch +2,304 -9 = 2,313, the figure `overlay_sync.sh export` prints);
+for the glue, `git diff --numstat --no-renames 482590a -- <file>` for tracked files and `awk 'END{print NR}'` for the files not in the repository yet gives G1 1,501 and G2 1,166; `cat` of the client files without README and `.pyc` gives 4,383 lines.
+
+### Against the design estimates and the P1-5 table
+
+| Row | Design estimate (5.4, ESTIMATE) | Measured raw | Measured code |
+| --- | --- | --- | --- |
+| H1 | about 200 | 360 | 259 |
+| H2 | about 50 | 79 | 74 |
+| **H** | about 250 | **439** | **333** |
+| T | about 120 | 1,874 | 1,668 |
+| C | about 570 | 4,383 | 3,771 |
+| G | about 190 | 2,667 (G1 1,501 + G2 1,166) | 2,137 |
+| F | about 1,130 | 9,363 | 7,909 |
+
+The estimates were low by a factor of about 1.8 for the node (H) and 8 to 16 for T, C and G (F: 8). Where the lines are, from the per-file tables: the adapter is 360 lines, not 200 (input checks, request encoding, reply validation); T holds the 21 gtests (1,159 lines) and the parity fixture (516 lines of JSON, one pose row per line);
+the client's source is 1,950 lines, not about 370 (`client.cpp` 778, `npz.cpp` 484, the probe CLI 252, headers 264, `base64.cpp` 96, `planner_tensors.hpp` 76; the helper-thread resolver, the down/probation/drain-guard state machine and the npz writer and ZIP64 reader of design 4.3 and 4.4 took more code than estimated); the design's G of about 190 counted the build, provenance and simulator-flag edits only, while G as counted here also holds
+`overlay_sync.sh` (292), the derived-image files (154), `test_sim_baseline_verdict.sh` (112), this script (683, it counts itself) and the rehearsal and measurement tooling G2 (1,166), which the estimate did not list.
+The P1-5 table above had H 439 / 333, T 1,874 / 1,668 and C 4,383 raw: unchanged. Its C code figure was 3,768; the exact lexer used here gives 3,771 because the P1-5 scratch counter took every line starting with `*` for a comment, which wrongly dropped three pointer assignments (`*sent = false;` in `client.cpp` twice, `*out = text;` in `test_util.hpp`). Row G was "not measured" there.
+
+### Reading it, and limits
+
+- H is the number for the booth: 439 changed lines (430 added, 9 removed) of production code in the Autoware node, 333 without blank and comment-only lines. `-w` shows 2 lines of whitespace-only change in H (the re-indented `normalize_input_data` call, which now sits inside `if (params_.backend != "tt")`).
+  It is what the node pays for a server-backed backend; the tests (T), the reusable client (C) and the repository glue (G) are not Autoware code and are listed beside it, F = 9,363 lines. H is smaller than the ONNX Runtime backend that already exists in this node (B2, 600 lines), and it is NOT a fraction of B1: no TensorRT line was removed.
+- Not counted anywhere: the server's Python (solver, postprocessing), docs (`docs/`, `PLAN.md`, the client README (115 lines), all READMEs except the planner's section in T), and these scripts that changed since the Phase 0 commit but are not backend work: `run_logging_sim.sh`, `run.sh`, `run_rviz_sim.sh`, `rviz_mouse.sh`, `snap_initialpose.py`, `map_reachable.py`, `obstacle_scenario.py` (listed with their line counts in `backend-diff.md`).
+- CODE is a convention (a lexer for C/C++ comments, `#` comments for Python, shell, CMake and Dockerfiles, a Python docstring counts as code), RAW is git's number. The two client JSON fixtures are one line each (long base64 lines); the planner's parity fixture is 516 lines.
+- G is the list of files named in the script (`G1_FILES`, `G2_FILES`); a new script has to be added there. Edits of `count_backend_diff.sh` itself change G1: after any edit, run it again and paste the table here.
+- Deviation from design 5.4: new files are made visible by diffing against `/dev/null` (and the pinned package comes from `git archive`) instead of `git add -N` in a throwaway index, because this task forbade `git add`; the numbers equal the `overlay_sync.sh export` output (2,313 changed lines in the patch, 2,311 with `-w`).
+- Not shown (UNVERIFIED): that the script runs on another machine or another git version (run here with git 2.34.1 and Python 3.10.12), and the script compares the staging copy of the client byte for byte with `overlay/src` and refuses when they differ (run `overlay_sync.sh apply` first).
+

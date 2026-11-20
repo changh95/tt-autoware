@@ -39,11 +39,23 @@ Machine 1의 목표는 "모듈 하나를 TT로 바꿔도 Autoware가 똑같이 �
 
 ### Phase 1. 백엔드 교체 패턴 정의 (Diffusion Planner로 레퍼런스 구현)
 
-- [ ] `autoware_diffusion_planner` 노드에 `backend` 파라미터를 추가한다. `tt`일 때는 TensorRT 추론 대신 p150a 서버로 15개 입력 텐서를 보낸다. 텐서 생성(`create_input_data()`)은 노드 것을 그대로 쓴다.
-- [ ] 후처리 중복을 정리한다. TT 서버는 속도 스무딩과 force stop 같은 노드의 후처리까지 수행하므로, 노드 쪽 후처리를 건너뛸지 서버에서 원시 출력을 받을지 하나로 정한다. 방향지시등 유지 시간처럼 서버가 상태를 갖지 않는 부분은 노드에 남긴다.
-- [ ] 공용 클라이언트 라이브러리를 만든다: 타임아웃, 헬스 체크, 서버가 죽었을 때의 동작. 이후 모든 모듈이 이걸 재사용한다.
+- [x] `autoware_diffusion_planner` 노드에 `backend` 파라미터를 추가한다. `tt`일 때는 TensorRT 추론 대신 p150a 서버로 15개 입력 텐서를 보낸다. 텐서 생성(`create_input_data()`)은 노드 것을 그대로 쓴다.
+  - 한 일: `model.backend`는 이미 있어서 새 값 `tt`와 구현(`TtInference`, 서버 호출 어댑터)을 더했다. 텐서 생성과 후처리는 그대로이고, 서버가 원시 텐서를 받아 스스로 정규화하므로 `tt`일 때만 노드의 `normalize_input_data`를 건너뛴다. 새 파라미터는 `model.tt.server_url`과 `model.tt.request_timeout_ms`(기본 80, 잠정)이다.
+  - 검증: GPU 없는 컨테이너에서 빌드했고 planner gtest 139개가 0 실패다(기존 118개 그대로 통과, 신규 21개). 실제 서버에 대해 요청 계약을 확인했고(1.75MB 본문, 두 샘플 모두 HTTP 200, ADE/FDE 0.0079/0.0192m, 0.0089/0.0015m) Planning simulator closed loop가 `backend: tt`로 도착했다(아래 실행 결과).
+  - 미검증: TT 궤적이 TensorRT 궤적과 같은지(Phase 2), 노드의 C++ npz 작성기가 만든 실제 장면 요청을 파이썬 클라이언트 것과 비트 단위로 비교하는 것(폐루프의 모든 요청이 200으로 응답한 것까지만 확인), 서버의 503·500 응답.
+- [x] 후처리 중복을 정리한다. TT 서버는 속도 스무딩과 force stop 같은 노드의 후처리까지 수행하므로, 노드 쪽 후처리를 건너뛸지 서버에서 원시 출력을 받을지 하나로 정한다. 방향지시등 유지 시간처럼 서버가 상태를 갖지 않는 부분은 노드에 남긴다.
+  - 결정: 서버에는 `stopping_threshold=0`, `velocity_smoothing_window=1`, `output_format=npz`를 요청해 원시 포즈와 이웃 예측, 원시 방향지시등 로짓을 받고, 속도 스무딩·force stop·가속도·방향지시등 유지는 노드의 기존 코드로 한 번만 돌린다.
+  - 검증: 실제 서버 응답을 두 장면(이웃 88개, 12개)에서 녹화해 노드 후처리 결과와 서버 자체 컬럼을 비교했다. 위치·yaw·속도·가속도 최대 차이가 5e-5 이내이고 이는 서버 JSON의 소수 4자리 반올림 수준이다. `meta.force_stop`은 threshold 0에서 항상 false였다.
+  - 미검증(Phase 2): 이 비교는 같은 TT 네트워크 출력에서 나온 두 계산끼리의 비교라서 TT 궤적이 TensorRT와 같다는 증거는 아니다.
+- [x] 공용 클라이언트 라이브러리를 만든다: 타임아웃, 헬스 체크, 서버가 죽었을 때의 동작. 이후 모든 모듈이 이걸 재사용한다.
+  - 한 일: `overlay/src/autoware_tt_client`(ROS 비의존. libcurl, 호출당 데드라인, `/health` 프로브, Up/Down/probation/backoff 상태기계, npz 쓰기와 ZIP64 읽기), 프로브 CLI, 가짜 서버.
+  - 검증: 클라이언트 gtest 49개 0 실패. 서버 장애는 노드 수준 리허설 4회(가짜 서버)와 실제 서버 컨테이너 1회(`docker network disconnect` 8.15초)로 확인했다. 감지 0.247초, 복구 1.839초(상한 2.1초 이내), 서버 컨테이너와 칩 flock은 그대로였고(`flock -n` 4회 모두 held), 노드는 죽지 않았으며(사이클 간격 최대 0.146초), 복구 후 `inference_status`는 재시작 없이 OK로 돌아왔다.
+  - 장애 시 동작: 그 주기에는 아무것도 발행하지 않고 ERROR 진단만 낸다(TensorRT 폴백과 마지막 궤적 유지는 없음). 그러면 Autoware가 `/planning/trajectory` 타임아웃(1초)을 잡아 MRM 긴급정지를 걸고(단절 후 +0.95초) 차량은 3.65초에 선다. 서버가 돌아오면 첫 궤적 후 약 1초에 MRM이 풀리고 차량은 다시 출발해 결국 도착했다. 이 정책은 사용자 결정 대기다.
+  - 미검증: 1초보다 짧은 단절, 정지 상태에서 시작하는 단절, 실제 `ttserve.sh stop`/`start` 중의 동작, 요청 처리 중 SIGTERM, 서버의 503·500 응답, 5초 keep-alive 경계에 걸린 요청.
 
 종료 조건: `CUDA_VISIBLE_DEVICES=""`로 노드가 빌드·실행되고, TensorRT 대비 바뀐 코드 줄 수를 기록한다. 이 diff가 부스 화면의 재료가 된다.
+
+결과(2026-11-21): 케이스 A(GPU 장치와 드라이버가 없는 컨테이너, CUDA 툴킷과 TensorRT 라이브러리는 이미지에 남음) 기준으로 충족했고, 줄 수는 노드 프로덕션 코드 439줄로 기록했다. 케이스 A로 충분한지는 사용자 확인 대기이고, 아래 "Phase 1 실행 결과"에 근거와 남은 결정이 있다. 서버 왕복 지연의 80ms 데드라인 규칙은 한 항목이 불합격이라 기본값을 확정하지 않았다.
 
 ### Phase 2. Planning simulator closed loop (Diffusion Planner)
 
@@ -136,7 +148,7 @@ QB2에서는 새로 만드는 것 없이, Machine 1의 컨테이너와 launch �
 | 호스트 CPU 병목 | 모듈 주기 미달 | Phase 6 | CenterPoint tiny 사용, 호스트 전처리 최적화, 데모에 불필요한 Autoware 노드 제외 |
 | TIER IV 데이터 지연 또는 센서 구성 불일치 | 카메라 칩 장면이 빈약해짐 | 데이터 요청 시점 | 카메라 3D 모델은 nuScenes식 6카메라 구성 기준이라 요청 시 센서 구성부터 확인, 안 맞으면 PandaSet으로 대체 |
 | 학습 데이터 라이선스 | 회사 부스 사용 불가 가능성 | 전시 전 법무 검토 | CenterPoint는 nuScenes·Argoverse 2, BEVFormer는 nuScenes로 학습되어 상업 사용 전 확인 필요. Diffusion Planner는 TIER IV 데이터로 학습되어 해당 없음. 모델 카드의 nuScenes 데모 영상은 부스에 쓰지 않음 |
-| Diffusion Planner 후처리 중복 | 궤적이 TensorRT와 달라짐 | Phase 1 | 노드와 서버 중 한쪽에서만 후처리 수행 |
+| Diffusion Planner 후처리 중복 | 궤적이 TensorRT와 달라짐 | Phase 1에서 정리, TensorRT 대비 비교는 Phase 2 | 노드에서만 후처리 수행. 서버에는 `stopping_threshold=0`, `velocity_smoothing_window=1`, `output_format=npz`를 요청해 원시 포즈를 받는다. 실제 서버 응답 두 장면에서 노드 후처리가 서버 자체 계산과 5e-5 이내로 일치했다(JSON 소수 4자리 반올림 수준). 같은 TT 출력끼리의 비교라서 TensorRT와의 차이는 Phase 2에서 잰다 |
 | 모델 교체 시 노드·서버 재시작 필요 | 교체 장면이 끊겨 보임 | Phase 5 | 캐시가 데워진 상태의 로드 시간(CenterPoint 약 7초)을 기준으로 장면을 설계하고, 화면에 교체 진행 상태를 표시 |
 | Autoware 버전 불일치 | 메시지·전처리가 어긋남 | Phase 0 | 포팅 기준 커밋으로 고정 |
 
@@ -144,7 +156,7 @@ QB2에서는 새로 만드는 것 없이, Machine 1의 컨테이너와 launch �
 
 - [ ] 전시 날짜와 장소. 정해지면 Phase별 일정을 역산한다.
 - [ ] TIER IV 데이터 요청 범위: 센서 구성(LiDAR 종류, 카메라 수와 배치), bag 길이, 전시 화면 사용 허락.
-- [ ] 노드와 모델의 연결 방식: HTTP 서버 호출 또는 프로세스 내 Python/C++ API. Diffusion Planner 기준 HTTP 서빙은 약 37ms, Python 호출은 약 27ms라 약 10ms 차이가 난다.
+- [ ] 노드와 모델의 연결 방식: HTTP 서버 호출 또는 프로세스 내 Python/C++ API. Diffusion Planner 기준 HTTP 서빙은 약 37ms, Python 호출은 약 27ms라 약 10ms 차이가 난다. (Phase 1은 HTTP로 구현했다. 노드가 보내는 1.75MB 비압축 요청에서는 서버 총 37.2ms, 그중 디코딩 13.5ms였다. 아래 "Phase 1 실행 결과" 참고.)
 - [ ] 칩 1에 올릴 카메라·퓨전 모델 선택.
 - [ ] `autoware_tt` 오버레이 패키지의 공개 여부와 Autoware 업스트림 기여 여부.
 - [ ] 학습 데이터 라이선스에 대한 법무 검토 결과.
@@ -214,6 +226,64 @@ Phase 0 착수 전에 Machine 1에서 읽기 전용 정찰을 했고, 핵심 주
 - Autoware 파생 이미지(`ros-humble-demo-nodes-cpp` 포함) 도입 여부.
 - 법무 검토 목록: PandaSet HF 미러, CC BY 4.0과 Dataset Terms, 샘플 rosbag, PandaSet 카메라 프레임(번호판이 식별된다).
 - `tt update`의 부작용 정리: 깨진 `~/.local/bin/tt-smi`와 `~/.tenstorrent-venv/bin/hf`, 실패 상태의 `tenstorrent-hugepages.service`, 오래된 DKMS 2.5.0 항목. 사용자의 다른 실험들(다른 tt-metal 체크아웃과 `tt-model` 이미지)은 펌웨어 19.15.0.0에서 시험하지 않았다.
+
+## Phase 1 실행 결과 (2026-11-21)
+
+자세한 근거와 측정값은 `docs/phase1/README.md`(실행 기록), `docs/phase1/design.md`(설계), `docs/phase1/backend-diff.md`(바뀐 줄 수 표)에 있다. 칩이 필요한 일(실제 서버 요청 계약, 지연, 폐루프, 장애 드릴)은 서버를 한 번 띄운 창(약 12분, 서버 기동 9.3초, 종료는 SIGTERM 한 번 1.3초)에서 한꺼번에 했고, 나머지는 칩 없이 GPU 없는 컨테이너에서 했다. 사용자의 RViz 세션 `ttaw-aw-viz`는 건드리지 않았다.
+
+**종료 조건**
+
+| 항목 | 결과 |
+| --- | --- |
+| `CUDA_VISIBLE_DEVICES=""`로 노드 빌드·실행 | 통과(케이스 A). 빌드와 테스트는 GPU 장치 없는 컨테이너(`--no-gpu`)에서, 시뮬레이터는 `/dev/nvidia*`가 없고 `CUDA_VISIBLE_DEVICES`가 빈 컨테이너에서 했다. Planning simulator closed loop(`--backend tt --no-gpu --route short`)가 도착했다: 90.65m, 34.6초(TensorRT 기준 90.4m), 한 번 더 돌린 실행도 90.62m 도착. `Inference will be disabled`, `Model not loaded`, `cudaError` 0줄, 죽은 프로세스 0개. 케이스 A에서는 TensorRT 라이브러리가 로드 때 `libcuda.so.1`을 두 번 찾는다(드라이버가 없으면 무해). 이것까지 없애려면 케이스 B가 필요하다 |
+| TensorRT 대비 바뀐 코드 줄 수 | 기록. Autoware 노드 프로덕션 코드 439줄(추가 430, 삭제 9, 빈 줄·주석 제외 333). 표는 아래 |
+| 서버 왕복을 포함한 계획 1회 지연(Phase 2에서 본격 측정, 여기서는 규칙 판정용) | 노드의 `inference_time_ms` 중앙값 40.4ms(TensorRT 8.8ms), `processing_time_ms` 중앙값 44.3ms(TensorRT 12.3~12.5ms), `/planning/trajectory` 10.001Hz. 100ms 주기 안이다 |
+| 서버 장애 시 동작 | 통과. 실제 서버 컨테이너를 네트워크에서 8.15초 떼었다 붙이는 드릴에서 감지 0.247초, 복구 1.839초, 노드 생존, 칩 flock 유지. 차량은 MRM 긴급정지 후 재출발해 도착(90.79m) |
+
+**바뀐 코드 줄 수** (`scripts/autoware/count_backend_diff.sh`, 실제 diff를 두 경로로 구해 일치할 때만 출력. 추가+삭제, "코드"는 빈 줄과 주석 전용 줄 제외)
+
+| 행 | 내용 | 줄 | 코드 |
+| --- | --- | --- | --- |
+| **H** | **Autoware 노드, 프로덕션 코드** (어댑터 360줄 + 기존 파일 수정 79줄) | **439** | **333** |
+| T | planner 테스트와 README | 1,874 | 1,668 |
+| C | 공용 클라이언트 `autoware_tt_client` (소스 1,950, 테스트 2,343, 패키지 파일 90) | 4,383 | 3,771 |
+| G | 저장소 글루(스크립트, Autoware 코드 아님) | 2,667 | 2,137 |
+| F | 전체 H+T+C+G | 9,363 | 7,909 |
+| B1 | 기준: TensorRT 백엔드 파일. **지우지 않았다** | 1,216 | 953 |
+| B2 | 기준: ONNX Runtime 백엔드 파일(이 오버레이에는 컴파일되지 않음). "백엔드 하나 추가"의 선례 | 600 | 507 |
+
+부스 문장: **"Autoware 노드 안에서** 서버 기반 `backend: tt`를 더하는 데 바뀐 프로덕션 코드는 439줄이다. **TensorRT 코드는 지우지 않았고, 서버 쪽 Python(솔버, 후처리)은 세지 않았다.**" 비교 대상은 B1이 아니라 B2다(기존 ONNX Runtime 백엔드 600줄 대 439줄). 설계의 추정(H 약 250, F 약 1,130)보다 H는 1.8배, T·C·G는 8~16배 많았다. 추정이 테스트, 클라이언트, 글루(특히 장애 리허설과 측정 도구)를 크게 낮게 잡았다.
+
+**만든 것**
+
+- `autoware_diffusion_planner` 패치(`overlay/patches/0001-diffusion-planner-tt-backend.patch`): `TtInference`, `tt` 분기, 노드 파라미터, 테스트. 새 패키지 `overlay/src/autoware_tt_client`. 둘 다 저장소 안에 있고 스크립트(`scripts/autoware/overlay_sync.sh`)가 별도 워크스페이스 `aw_ws_tt`에 적용한다. Phase 0 기준선 `aw_ws`는 건드리지 않았고, 시뮬레이터 provenance가 패치된 변형임을 `BASELINE: NO (planner patched ...)`로 밝힌다.
+- 시뮬레이터 스크립트에 `--backend tt`, `--tt-url`, `--no-gpu`. 서버 장애 리허설과 분석 스크립트, 실제 서버 계약 확인과 지연 측정 스크립트.
+- 실제 서버 응답을 녹화한 픽스처는 저장소 밖(`$TTAW_DATA/fixtures/dp_tt/`, 3.1MB)에 있다.
+
+**플랜에 반영할 것**
+
+- 노드가 보내는 요청은 1.75MB(비압축 npz, base64)다. 서버 디코딩이 13.5ms(150KB 요청일 때 3.45ms), 서버 총 37.2ms다. 노드 쪽 클라이언트 왕복은 유휴일 때 p50/p95/p99/max 41.5/42.1/42.9/43.3ms, 호스트에 8코어 부하를 걸면 42.8/50.7/56.0/57.8ms(각 300회, 에러 0). 서버에 raw 텐서 경로를 추가하면 디코딩 대부분이 줄 것으로 예상하지만(측정하지 않았다) 서버 코드는 사용자 소유라 Phase 1에서는 바꾸지 않았다.
+- 80ms 데드라인 규칙(설계 4.7)은 세 조건 중 (a) 유휴 p99 40ms 이하가 불합격이다(42.86ms, 가장 빠른 요청도 40.63ms라 분포 전체가 위에 있다. 40ms 기준은 150KB 요청에서 나온 것이다). (b) 부하 p99 60ms 이하(56.0)와 (c) 부하 최댓값 80ms 미만(57.8)은 통과했다. 그래서 기본값 80ms는 잠정으로 남겼다. 폐루프 1,042사이클에서 노드의 `inference_time_ms` 최댓값은 44.8ms였고 타임아웃은 드릴 구간 밖에서 한 번도 없었다. 80ms가 이 머신에서 여유 있게 동작한다는 증거이지 규칙 (a)의 통과는 아니다.
+- 서버 컨테이너를 `docker network disconnect/connect`해도 컨테이너, 홀더, 칩 flock은 그대로이고 `ttaw` 주소도 유지된다(172.18.0.4). 끊긴 동안 Docker DNS가 컨테이너 이름을 잊어서 노드는 `Could not resolve host`로 Down이 된다. 가짜 서버에서 보였던 끊기기 전 요청의 뒤늦은 도착은 실제 서버에서는 보이지 않았다(완료된 요청 기준, 원인은 추적하지 않았다).
+- 서버 응답의 npz 블롭은 ZIP64 로컬 헤더를 쓴다. 저장소의 가짜 서버 픽스처(`response_3_neighbors.json`)는 일반 헤더라 실제와 다르다(C++ 리더는 둘 다 읽는다). 서버는 약 5초 지나면 유휴 연결을 닫지만 10Hz에서는 연결이 계속 재사용된다. 이 서버는 `Expect: 100-continue`에 1ms 안에 답한다(헤더를 켠 측정에서도 정지 없음). 클라이언트가 헤더를 끄는 것은 안전 조치일 뿐이다.
+- 서버 장애 때 Autoware는 스스로 긴급정지를 걸고 서버 복귀 후 알아서 재개한다(단절 8초 기준). 마지막 궤적 유지나 TensorRT 폴백을 넣을지는 이 관찰을 보고 정한다.
+- Phase 2의 지연 비교는 같은 정의를 쓴다: 노드의 `inference_time_ms`는 `infer()` 전체 시간(인코딩, 왕복, 디코딩)이다. 노드 한 주기가 100ms 중 44ms를 쓴다.
+
+**아직 검증하지 못한 것**
+
+- TT 궤적과 TensorRT 궤적의 차이(Phase 2의 첫 항목), 세 경로 완주와 지연 통계, 정지 차량이 있는 장면(Phase 2).
+- 서버의 503 starting과 500 응답, 요청 처리 중 SIGTERM, 1초보다 짧은 단절과 정지 상태에서 시작하는 단절, 실제 서버를 stop/start하는 경우, CPU governor의 영향, 다른 실험이 칩을 쓰는 동안의 지연(창 동안 칩은 우리만 썼다).
+- 케이스 B(툴킷 없는 빌드)와 파생 이미지로 시뮬레이터를 돌려 보는 것. 폐루프는 기본 이미지와 컨테이너별 apt 설치로 돌렸다. 파생 이미지 `ttaw-autoware:humble-2.0.0-dp`는 로컬에 있지만(`docker images`로 확인) 이번 측정에 쓰이지 않았다.
+
+**사용자 결정이 필요한 것** (대기하는 동안 아래 기본값으로 진행했다)
+
+- CUDA 없는 상태의 정의: 케이스 A(GPU 장치와 드라이버 없이 빌드·실행, 툴킷과 TensorRT 라이브러리는 이미지에 남음)로 충분한가. 케이스 B(툴킷 없는 빌드)는 CMake와 패키지 분리에 40~60줄 정도 더 든다(추정). QB2 요구사항이 "GPU 없음"이라 A를 기본으로 했다.
+- 파생 Autoware 이미지(`ros-humble-demo-nodes-cpp` 포함)를 쓸지. Dockerfile과 빌드 스크립트는 있다.
+- 서버 장애 정책: 지금은 그 주기에 아무것도 발행하지 않고 ERROR 진단만 낸다(TensorRT 폴백 없음, 마지막 궤적 유지 없음). 위 관찰(긴급정지 후 자동 재개)을 보고 유지할지 정한다.
+- 코드 위치: 저장소의 `overlay/`(패치와 새 패키지). 업스트림 스타일이나 CI는 고려하지 않았다. 패키지 이름은 Phase 4의 `autoware_tt`에 맞춰 바꿀 수 있다.
+- 서버 변경 없음: raw 옥텟 `/predict` 경로나 원시 네트워크 출력 옵션은 서버 소유자(사용자)의 결정이다. 80ms 기본값을 어떻게 할지 선택지는 넷이다: 데드라인을 올린다(최대 약 96ms), 서버에 raw 경로를 추가한다, 노드에 비동기 워커 스레드를 둔다, 40ms 기준을 고친다.
+- 부스 헤드라인: 노드 프로덕션 코드 439줄(행 H)을 대표 숫자로 쓰고 "TensorRT 코드는 지우지 않았다"와 클라이언트·테스트·글루 행을 옆에 두는 것에 동의하는지.
+- 그 밖의 기본값: 가이던스 서비스 3개는 `tt`에서 효과가 없고(`success=false`로 답함), 배치 크기 1과 솔버 10스텝으로 고정이다. 시뮬레이터는 사용자의 유휴 RViz 세션 옆에서 `TTAW_SIM_ALLOW_OTHER_STACKS=1`로 돌렸다(건드리지 않았고 부하 평균은 낮았다). 이 예외를 인정할지, 기본값 "거부"로 되돌릴지.
 
 ## 참고
 
