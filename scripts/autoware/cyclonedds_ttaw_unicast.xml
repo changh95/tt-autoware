@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  CycloneDDS config for the Autoware simulators of scripts/autoware/run_*_sim.sh when the HOST has a small net.core.rmem_max
+  (212992, the Ubuntu default; raising it needs sudo, see run.sh NOTES).
+
+  Differences to cyclonedds_ttaw.xml (which is the image's stock config with a small receive-buffer minimum):
+    * ParticipantIndex auto (+ MaxAutoParticipantIndex 400) instead of none: every ROS 2 process gets its own unicast data port,
+      so a 6 MB point cloud is delivered only to the processes that subscribe to it. With the stock "none" every process of the
+      container receives every datagram of every topic through one shared multicast socket, and with a 425 kB socket buffer
+      (2 x rmem_max) big best-effort sensor topics could be dropped. That was the hypothesis behind this config. It did NOT
+      remove the logging simulator's top-lidar flake (6 of 15 starts healthy with it, 1 of 4 with the relaxed config): the root
+      cause is unknown, see docs/phase0/autoware.md parts 4 and 5.
+    * AllowMulticast spdp: multicast (on lo) is used for discovery only.
+-->
+<CycloneDDS xmlns="https://cdds.io/config" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
+  <Domain Id="any">
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>400</MaxAutoParticipantIndex>
+    </Discovery>
+    <General>
+      <Interfaces>
+        <NetworkInterface name="lo" priority="default" multicast="default"/>
+      </Interfaces>
+      <AllowMulticast>spdp</AllowMulticast>
+      <MaxMessageSize>65500B</MaxMessageSize>
+    </General>
+    <Internal>
+      <SocketReceiveBufferSize min="128kB" max="10MB"/>
+      <Watermarks>
+        <WhcHigh>500kB</WhcHigh>
+      </Watermarks>
+    </Internal>
+  </Domain>
+</CycloneDDS>

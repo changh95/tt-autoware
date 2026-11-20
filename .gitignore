@@ -1,0 +1,37 @@
+# Data, weights, caches and build products never go into this repo.
+/data/
+/autoware_data/
+/build/
+/install/
+/log/
+*.db3
+*.mcap
+*.bag
+*.pcd
+*.pkl
+*.pkl.gz
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.onnx
+*.engine
+*.plan
+*.safetensors
+*.npz
+*.npy
+*.ckpt
+*.pt
+*.pth
+# local env / secrets
+env.local.sh
+*.env
+.env
+.hf_token
+# editors / tooling
+.omc/
+__pycache__/
+*.pyc
+.venv/
+*.bak
+*.log
