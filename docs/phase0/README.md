@@ -61,8 +61,8 @@ Plan corrections from the earlier read-only recon are in `recon-findings.md` and
 
 ## Open items and decisions for the user
 
-1. **Make the host setting permanent.** `net.core.rmem_max` is currently raised at runtime only (done by the user on 2026-11-21) and reverts at reboot,
-   after which the logging simulator is unhealthy again. Persist it (needs sudo): `echo 'net.core.rmem_max=2147483647' | sudo tee /etc/sysctl.d/99-ttaw-dds.conf`.
+1. **Host setting made permanent (done).** The user created `/etc/sysctl.d/99-ttaw-dds.conf` (`net.core.rmem_max=2147483647`) on 2026-11-21 11:48, so the raised
+   `net.core.rmem_max` survives a reboot (without it the logging simulator is unhealthy). The text below is the history.
    The flake experiment itself is finished (`autoware.md` known problem 1); the Planning simulators and the TT servers do not need the setting.
 2. **A derived Autoware image** with `ros-humble-demo-nodes-cpp` (a `FROM` line plus one `apt-get`, selected through `TTAW_AW_IMAGE`)
    would remove the network dependency of Diffusion Planner mode. Recommended for Phase 1; not done because it changes the image strategy.
