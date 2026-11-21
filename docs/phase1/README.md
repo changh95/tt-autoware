@@ -61,6 +61,8 @@ Each subcommand is a wrapper; what it does without the script (`UNI=$TTAW_HOME/a
 `export` accepts changes only below `$PKG/{src,include,test,schema/*.json,CMakeLists.txt,package.xml,README.md}` (production code, tests, docs:
 design 5.4 counts the three groups separately and the tests must be in the patch) and fails on anything else modified in the checkout.
 
+**Since Phase 3 (2026-11-22) `overlay_sync.sh` handles two patch modules:** `planner` = `0001-diffusion-planner-tt-backend.patch` (as described on this page) and `centerpoint` = `0002-centerpoint-tt-backend.patch` (`perception/autoware_lidar_centerpoint`). `apply`, `status`, `revert` and the provenance stamp loop over both patches (planner first); `export [--module planner|centerpoint]` defaults to `planner`, so every command above behaves as written, and with CenterPoint edits present in the checkout the planner export still prints `patch unchanged`. The `apply` row of the plain-command table therefore applies the second patch as well. Do NOT use `overlay_sync.sh build` for CenterPoint-only work (it rebuilds the planner and the client that a running RViz session uses): `scripts/autoware/build_cp_node.sh` builds and tests only that package (`docs/phase3/centerpoint-backend.md`, section 3).
+
 ## Building and testing in `aw_ws_tt`
 
 `overlay_sync.sh build` runs the six steps of `build_overlay.sh` (import, plan, rosdep, colcon, fingerprint, verify) in a `--no-gpu` container

@@ -1,0 +1,3548 @@
+diff --git a/perception/autoware_lidar_centerpoint/CMakeLists.txt b/perception/autoware_lidar_centerpoint/CMakeLists.txt
+index 625c3fbb77857a74a023d1e03503246683dbe84f..f795b4d8283a885665fc1a4fbc7b11707be120c8 100644
+--- a/perception/autoware_lidar_centerpoint/CMakeLists.txt
++++ b/perception/autoware_lidar_centerpoint/CMakeLists.txt
+@@ -65,6 +65,7 @@ if(TRT_AVAIL AND CUDA_AVAIL)
+     lib/ml_package_version.cpp
+     lib/utils.cpp
+     lib/ros_utils.cpp
++    lib/tt_detector.cpp
+     lib/preprocess/pointcloud_densification.cpp
+     lib/preprocess/voxel_generator.cpp
+   )
+@@ -152,6 +153,12 @@ if(TRT_AVAIL AND CUDA_AVAIL)
+     ament_auto_add_gtest(test_ml_package_version
+       test/test_ml_package_version.cpp
+     )
++    ament_auto_add_gtest(test_tt_detector
++      test/tt_detector_test.cpp
++    )
++    target_compile_definitions(test_tt_detector PRIVATE
++      TT_CP_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test"
++    )
+     # Temporary disabled, tracked by:
+     # https://github.com/autowarefoundation/autoware_universe/issues/7724
+ #    ament_auto_add_gtest(test_voxel_generator
+diff --git a/perception/autoware_lidar_centerpoint/README.md b/perception/autoware_lidar_centerpoint/README.md
+index 7b07c87f3033b0022f470a65007ddd1653546316..5fed6d037e5efbcc2745669c9d9d448ea0b2163a 100644
+--- a/perception/autoware_lidar_centerpoint/README.md
++++ b/perception/autoware_lidar_centerpoint/README.md
+@@ -63,6 +63,34 @@ ros2 launch autoware_lidar_centerpoint lidar_centerpoint.launch.xml model_path:=
+ 
+ `model_path` points at the variant folder (`base`/`tiny`/`sigma`/`short_range`) of the model bundle; the engine files are written there.
+ 
++## The `tt` backend (Tenstorrent model server)
++
++`backend: tt` replaces `CenterPointTRT` by `TtDetector` (`lib/tt_detector.cpp`): the cloud goes over HTTP to the `tt-model/centerpoint-p150` server, which
++runs the pillar encoder, the network, the decoding and the circle NMS on a Tenstorrent chip. No TensorRT or CUDA object is created, so the node runs in a
++container without a GPU. The default is `backend: tensorrt`, whose code path is unchanged.
++
++| Name                   | Type   | Default                                     | Description                                                                                                         |
++| ---------------------- | ------ | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
++| `backend`              | string | `tensorrt`                                  | `tensorrt` or `tt`                                                                                                  |
++| `tt.server_url`        | string | `http://tt-model-centerpoint-p150-<variant>:20000` | `<variant>` is the last directory of `model_path` (`base` or `tiny`; `sigma` and `short_range` are refused under `tt`) |
++| `tt.request_timeout_ms` | int    | `150`                                       | deadline of one call; a late or failed call publishes nothing for that cloud                                         |
++
++Without a change to the stock files, deliver them with a copy of `centerpoint_common.param.yaml` (launch argument `centerpoint_common_param_path`).
++
++- Per cloud the node looks up `densification_params.world_frame_id` to `header.frame_id` at the cloud stamp (waits up to 0.5 s, a failure skips the frame as in
++  the TensorRT path) and sends the current cloud as little-endian float32 x, y, z (12 B per point) plus a `stream` object (id = the node's name, stamp, pose,
++  `reset`). The server keeps the previous sweep per stream id and densifies as `PointCloudDensification` does (`num_past_frames` 0 or 1). `reset` is true for the
++  first request and when the stamp goes backwards (a looped bag).
++- The node keeps IoU-BEV NMS and the class remapper (the server is asked to skip both), so they run once, in the existing code. The score thresholds, the
++  distance bins, the yaw-norm gates and the circle NMS distance of the node's parameters are sent with every request.
++- Parameters the server cannot serve are refused at construction: `has_twist`/`has_variance`, the 7-class models, another `point_cloud_range`, `voxel_size`,
++  `max_voxel_size`, `num_past_frames` above 1, a `downsample_factor` that does not belong to the variant.
++- Failure policy: the constructor never contacts the server. A server that is down, starting, too slow or sends a reply that breaks the contract gives no
++  detections for that cloud and an ERROR on the `centerpoint_trt` diagnostics; the client probes `/health` with backoff (0.2 s to 2 s), never blocks longer than
++  the deadline per cloud and does not fall back to TensorRT.
++- Extra debug topics (`debug/tt/roundtrip_ms`, `debug/tt/server_total_ms`, `debug/tt/request_bytes`, `debug/tt/num_points`); `debug/processing_time_ms` is the
++  whole callback, including the round trip.
++
+ ## Assumptions / Known limits
+ 
+ - The `object.existence_probability` is stored the value of classification confidence of a DNN, not probability.
+diff --git a/perception/autoware_lidar_centerpoint/include/autoware/lidar_centerpoint/node.hpp b/perception/autoware_lidar_centerpoint/include/autoware/lidar_centerpoint/node.hpp
+index c73360dd9c560c9fc31f67e01eedf89c160e0334..ff0b7a0a87b52b4fd7b41b42f0b6b9c8256c310d 100644
+--- a/perception/autoware_lidar_centerpoint/include/autoware/lidar_centerpoint/node.hpp
++++ b/perception/autoware_lidar_centerpoint/include/autoware/lidar_centerpoint/node.hpp
+@@ -17,6 +17,7 @@
+ 
+ #include "autoware/lidar_centerpoint/centerpoint_trt.hpp"
+ #include "autoware/lidar_centerpoint/detection_class_remapper.hpp"
++#include "autoware/lidar_centerpoint/tt_detector.hpp"
+ 
+ #include <autoware_utils/ros/debug_publisher.hpp>
+ #include <autoware_utils/ros/diagnostics_interface.hpp>
+@@ -52,6 +53,7 @@ public:
+ private:
+   void pointCloudCallback(
+     const std::shared_ptr<const cuda_blackboard::CudaPointCloud2> & input_pointcloud_msg);
++  void ttPointCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & input_msg);
+   void diagnoseProcessingTime(diagnostic_updater::DiagnosticStatusWrapper & stat);
+ 
+   tf2_ros::Buffer tf_buffer_;
+@@ -59,6 +61,7 @@ private:
+ 
+   std::unique_ptr<cuda_blackboard::CudaBlackboardSubscriber<cuda_blackboard::CudaPointCloud2>>
+     pointcloud_sub_;
++  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr tt_pointcloud_sub_;
+   rclcpp::Publisher<autoware_perception_msgs::msg::DetectedObjects>::SharedPtr objects_pub_;
+ 
+   std::vector<std::string> class_names_;
+@@ -77,6 +80,7 @@ private:
+   DetectionClassRemapper detection_class_remapper_;
+ 
+   std::unique_ptr<CenterPointTRT> detector_ptr_{nullptr};
++  std::unique_ptr<TtDetector> tt_detector_{nullptr};  // backend tt: no CenterPointTRT, no CUDA
+   std::unique_ptr<autoware_utils::DiagnosticsInterface> diagnostics_centerpoint_trt_;
+ 
+   // debugger
+diff --git a/perception/autoware_lidar_centerpoint/include/autoware/lidar_centerpoint/tt_detector.hpp b/perception/autoware_lidar_centerpoint/include/autoware/lidar_centerpoint/tt_detector.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..34773ece3caf04dbd6752988cc887b360a7fcc57
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/include/autoware/lidar_centerpoint/tt_detector.hpp
+@@ -0,0 +1,168 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef AUTOWARE__LIDAR_CENTERPOINT__TT_DETECTOR_HPP_
++#define AUTOWARE__LIDAR_CENTERPOINT__TT_DETECTOR_HPP_
++
++#include <autoware/tt_client/client.hpp>
++#include <nlohmann/json.hpp>
++#include <tf2_ros/buffer.h>
++
++#include <autoware_perception_msgs/msg/detected_object.hpp>
++#include <geometry_msgs/msg/transform.hpp>
++#include <sensor_msgs/msg/point_cloud2.hpp>
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace autoware::lidar_centerpoint
++{
++
++/// Name the server reports in /health and in every reply.
++inline constexpr const char * TT_MODEL_NAME = "centerpoint-p150";
++
++struct TtDetectorConfig
++{
++  std::string server_url;                 ///< http://host:port; empty = default_server_url(variant)
++  int request_timeout_ms{150};            ///< deadline of one detect() call (lookup, probe and request)
++  std::string variant{"base"};            ///< "base" or "tiny": the last directory of model_path
++  std::string world_frame_id{"map"};      ///< densification_params.world_frame_id
++  int num_past_frames{1};                 ///< densification_params.num_past_frames: 0 or 1
++  std::string stream_id{"lidar_centerpoint"};  ///< the server keeps one sweep cache per id
++  std::string logger_name{"lidar_centerpoint"};
++
++  // forwarded to the server on every request, so the node's parameters stay authoritative
++  double circle_nms_dist_threshold{0.5};
++  std::vector<std::string> class_names;           ///< must be CAR, TRUCK, BUS, BICYCLE, PEDESTRIAN
++  std::vector<double> distance_bin_upper_limits;  ///< m, strictly ascending
++  std::vector<double> score_thresholds;           ///< flat, index = class + bin * num_classes (the node's layout)
++  std::vector<double> yaw_norm_thresholds;        ///< one per class
++
++  // the model parameters the server implements; anything else is refused at construction
++  bool has_twist{false};
++  bool has_variance{false};
++  std::size_t point_feature_size{4};
++  std::size_t max_voxel_size{40000};
++  std::size_t encoder_in_feature_size{9};
++  std::size_t downsample_factor{1};   ///< 1 for base, 2 for tiny
++  std::vector<double> point_cloud_range{-76.8, -76.8, -4.0, 76.8, 76.8, 6.0};
++  std::vector<double> voxel_size{0.32, 0.32, 10.0};
++};
++
++/// What one successful call measured.
++struct TtCallInfo
++{
++  double roundtrip_ms{0.0};     ///< Client::predict wall time (upload, server, download)
++  double server_total_ms{0.0};  ///< reply timing_ms.total, 0 when absent
++  std::size_t request_bytes{0};
++  std::size_t num_points{0};    ///< points sent (finite, not all-zero)
++};
++
++struct TtDetection
++{
++  /// Detections in the server's order (score descending), BEFORE the node's IoU-BEV NMS and class
++  /// remapper: the same stage CenterPointTRT hands over as Box3D.
++  std::vector<autoware_perception_msgs::msg::DetectedObject> objects;
++  bool is_num_pillars_within_range{true};
++  TtCallInfo info;
++};
++
++struct TtFailure
++{
++  enum class Kind
++  {
++    Skipped,  ///< the input cannot be used (layout, TF): nothing was sent, same as the TensorRT path
++    Server    ///< the server is down, too slow, or its reply is not usable: the node reports ERROR
++  };
++  Kind kind{Kind::Server};
++  std::string message;
++};
++
++/// The stream part of a request (server-side densification, Autoware's num_past_frames: 1).
++struct TtStreamInfo
++{
++  std::string id;
++  double timestamp_s{0.0};
++  geometry_msgs::msg::Transform world_from_ego;  ///< pose of header.frame_id in the world frame at the stamp
++  bool reset{false};
++};
++
++/// "http://tt-model-centerpoint-p150-<variant>:20000", the container name tt-model gives the profile.
++std::string default_server_url(const std::string & variant);
++
++/// The `params` object of every request, as JSON text (shortest round-trip numbers).
++std::string build_tt_params_json(const TtDetectorConfig & config);
++
++/**
++ * @brief The POST /predict body: x, y, z of every usable row of the cloud as little-endian float32,
++ *        base64 inside JSON, plus the stream object (when given) and `params_json`.
++ * @param cloud PointXYZIRC, point_step 16 (the caller checks the layout).
++ * @param stream nullptr = single sweep (num_past_frames 0): no stream object, no TF.
++ * @param num_points out: rows sent. Non-finite and all-zero rows are dropped, as the server would.
++ */
++std::string build_tt_request(
++  const sensor_msgs::msg::PointCloud2 & cloud, const TtStreamInfo * stream,
++  const std::string & params_json, std::size_t * num_points = nullptr);
++
++/// Reply -> DetectedObject list in the shape box3DToDetectedObject produces. `expect_stream` is the
++/// densification mode this node asked for. The text of the error says what is wrong with the reply.
++tl::expected<TtDetection, std::string> parse_tt_reply(
++  const nlohmann::json & reply, const std::string & variant, bool expect_stream);
++
++/**
++ * @class TtDetector
++ * @brief `backend: tt` of LidarCenterPointNode: the cloud goes to a Tenstorrent CenterPoint server
++ *        and the reply is turned into DetectedObjects. No CUDA or TensorRT object is created.
++ *
++ * Per cloud, the node only looks the pose up in TF; the server runs Autoware's densification
++ * (stream mode) and everything up to circle NMS. IoU-BEV NMS and the class remapper stay in the
++ * node (the server is asked to skip both). Server down or too late: detect() returns a Server
++ * failure and the node publishes nothing that cycle. One calling thread only.
++ */
++class TtDetector
++{
++public:
++  /**
++   * @brief Does not contact the server: an unreachable server is a detect() failure.
++   * @throws std::invalid_argument for a model or parameter the server does not implement.
++   */
++  explicit TtDetector(const TtDetectorConfig & config);
++  ~TtDetector();
++
++  /// The cloud must be PointXYZIRC (point_step 16); TF lookup waits up to 0.5 s (Autoware's value).
++  tl::expected<TtDetection, TtFailure> detect(
++    const sensor_msgs::msg::PointCloud2 & cloud, const tf2_ros::Buffer & tf_buffer);
++
++  tt_client::Status client_status() const { return client_->status(); }
++  const std::string & server_url() const { return server_url_; }
++
++private:
++  tl::expected<TtDetection, TtFailure> detect_impl(
++    const sensor_msgs::msg::PointCloud2 & cloud, const tf2_ros::Buffer & tf_buffer);
++
++  TtDetectorConfig config_;
++  std::string server_url_;
++  std::string params_json_;
++  std::unique_ptr<tt_client::Client> client_;
++  std::optional<std::int64_t> last_stamp_ns_;  ///< of the latest request built: the reset when time goes back
++  bool pending_reset_{true};  ///< send reset=true until a reply came back (first request, backward time)
++};
++
++}  // namespace autoware::lidar_centerpoint
++
++#endif  // AUTOWARE__LIDAR_CENTERPOINT__TT_DETECTOR_HPP_
+diff --git a/perception/autoware_lidar_centerpoint/lib/tt_detector.cpp b/perception/autoware_lidar_centerpoint/lib/tt_detector.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..46d137decad632c0c9a9a5054e7a496322082587
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/lib/tt_detector.cpp
+@@ -0,0 +1,419 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "autoware/lidar_centerpoint/tt_detector.hpp"
++
++#include <autoware/object_recognition_utils/object_recognition_utils.hpp>
++#include <autoware/point_types/memory.hpp>
++#include <autoware/tt_client/tt_client.hpp>
++#include <autoware_utils/geometry/geometry.hpp>
++#include <rclcpp/logging.hpp>
++#include <rclcpp/time.hpp>
++
++#include <autoware_perception_msgs/msg/detected_object_kinematics.hpp>
++#include <autoware_perception_msgs/msg/shape.hpp>
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <functional>
++#include <stdexcept>
++#include <utility>
++
++namespace autoware::lidar_centerpoint
++{
++namespace
++{
++namespace tt = autoware::tt_client;
++using nlohmann::json;
++
++constexpr std::size_t POINT_STEP = 16;  // PointXYZIRC
++constexpr std::size_t ROW_BYTES = 12;   // x, y, z as float32 (the model reads x, y, z and time_lag only)
++const char * const CLASS_ORDER[] = {"CAR", "TRUCK", "BUS", "BICYCLE", "PEDESTRIAN"};
++
++void append_double(std::string & out, double value)
++{
++  char buf[40];
++  const auto result = std::to_chars(buf, buf + sizeof buf, value);  // shortest text that parses back exactly
++  out.append(buf, result.ptr);
++}
++
++void append_vector3(std::string & out, double a, double b, double c)
++{
++  out += '[';
++  append_double(out, a);
++  out += ',';
++  append_double(out, b);
++  out += ',';
++  append_double(out, c);
++  out += ']';
++}
++
++bool is_usable_row(const float * p)
++{
++  return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
++         !(p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f);
++}
++
++[[noreturn]] void refuse(const std::string & what) { throw std::invalid_argument("backend tt: " + what); }
++
++void check_unit_interval(const std::vector<double> & values, const std::string & name)
++{
++  for (const double v : values) {
++    if (!(v >= 0.0 && v <= 0.999)) {
++      refuse(name + " must lie in [0, 0.999] (the server's limit), got " + std::to_string(v));
++    }
++  }
++}
++
++void validate(const TtDetectorConfig & c)
++{
++  if (c.variant != "base" && c.variant != "tiny") {
++    refuse(
++      "the model variant '" + c.variant + "' (last directory of model_path) has no server: only base and tiny");
++  }
++  if (c.request_timeout_ms <= 0) {
++    refuse("tt.request_timeout_ms must be positive (got " + std::to_string(c.request_timeout_ms) + ")");
++  }
++  if (c.num_past_frames != 0 && c.num_past_frames != 1) {
++    refuse(
++      "densification_params.num_past_frames must be 0 or 1, the server densifies one past sweep (got " +
++      std::to_string(c.num_past_frames) + ")");
++  }
++  if (c.world_frame_id.empty() && c.num_past_frames == 1) {
++    refuse("densification_params.world_frame_id must not be empty");
++  }
++  const std::vector<std::string> expected_classes(std::begin(CLASS_ORDER), std::end(CLASS_ORDER));
++  if (c.class_names != expected_classes) {
++    refuse("model_params.class_names must be [CAR, TRUCK, BUS, BICYCLE, PEDESTRIAN]");
++  }
++  if (c.has_twist || c.has_variance) {
++    refuse("model_params.has_twist and has_variance must be false (the server returns no velocity or variance)");
++  }
++  if (c.point_feature_size != 4 || c.max_voxel_size != 40000 || c.encoder_in_feature_size != 9) {
++    refuse("model_params point_feature_size 4, max_voxel_size 40000 and encoder_in_feature_size 9 are fixed");
++  }
++  if (c.downsample_factor != (c.variant == "base" ? 1u : 2u)) {
++    refuse(
++      "model_params.downsample_factor " + std::to_string(c.downsample_factor) +
++      " does not belong to the variant " + c.variant);
++  }
++  if (c.point_cloud_range != std::vector<double>{-76.8, -76.8, -4.0, 76.8, 76.8, 6.0}) {
++    refuse("model_params.point_cloud_range must be [-76.8, -76.8, -4.0, 76.8, 76.8, 6.0]");
++  }
++  if (c.voxel_size != std::vector<double>{0.32, 0.32, 10.0}) {
++    refuse("model_params.voxel_size must be [0.32, 0.32, 10.0]");
++  }
++  const auto & bins = c.distance_bin_upper_limits;
++  if (
++    bins.empty() || !(bins.front() > 0.0) || bins.back() > 1000.0 ||
++    !std::is_sorted(bins.begin(), bins.end(), std::less_equal<double>())) {
++    refuse("distance_bin_upper_limits must be positive, strictly ascending and at most 1000 m");
++  }
++  if (c.score_thresholds.size() != expected_classes.size() * bins.size()) {
++    refuse("score_thresholds must hold one value per class and distance bin");
++  }
++  check_unit_interval(c.score_thresholds, "the score thresholds");
++  if (c.yaw_norm_thresholds.size() != expected_classes.size()) {
++    refuse("model_params.yaw_norm_thresholds needs one value per class");
++  }
++  check_unit_interval(c.yaw_norm_thresholds, "model_params.yaw_norm_thresholds");
++  if (!(c.circle_nms_dist_threshold >= 0.0 && c.circle_nms_dist_threshold <= 10.0)) {
++    refuse("post_process_params.circle_nms_dist_threshold must lie in [0, 10] (the server's limit)");
++  }
++}
++
++void log_to_rclcpp(const std::string & logger_name, tt::LogLevel level, const std::string & message)
++{
++  const auto logger = rclcpp::get_logger(logger_name + ".tt_client");
++  switch (level) {
++    case tt::LogLevel::Info:
++      RCLCPP_INFO(logger, "%s", message.c_str());
++      break;
++    case tt::LogLevel::Warn:
++      RCLCPP_WARN(logger, "%s", message.c_str());
++      break;
++    default:
++      RCLCPP_ERROR(logger, "%s", message.c_str());
++  }
++}
++}  // namespace
++
++std::string default_server_url(const std::string & variant)
++{
++  return "http://tt-model-centerpoint-p150-" + variant + ":20000";
++}
++
++std::string build_tt_params_json(const TtDetectorConfig & config)
++{
++  json params;
++  // the node keeps IoU-BEV NMS and the class remapper (they run once, in its existing code): an IoU
++  // above 1.0 never occurs, so a threshold of 1.0 switches the server's IoU NMS off
++  params["iou_nms_threshold"] = 1.0;
++  params["remap_classes"] = false;
++  params["circle_nms_dist_threshold"] = config.circle_nms_dist_threshold;
++  json scores = json::object();
++  const std::size_t num_classes = config.class_names.size();
++  for (std::size_t c = 0; c < num_classes; ++c) {
++    json per_bin = json::array();
++    for (std::size_t b = 0; b < config.distance_bin_upper_limits.size(); ++b) {
++      per_bin.push_back(config.score_thresholds.at(c + b * num_classes));
++    }
++    scores[config.class_names[c]] = per_bin;
++  }
++  params["score_thresholds"] = scores;
++  params["distance_bin_upper_limits"] = config.distance_bin_upper_limits;
++  json yaw_norm = json::object();
++  for (std::size_t c = 0; c < num_classes; ++c) {
++    yaw_norm[config.class_names[c]] = config.yaw_norm_thresholds.at(c);
++  }
++  params["yaw_norm_thresholds"] = yaw_norm;
++  return params.dump();
++}
++
++std::string build_tt_request(
++  const sensor_msgs::msg::PointCloud2 & cloud, const TtStreamInfo * stream,
++  const std::string & params_json, std::size_t * num_points)
++{
++  const std::size_t rows = std::min(
++    static_cast<std::size_t>(cloud.width) * cloud.height, cloud.data.size() / POINT_STEP);
++  std::vector<float> xyz;
++  xyz.reserve(rows * 3);
++  for (std::size_t i = 0; i < rows; ++i) {
++    float p[3];
++    std::memcpy(p, cloud.data.data() + i * POINT_STEP, sizeof p);
++    if (is_usable_row(p)) {
++      xyz.insert(xyz.end(), p, p + 3);
++    }
++  }
++  const std::size_t sent = xyz.size() / 3;
++  if (num_points != nullptr) {
++    *num_points = sent;
++  }
++
++  std::string body;
++  body.reserve(sent * ROW_BYTES / 3 * 4 + params_json.size() + 512);
++  body += R"({"points":{"format":"bin","data":")";
++  tt::base64_encode_append(body, xyz.data(), xyz.size() * sizeof(float));
++  body += R"(","fields":["x","y","z"],"dtype":"float32","frame_id":)";
++  body += json(cloud.header.frame_id).dump();
++  body += '}';
++  if (stream != nullptr) {
++    const auto & t = stream->world_from_ego.translation;
++    auto q = stream->world_from_ego.rotation;
++    const double norm = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
++    if (std::isfinite(norm) && norm > 0.0) {
++      q.x /= norm;
++      q.y /= norm;
++      q.z /= norm;
++      q.w /= norm;
++    }
++    body += R"(,"stream":{"id":)";
++    body += json(stream->id).dump();
++    body += R"(,"timestamp_s":)";
++    append_double(body, stream->timestamp_s);
++    body += R"(,"T_world_from_ego":{"translation":)";
++    append_vector3(body, t.x, t.y, t.z);
++    body += R"(,"rotation_xyzw":[)";
++    append_double(body, q.x);
++    body += ',';
++    append_double(body, q.y);
++    body += ',';
++    append_double(body, q.z);
++    body += ',';
++    append_double(body, q.w);
++    body += R"(]},"reset":)";
++    body += stream->reset ? "true" : "false";
++    body += '}';
++  }
++  body += R"(,"params":)";
++  body += params_json;
++  body += '}';
++  return body;
++}
++
++tl::expected<TtDetection, std::string> parse_tt_reply(
++  const json & reply, const std::string & variant, const bool expect_stream)
++{
++  using Label = autoware_perception_msgs::msg::ObjectClassification;
++  try {
++    const auto & meta = reply.at("meta");
++    if (meta.at("variant").get<std::string>() != variant) {
++      return tl::unexpected(
++        "the server runs the variant '" + meta.at("variant").get<std::string>() + "', not " + variant);
++    }
++    const std::string mode = meta.at("densify").at("mode").get<std::string>();
++    if (mode != (expect_stream ? "stream" : "single")) {
++      return tl::unexpected("the server densified in mode '" + mode + "', not as requested");
++    }
++    const auto & detections = reply.at("detections");
++    if (!detections.is_array() || detections.size() != reply.at("num_detections").get<std::size_t>()) {
++      return tl::unexpected(std::string("num_detections does not match the detections list"));
++    }
++
++    TtDetection result;
++    result.is_num_pillars_within_range = meta.at("is_num_pillars_within_range").get<bool>();
++    if (const auto timing = reply.find("timing_ms"); timing != reply.end() && timing->contains("total")) {
++      result.info.server_total_ms = timing->at("total").get<double>();
++    }
++    result.objects.reserve(detections.size());
++    for (const auto & d : detections) {
++      const auto label_id = d.at("label_id").get<int>();
++      const auto score = d.at("score").get<double>();
++      const auto center = d.at("center").get<std::vector<double>>();
++      const auto size = d.at("size").get<std::vector<double>>();
++      const auto yaw = d.at("yaw").get<double>();
++      const bool finite = std::isfinite(score) && std::isfinite(yaw) && center.size() == 3 &&
++                          size.size() == 3 && std::all_of(center.begin(), center.end(), [](double v) { return std::isfinite(v); }) &&
++                          std::all_of(size.begin(), size.end(), [](double v) { return std::isfinite(v) && v >= 0.0; });
++      if (!finite || label_id < Label::UNKNOWN || label_id > Label::PEDESTRIAN) {
++        return tl::unexpected("a detection is not usable: " + d.dump());
++      }
++
++      autoware_perception_msgs::msg::DetectedObject obj;
++      obj.existence_probability = static_cast<float>(score);
++      Label classification;
++      classification.label = static_cast<std::uint8_t>(label_id);
++      classification.probability = 1.0f;
++      obj.classification.emplace_back(classification);
++      // same rule as box3DToDetectedObject (ros_utils.cpp), on the label before the class remapper
++      if (autoware::object_recognition_utils::isCarLikeVehicle(classification.label)) {
++        obj.kinematics.orientation_availability =
++          autoware_perception_msgs::msg::DetectedObjectKinematics::SIGN_UNKNOWN;
++      }
++      // the server already converted the network yaw: yaw_ros = -yaw_net - pi / 2 (not wrapped)
++      obj.kinematics.pose_with_covariance.pose.position =
++        autoware_utils::create_point(center[0], center[1], center[2]);
++      obj.kinematics.pose_with_covariance.pose.orientation = autoware_utils::create_quaternion_from_yaw(yaw);
++      obj.shape.type = autoware_perception_msgs::msg::Shape::BOUNDING_BOX;
++      obj.shape.dimensions = autoware_utils::create_translation(size[0], size[1], size[2]);  // length, width, height
++      result.objects.emplace_back(std::move(obj));
++    }
++    return result;
++  } catch (const json::exception & e) {
++    return tl::unexpected(std::string("malformed reply: ") + e.what());
++  }
++}
++
++TtDetector::TtDetector(const TtDetectorConfig & config) : config_(config)
++{
++  validate(config_);
++  server_url_ = config_.server_url.empty() ? default_server_url(config_.variant) : config_.server_url;
++  if (server_url_.rfind("http://", 0) != 0 && server_url_.rfind("https://", 0) != 0) {
++    refuse("tt.server_url must start with http:// or https:// (got '" + server_url_ + "')");
++  }
++  params_json_ = build_tt_params_json(config_);
++  tt::ClientConfig client_config;
++  client_config.base_url = server_url_;
++  client_config.expected_model = TT_MODEL_NAME;
++  client_config.request_timeout_ms = config_.request_timeout_ms;
++  const std::string logger_name = config_.logger_name;
++  client_ = std::make_unique<tt::Client>(
++    client_config, [logger_name](tt::LogLevel level, const std::string & message) {
++      log_to_rclcpp(logger_name, level, message);
++    });
++}
++
++TtDetector::~TtDetector() = default;
++
++tl::expected<TtDetection, TtFailure> TtDetector::detect(
++  const sensor_msgs::msg::PointCloud2 & cloud, const tf2_ros::Buffer & tf_buffer)
++{
++  try {
++    return detect_impl(cloud, tf_buffer);
++  } catch (const std::exception & e) {  // the node must never die of one cloud
++    return tl::unexpected(TtFailure{TtFailure::Kind::Server, std::string("tt: unexpected exception: ") + e.what()});
++  }
++}
++
++tl::expected<TtDetection, TtFailure> TtDetector::detect_impl(
++  const sensor_msgs::msg::PointCloud2 & cloud, const tf2_ros::Buffer & tf_buffer)
++{
++  const auto logger = rclcpp::get_logger(config_.logger_name);
++  const auto skipped = [](std::string message) {
++    return tl::unexpected(TtFailure{TtFailure::Kind::Skipped, std::move(message)});
++  };
++
++  // the same layout guard as CenterPointTRT::preprocess: the rows are read with the PointXYZIRC stride
++  if (
++    !autoware::point_types::is_data_layout_compatible_with_point_xyzirc(cloud.fields) ||
++    cloud.point_step != POINT_STEP || cloud.is_bigendian ||
++    cloud.data.size() < static_cast<std::size_t>(cloud.width) * cloud.height * POINT_STEP) {
++    RCLCPP_ERROR_ONCE(
++      logger, "Expected a little-endian PointXYZIRC cloud (point_step %zu), got point_step %u. Skipping.",
++      POINT_STEP, cloud.point_step);
++    return skipped("the cloud is not PointXYZIRC");
++  }
++
++  TtStreamInfo stream;
++  const TtStreamInfo * stream_ptr = nullptr;
++  if (config_.num_past_frames == 1) {
++    // Autoware's TF failure: warn and skip the frame (it is not cached; the server never sees it)
++    try {
++      stream.world_from_ego =
++        tf_buffer
++          .lookupTransform(
++            config_.world_frame_id, cloud.header.frame_id, cloud.header.stamp,
++            rclcpp::Duration::from_seconds(0.5))
++          .transform;
++    } catch (const tf2::TransformException & ex) {
++      RCLCPP_WARN_STREAM(logger, ex.what());
++      return skipped(ex.what());
++    }
++    const auto & t = stream.world_from_ego.translation;
++    const auto & q = stream.world_from_ego.rotation;
++    const std::array<double, 7> pose = {t.x, t.y, t.z, q.x, q.y, q.z, q.w};
++    if (!std::all_of(pose.begin(), pose.end(), [](double v) { return std::isfinite(v); })) {
++      return skipped("the TF pose is not finite");
++    }
++    const std::int64_t stamp_ns = rclcpp::Time(cloud.header.stamp).nanoseconds();
++    if (last_stamp_ns_ && stamp_ns < *last_stamp_ns_) {
++      pending_reset_ = true;  // time went back (a looped bag): drop the server's sweep cache
++    }
++    last_stamp_ns_ = stamp_ns;
++    stream.id = config_.stream_id;
++    stream.timestamp_s = rclcpp::Time(cloud.header.stamp).seconds();
++    stream.reset = pending_reset_;
++    stream_ptr = &stream;
++  }
++
++  TtCallInfo info;
++  const std::string body = build_tt_request(cloud, stream_ptr, params_json_, &info.num_points);
++  if (info.num_points == 0) {
++    return skipped("the cloud has no finite, non-zero point");
++  }
++  info.request_bytes = body.size();
++
++  const auto start = std::chrono::steady_clock::now();
++  const auto reply = client_->predict(body);
++  info.roundtrip_ms =
++    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++  if (!reply) {
++    return tl::unexpected(TtFailure{TtFailure::Kind::Server, tt::describe(reply.error())});
++  }
++  pending_reset_ = false;  // a reply came back: the server has seen (and honoured) the reset
++  auto parsed = parse_tt_reply(*reply, config_.variant, stream_ptr != nullptr);
++  if (!parsed) {
++    return tl::unexpected(TtFailure{TtFailure::Kind::Server, "tt: " + parsed.error()});
++  }
++  TtDetection detection = std::move(*parsed);
++  info.server_total_ms = detection.info.server_total_ms;
++  detection.info = info;
++  return detection;
++}
++
++}  // namespace autoware::lidar_centerpoint
+diff --git a/perception/autoware_lidar_centerpoint/package.xml b/perception/autoware_lidar_centerpoint/package.xml
+index 70fd40b94df0c83dd30c714cf2085df228c41246..f59e4e35ca4705815bb0f6e81e813e4212a1be85 100644
+--- a/perception/autoware_lidar_centerpoint/package.xml
++++ b/perception/autoware_lidar_centerpoint/package.xml
+@@ -22,6 +22,7 @@
+   <depend>autoware_perception_msgs</depend>
+   <depend>autoware_point_types</depend>
+   <depend>autoware_tensorrt_common</depend>
++  <depend>autoware_tt_client</depend>
+   <depend>autoware_utils</depend>
+   <depend>cuda_blackboard</depend>
+   <depend>pcl_ros</depend>
+diff --git a/perception/autoware_lidar_centerpoint/schema/centerpoint_common.schema.json b/perception/autoware_lidar_centerpoint/schema/centerpoint_common.schema.json
+index 1bbee76c8b486252b5d6e0f787948a7dfe91e430..4699a643bad862aeaa72510a7ec25de22129f2ad 100644
+--- a/perception/autoware_lidar_centerpoint/schema/centerpoint_common.schema.json
++++ b/perception/autoware_lidar_centerpoint/schema/centerpoint_common.schema.json
+@@ -6,6 +6,29 @@
+     "centerpoint_common": {
+       "type": "object",
+       "properties": {
++        "backend": {
++          "type": "string",
++          "description": "Inference backend. tensorrt: CenterPointTRT on the GPU. tt: a Tenstorrent CenterPoint model server over HTTP; no TensorRT or CUDA object is created (see the README section on the tt backend).",
++          "default": "tensorrt",
++          "enum": ["tensorrt", "tt"]
++        },
++        "tt": {
++          "type": "object",
++          "description": "Parameters of the tt backend; ignored by the tensorrt backend.",
++          "properties": {
++            "server_url": {
++              "type": "string",
++              "description": "Base URL of the model server. Empty: http://tt-model-centerpoint-p150-<variant>:20000, where <variant> is the last directory of model_path (base or tiny).",
++              "default": ""
++            },
++            "request_timeout_ms": {
++              "type": "integer",
++              "description": "Deadline of one server call in ms (name lookup, health probe and request). A late or failed call publishes nothing for that cloud and sets an ERROR diagnostic.",
++              "default": 150,
++              "minimum": 1
++            }
++          }
++        },
+         "cloud_capacity": {
+           "type": "integer",
+           "description": "Capacity of the point cloud buffer (should be set to at least the maximum theoretical number of points).",
+diff --git a/perception/autoware_lidar_centerpoint/src/node.cpp b/perception/autoware_lidar_centerpoint/src/node.cpp
+index cafe1a8064e8cd30a3c40db9860f81b6002fe97d..17461afbe3ddbd569d1f051a1329c183c2a5d70d 100644
+--- a/perception/autoware_lidar_centerpoint/src/node.cpp
++++ b/perception/autoware_lidar_centerpoint/src/node.cpp
+@@ -51,6 +51,10 @@ LidarCenterPointNode::LidarCenterPointNode(const rclcpp::NodeOptions & node_opti
+     this->declare_parameter<int>("densification_params.num_past_frames");
+   const std::string trt_precision = this->declare_parameter<std::string>("trt_precision");
+   const std::size_t cloud_capacity = this->declare_parameter<std::int64_t>("cloud_capacity");
++  const std::string backend = this->declare_parameter<std::string>("backend", "tensorrt");
++  if (backend != "tensorrt" && backend != "tt") {
++    throw std::invalid_argument("backend must be 'tensorrt' or 'tt' (got '" + backend + "')");
++  }
+   const auto resolve_path = [&model_path](const std::string & file) {
+     const std::filesystem::path path(file);
+     return path.is_absolute() ? path.string() : (model_path / path).string();
+@@ -200,8 +204,40 @@ LidarCenterPointNode::LidarCenterPointNode(const rclcpp::NodeOptions & node_opti
+     voxel_size, downsample_factor, encoder_in_feature_size, distance_bin_upper_limits,
+     score_thresholds, circle_nms_dist_threshold, yaw_norm_thresholds, has_variance_,
+     this->logger_name_);
+-  detector_ptr_ =
+-    std::make_unique<CenterPointTRT>(encoder_param, head_param, densification_param, config);
++  if (backend == "tt") {
++    // no CenterPointTRT and no CUDA object under tt; the variant is the last directory of model_path
++    TtDetectorConfig tt_config;
++    auto variant_dir = std::filesystem::path(model_path);
++    tt_config.variant =
++      (variant_dir.has_filename() ? variant_dir : variant_dir.parent_path()).filename().string();
++    tt_config.server_url = this->declare_parameter<std::string>("tt.server_url", "");
++    tt_config.request_timeout_ms =
++      static_cast<int>(this->declare_parameter<std::int64_t>("tt.request_timeout_ms", 150));
++    tt_config.world_frame_id = densification_world_frame_id;
++    tt_config.num_past_frames = densification_num_past_frames;
++    tt_config.stream_id = this->get_fully_qualified_name();
++    tt_config.logger_name = this->logger_name_;
++    tt_config.circle_nms_dist_threshold = circle_nms_dist_threshold;
++    tt_config.class_names = class_names_;
++    tt_config.distance_bin_upper_limits = distance_bin_upper_limits_double;
++    tt_config.score_thresholds.assign(score_thresholds.begin(), score_thresholds.end());
++    tt_config.yaw_norm_thresholds = yaw_norm_thresholds;
++    tt_config.has_twist = has_twist_;
++    tt_config.has_variance = has_variance_;
++    tt_config.point_feature_size = point_feature_size;
++    tt_config.max_voxel_size = max_voxel_size;
++    tt_config.encoder_in_feature_size = encoder_in_feature_size;
++    tt_config.downsample_factor = downsample_factor;
++    tt_config.point_cloud_range = point_cloud_range;
++    tt_config.voxel_size = voxel_size;
++    tt_detector_ = std::make_unique<TtDetector>(tt_config);
++    RCLCPP_INFO(
++      rclcpp::get_logger(this->logger_name_.c_str()), "backend tt: inference on %s, deadline %d ms",
++      tt_detector_->server_url().c_str(), tt_config.request_timeout_ms);
++  } else {
++    detector_ptr_ =
++      std::make_unique<CenterPointTRT>(encoder_param, head_param, densification_param, config);
++  }
+   diagnostics_centerpoint_trt_ =
+     std::make_unique<autoware_utils::DiagnosticsInterface>(this, "centerpoint_trt");
+ 
+@@ -211,10 +247,17 @@ LidarCenterPointNode::LidarCenterPointNode(const rclcpp::NodeOptions & node_opti
+   max_acceptable_consecutive_delay_ms_ =
+     declare_parameter<double>("diagnostics.max_acceptable_consecutive_delay_ms");
+ 
+-  pointcloud_sub_ =
+-    std::make_unique<cuda_blackboard::CudaBlackboardSubscriber<cuda_blackboard::CudaPointCloud2>>(
+-      *this, "~/input/pointcloud",
+-      std::bind(&LidarCenterPointNode::pointCloudCallback, this, std::placeholders::_1));
++  if (tt_detector_) {
++    // a plain PointCloud2 subscription: the cuda_blackboard subscriber copies every cloud to the GPU
++    tt_pointcloud_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
++      "~/input/pointcloud", rclcpp::SensorDataQoS(),
++      std::bind(&LidarCenterPointNode::ttPointCloudCallback, this, std::placeholders::_1));
++  } else {
++    pointcloud_sub_ =
++      std::make_unique<cuda_blackboard::CudaBlackboardSubscriber<cuda_blackboard::CudaPointCloud2>>(
++        *this, "~/input/pointcloud",
++        std::bind(&LidarCenterPointNode::pointCloudCallback, this, std::placeholders::_1));
++  }
+   objects_pub_ = this->create_publisher<autoware_perception_msgs::msg::DetectedObjects>(
+     "~/output/objects", rclcpp::QoS{1});
+ 
+@@ -318,6 +361,75 @@ void LidarCenterPointNode::pointCloudCallback(
+   }
+ }
+ 
++// backend tt: the same cycle as pointCloudCallback, with the server in place of CenterPointTRT.
++// A failed or late request publishes nothing that cycle and sets an ERROR diagnostic.
++void LidarCenterPointNode::ttPointCloudCallback(
++  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & input_msg)
++{
++  const auto objects_sub_count =
++    objects_pub_->get_subscription_count() + objects_pub_->get_intra_process_subscription_count();
++  if (objects_sub_count < 1) {
++    return;
++  }
++
++  if (stop_watch_ptr_) {
++    stop_watch_ptr_->toc("processing_time", true);
++  }
++  diagnostics_centerpoint_trt_->clear();
++
++  const auto detection = tt_detector_->detect(*input_msg, tf_buffer_);
++  if (!detection) {
++    if (detection.error().kind == TtFailure::Kind::Server) {
++      diagnostics_centerpoint_trt_->update_level_and_message(
++        diagnostic_msgs::msg::DiagnosticStatus::ERROR, detection.error().message);
++      diagnostics_centerpoint_trt_->publish(input_msg->header.stamp);
++    }
++    return;
++  }
++  diagnostics_centerpoint_trt_->add_key_value(
++    "is_num_pillars_within_range", detection->is_num_pillars_within_range);
++  if (!detection->is_num_pillars_within_range) {
++    diagnostics_centerpoint_trt_->update_level_and_message(
++      diagnostic_msgs::msg::DiagnosticStatus::WARN,
++      "TtDetector::detect: The actual number of pillars exceeds its maximum value, "
++      "which may limit the detection performance.");
++  }
++
++  autoware_perception_msgs::msg::DetectedObjects output_msg;
++  output_msg.header = input_msg->header;
++  output_msg.objects = iou_bev_nms_.apply(detection->objects);
++
++  detection_class_remapper_.mapClasses(output_msg);
++
++  objects_pub_->publish(output_msg);
++  published_time_publisher_->publish_if_subscribed(objects_pub_, output_msg.header.stamp);
++  diagnostics_centerpoint_trt_->publish(input_msg->header.stamp);
++
++  if (debug_publisher_ptr_ && stop_watch_ptr_) {
++    using autoware_internal_debug_msgs::msg::Float64Stamped;
++    const double cyclic_time_ms = stop_watch_ptr_->toc("cyclic_time", true);
++    const double processing_time_ms = stop_watch_ptr_->toc("processing_time", true);
++    const double pipeline_latency_ms =
++      std::chrono::duration<double, std::milli>(
++        std::chrono::nanoseconds(
++          (this->get_clock()->now() - output_msg.header.stamp).nanoseconds()))
++        .count();
++    debug_publisher_ptr_->publish<Float64Stamped>("debug/cyclic_time_ms", cyclic_time_ms);
++    debug_publisher_ptr_->publish<Float64Stamped>("debug/processing_time_ms", processing_time_ms);
++    debug_publisher_ptr_->publish<Float64Stamped>("debug/pipeline_latency_ms", pipeline_latency_ms);
++    debug_publisher_ptr_->publish<Float64Stamped>(
++      "debug/tt/roundtrip_ms", detection->info.roundtrip_ms);
++    debug_publisher_ptr_->publish<Float64Stamped>(
++      "debug/tt/server_total_ms", detection->info.server_total_ms);
++    debug_publisher_ptr_->publish<Float64Stamped>(
++      "debug/tt/request_bytes", static_cast<double>(detection->info.request_bytes));
++    debug_publisher_ptr_->publish<Float64Stamped>(
++      "debug/tt/num_points", static_cast<double>(detection->info.num_points));
++
++    last_processing_time_ms_ = processing_time_ms;
++  }
++}
++
+ // Check the processing time and delayed timestamp
+ // If the node is consistently delayed, publish an error diagnostic message
+ void LidarCenterPointNode::diagnoseProcessingTime(
+diff --git a/perception/autoware_lidar_centerpoint/test/data/cp_reply_overlap.json b/perception/autoware_lidar_centerpoint/test/data/cp_reply_overlap.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2ace1c026aa2e7ad7bd2104fd9a356d8d412c6e
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/test/data/cp_reply_overlap.json
+@@ -0,0 +1,87 @@
++{
++ "model": "centerpoint-p150",
++ "frame_id": "base_link",
++ "meta": {
++  "variant": "base",
++  "num_points": 1000,
++  "num_pillars": 100,
++  "num_pillars_total": 100,
++  "is_num_pillars_within_range": true,
++  "densify": {
++   "mode": "stream",
++   "num_points": 1000,
++   "sweeps": [],
++   "dropped_sweeps": 0
++  }
++ },
++ "timing_ms": {
++  "total": 50.0
++ },
++ "num_detections": 4,
++ "detections": [
++  {
++   "label": "CAR",
++   "label_id": 1,
++   "score": 0.9,
++   "center": [
++    10.0,
++    0.0,
++    -0.4
++   ],
++   "size": [
++    4.5,
++    1.9,
++    1.6
++   ],
++   "yaw": 0.0
++  },
++  {
++   "label": "CAR",
++   "label_id": 1,
++   "score": 0.8,
++   "center": [
++    30.0,
++    0.0,
++    0.0
++   ],
++   "size": [
++    6.0,
++    3.4,
++    2.5
++   ],
++   "yaw": 0.0
++  },
++  {
++   "label": "CAR",
++   "label_id": 1,
++   "score": 0.7,
++   "center": [
++    50.0,
++    0.0,
++    0.5
++   ],
++   "size": [
++    10.0,
++    4.0,
++    3.0
++   ],
++   "yaw": 0.0
++  },
++  {
++   "label": "CAR",
++   "label_id": 1,
++   "score": 0.6,
++   "center": [
++    10.1,
++    0.05,
++    -0.4
++   ],
++   "size": [
++    4.5,
++    1.9,
++    1.6
++   ],
++   "yaw": 0.0
++  }
++ ]
++}
+diff --git a/perception/autoware_lidar_centerpoint/test/data/cp_reply_sample.json b/perception/autoware_lidar_centerpoint/test/data/cp_reply_sample.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..adb328dc7a7e92c27b4a9148e764e2b21a51cc1b
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/test/data/cp_reply_sample.json
+@@ -0,0 +1,150 @@
++{
++ "model": "centerpoint-p150",
++ "frame_id": "base_link",
++ "meta": {
++  "variant": "base",
++  "num_points": 214301,
++  "num_points_in_range": 193972,
++  "num_pillars": 26836,
++  "num_pillars_total": 26836,
++  "pillar_overflow": false,
++  "is_num_pillars_within_range": true,
++  "max_points_in_pillar": 32,
++  "pillars_over_cap": 983,
++  "densify": {
++   "mode": "stream",
++   "stream_id": "/perception/object_recognition/detection/centerpoint/lidar_centerpoint",
++   "num_points": 214301,
++   "sweeps": [],
++   "dropped_sweeps": 0
++  },
++  "counts": {
++   "after_threshold": 9,
++   "after_circle_nms": 6,
++   "after_iou_nms": 6
++  },
++  "orientation_availability": [
++   1,
++   0,
++   1,
++   1,
++   0,
++   1
++  ],
++  "label_before_remap": [
++   "CAR",
++   "PEDESTRIAN",
++   "TRUCK",
++   "BUS",
++   "BICYCLE",
++   "CAR"
++  ]
++ },
++ "timing_ms": {
++  "preprocess": 5.66,
++  "device": 15.09,
++  "postprocess": 2.65,
++  "decode": 32.29,
++  "model_call": 23.42,
++  "total": 56.43
++ },
++ "num_detections": 6,
++ "detections": [
++  {
++   "label": "CAR",
++   "label_id": 1,
++   "score": 0.9132,
++   "center": [
++    12.346,
++    -3.21,
++    -0.451
++   ],
++   "size": [
++    4.521,
++    1.86,
++    1.621
++   ],
++   "yaw": -3.1398
++  },
++  {
++   "label": "PEDESTRIAN",
++   "label_id": 7,
++   "score": 0.8521,
++   "center": [
++    4.2,
++    6.9,
++    -0.31
++   ],
++   "size": [
++    0.731,
++    0.689,
++    1.761
++   ],
++   "yaw": -0.7854
++  },
++  {
++   "label": "TRUCK",
++   "label_id": 2,
++   "score": 0.7044,
++   "center": [
++    -20.04,
++    8.8,
++    0.2
++   ],
++   "size": [
++    7.3,
++    2.6,
++    3.1
++   ],
++   "yaw": 1.5707
++  },
++  {
++   "label": "BUS",
++   "label_id": 3,
++   "score": 0.6633,
++   "center": [
++    33.3,
++    40.4,
++    0.9
++   ],
++   "size": [
++    11.8,
++    2.9,
++    3.3
++   ],
++   "yaw": -4.4
++  },
++  {
++   "label": "BICYCLE",
++   "label_id": 6,
++   "score": 0.5121,
++   "center": [
++    -5.5,
++    -7.7,
++    -0.1
++   ],
++   "size": [
++    1.8,
++    0.62,
++    1.55
++   ],
++   "yaw": 0.3
++  },
++  {
++   "label": "CAR",
++   "label_id": 1,
++   "score": 0.3702,
++   "center": [
++    70.0,
++    -70.0,
++    -0.7
++   ],
++   "size": [
++    4.1,
++    1.7,
++    1.5
++   ],
++   "yaw": 0.0
++  }
++ ]
++}
+diff --git a/perception/autoware_lidar_centerpoint/test/data/cp_request_fixture.json b/perception/autoware_lidar_centerpoint/test/data/cp_request_fixture.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae4636c575df6b16f7f5054fbe1b4e7ddf631010
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/test/data/cp_request_fixture.json
+@@ -0,0 +1,319 @@
++{
++ "description": "made by gen_cp_fixtures.py with numpy (little-endian float32 x, y, z of the usable rows, base64) and json",
++ "cloud": {
++  "frame_id": "base_link",
++  "point_step": 16,
++  "rows": [
++   [
++    1.0,
++    2.0,
++    3.0,
++    17,
++    1,
++    5
++   ],
++   [
++    -76.8,
++    76.7999,
++    -4.0,
++    255,
++    3,
++    127
++   ],
++   [
++    0.1,
++    -0.2,
++    0.3,
++    0,
++    0,
++    0
++   ],
++   [
++    123.456787109375,
++    -98.76543,
++    1e-05,
++    9,
++    1,
++    64
++   ],
++   [
++    1e-07,
++    0.0,
++    0.0,
++    4,
++    2,
++    2
++   ],
++   [
++    0.0,
++    0.0,
++    0.0,
++    33,
++    1,
++    1
++   ],
++   [
++    -0.0,
++    0.0,
++    -0.0,
++    12,
++    1,
++    1
++   ],
++   [
++    "nan",
++    1.0,
++    1.0,
++    1,
++    1,
++    1
++   ],
++   [
++    1.0,
++    "inf",
++    1.0,
++    1,
++    1,
++    1
++   ],
++   [
++    1.0,
++    1.0,
++    "-inf",
++    1,
++    1,
++    1
++   ],
++   [
++    50.5,
++    -50.5,
++    1.5,
++    100,
++    1,
++    100
++   ],
++   [
++    -3.25,
++    4.5,
++    -0.25,
++    7,
++    2,
++    3
++   ],
++   [
++    1000000.0,
++    -1000000.0,
++    5.5,
++    255,
++    3,
++    127
++   ]
++  ]
++ },
++ "stream": {
++  "id": "/perception/object_recognition/detection/centerpoint/lidar_centerpoint",
++  "timestamp_s": 1585897255.286,
++  "translation": [
++   -123.45678901234567,
++   456.7890123456789,
++   0.0123456789012345
++  ],
++  "rotation_xyzw": [
++   0.0012820003557493791,
++   0.02112500586209488,
++   0.9087462521730307,
++   0.4168121156635025
++  ],
++  "reset": true
++ },
++ "params_config": {
++  "class_names": [
++   "CAR",
++   "TRUCK",
++   "BUS",
++   "BICYCLE",
++   "PEDESTRIAN"
++  ],
++  "distance_bin_upper_limits": [
++   50.0,
++   90.0,
++   121.0,
++   200.0
++  ],
++  "score_thresholds": [
++   0.3,
++   0.31,
++   0.32,
++   0.32999999999999996,
++   0.33999999999999997,
++   0.35,
++   0.36,
++   0.37,
++   0.37999999999999995,
++   0.38999999999999996,
++   0.4,
++   0.41000000000000003,
++   0.42000000000000004,
++   0.42999999999999994,
++   0.43999999999999995,
++   0.45,
++   0.46,
++   0.47000000000000003,
++   0.48,
++   0.49
++  ],
++  "yaw_norm_thresholds": [
++   0.3,
++   0.3,
++   0.3,
++   0.3,
++   0.0
++  ],
++  "circle_nms_dist_threshold": 0.5
++ },
++ "expected_num_points": 8,
++ "expected_stream_request": {
++  "points": {
++   "format": "bin",
++   "data": "AACAPwAAAEAAAEBAmpmZwoyZmUIAAIDAzczMPc3MTL6amZk+4On2QuaHxcKsxSc3lb/WMwAAAAAAAAAAAABKQgAASsIAAMA/AABQwAAAkEAAAIC+ACR0SQAkdMkAALBA",
++   "fields": [
++    "x",
++    "y",
++    "z"
++   ],
++   "dtype": "float32",
++   "frame_id": "base_link"
++  },
++  "stream": {
++   "id": "/perception/object_recognition/detection/centerpoint/lidar_centerpoint",
++   "timestamp_s": 1585897255.286,
++   "T_world_from_ego": {
++    "translation": [
++     -123.45678901234567,
++     456.7890123456789,
++     0.0123456789012345
++    ],
++    "rotation_xyzw": [
++     0.0012820003557493791,
++     0.02112500586209488,
++     0.9087462521730307,
++     0.4168121156635025
++    ]
++   },
++   "reset": true
++  },
++  "params": {
++   "iou_nms_threshold": 1.0,
++   "remap_classes": false,
++   "circle_nms_dist_threshold": 0.5,
++   "score_thresholds": {
++    "CAR": [
++     0.3,
++     0.35,
++     0.4,
++     0.45
++    ],
++    "TRUCK": [
++     0.31,
++     0.36,
++     0.41000000000000003,
++     0.46
++    ],
++    "BUS": [
++     0.32,
++     0.37,
++     0.42000000000000004,
++     0.47000000000000003
++    ],
++    "BICYCLE": [
++     0.32999999999999996,
++     0.37999999999999995,
++     0.42999999999999994,
++     0.48
++    ],
++    "PEDESTRIAN": [
++     0.33999999999999997,
++     0.38999999999999996,
++     0.43999999999999995,
++     0.49
++    ]
++   },
++   "distance_bin_upper_limits": [
++    50.0,
++    90.0,
++    121.0,
++    200.0
++   ],
++   "yaw_norm_thresholds": {
++    "CAR": 0.3,
++    "TRUCK": 0.3,
++    "BUS": 0.3,
++    "BICYCLE": 0.3,
++    "PEDESTRIAN": 0.0
++   }
++  }
++ },
++ "expected_single_request": {
++  "points": {
++   "format": "bin",
++   "data": "AACAPwAAAEAAAEBAmpmZwoyZmUIAAIDAzczMPc3MTL6amZk+4On2QuaHxcKsxSc3lb/WMwAAAAAAAAAAAABKQgAASsIAAMA/AABQwAAAkEAAAIC+ACR0SQAkdMkAALBA",
++   "fields": [
++    "x",
++    "y",
++    "z"
++   ],
++   "dtype": "float32",
++   "frame_id": "base_link"
++  },
++  "params": {
++   "iou_nms_threshold": 1.0,
++   "remap_classes": false,
++   "circle_nms_dist_threshold": 0.5,
++   "score_thresholds": {
++    "CAR": [
++     0.3,
++     0.35,
++     0.4,
++     0.45
++    ],
++    "TRUCK": [
++     0.31,
++     0.36,
++     0.41000000000000003,
++     0.46
++    ],
++    "BUS": [
++     0.32,
++     0.37,
++     0.42000000000000004,
++     0.47000000000000003
++    ],
++    "BICYCLE": [
++     0.32999999999999996,
++     0.37999999999999995,
++     0.42999999999999994,
++     0.48
++    ],
++    "PEDESTRIAN": [
++     0.33999999999999997,
++     0.38999999999999996,
++     0.43999999999999995,
++     0.49
++    ]
++   },
++   "distance_bin_upper_limits": [
++    50.0,
++    90.0,
++    121.0,
++    200.0
++   ],
++   "yaw_norm_thresholds": {
++    "CAR": 0.3,
++    "TRUCK": 0.3,
++    "BUS": 0.3,
++    "BICYCLE": 0.3,
++    "PEDESTRIAN": 0.0
++   }
++  }
++ }
++}
+diff --git a/perception/autoware_lidar_centerpoint/test/data/gen_cp_fixtures.py b/perception/autoware_lidar_centerpoint/test/data/gen_cp_fixtures.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..5373100a979ceefa60eda727725399a0982055b5
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/test/data/gen_cp_fixtures.py
+@@ -0,0 +1,226 @@
++#!/usr/bin/env python3
++# Copyright 2026 tt-autoware contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Makes the committed fixtures of the `backend: tt` tests (cp_request_fixture.json, cp_reply_sample.json, cp_reply_overlap.json).
++
++    python3 gen_cp_fixtures.py [--server-code DIR] [--out-dir DIR] [--verify-only]
++
++The REQUEST fixture is the Python side of the byte-layout test: a made-up PointXYZIRC cloud (valid rows, a NaN row, +-inf rows,
++all-zero rows), a pose and the node's parameters, plus the POST /predict body that the server's contract says they must give,
++written with numpy and the json module only (independent of the C++ writer). The gtest builds the same cloud, runs
++build_tt_request and compares the two bodies (base64 data byte for byte, numbers exactly).
++
++The REPLY fixture is made by the REAL server's own `Detections3D.to_dict()` (tt_centerpoint/ttaw/outputs.py), so the JSON
++(label ids, rounding to 3/3/4/4 decimals, field names, ordering) is what the server writes.
++
++With --server-code DIR (a code extract of the tt-model/centerpoint-p150 image, default
++$TTAW_HOME/run/pkgcode/tt-model_centerpoint-p150_458d0316a799) the script also pushes the request through the server's own input
++code (io.decode_points, geometry.as_transform, pointcloud.StreamDensifiers) and checks what the server would densify; the committed
++fixtures do not need that code at test time. Requires numpy.
++"""
++import argparse
++import base64
++import json
++import math
++import os
++import sys
++
++import numpy as np
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++STREAM_ID = "/perception/object_recognition/detection/centerpoint/lidar_centerpoint"
++CLASS_NAMES = ["CAR", "TRUCK", "BUS", "BICYCLE", "PEDESTRIAN"]
++BINS = [50.0, 90.0, 121.0, 200.0]
++# flat, index = class + bin * 5 (the node's layout); distinct values so a transposed index shows up
++SCORE_FLAT = [0.30 + 0.01 * c + 0.05 * b for b in range(4) for c in range(5)]
++YAW_NORM = [0.3, 0.3, 0.3, 0.3, 0.0]
++CIRCLE = 0.5
++INVALID = {"nan": float("nan"), "inf": float("inf"), "-inf": float("-inf")}
++
++# (x, y, z, intensity, return_type, channel); strings for the values JSON cannot carry
++ROWS = [
++    [1.0, 2.0, 3.0, 17, 1, 5], [-76.8, 76.7999, -4.0, 255, 3, 127], [0.1, -0.2, 0.3, 0, 0, 0],
++    [123.456787109375, -98.76543, 0.00001, 9, 1, 64], [1e-7, 0.0, 0.0, 4, 2, 2],     # not all zero: kept
++    [0.0, 0.0, 0.0, 33, 1, 1],                                                          # dropped: all zero
++    [-0.0, 0.0, -0.0, 12, 1, 1],                                                        # dropped: negative zeros equal zero
++    ["nan", 1.0, 1.0, 1, 1, 1], [1.0, "inf", 1.0, 1, 1, 1], [1.0, 1.0, "-inf", 1, 1, 1],   # dropped: not finite
++    [50.5, -50.5, 1.5, 100, 1, 100], [-3.25, 4.5, -0.25, 7, 2, 3], [1000000.0, -1000000.0, 5.5, 255, 3, 127],
++]
++STAMP = 1585897255.286000013     # a sample-bag stamp: 1.58e9 s needs 17 digits to round-trip
++STAMP_STR = "1585897255.286"
++TRANSLATION = [-123.45678901234567, 456.7890123456789, 0.0123456789012345]
++_q = [0.001282, 0.021125, 0.908746, 0.416812]
++_n = math.sqrt(sum(v * v for v in _q))
++ROTATION_XYZW = [v / _n for v in _q]        # a unit quaternion, written out with 17 digits
++
++
++def row_value(v):
++    return INVALID[v] if isinstance(v, str) else v
++
++
++def usable(r):
++    x, y, z = (np.float32(row_value(v)) for v in r[:3])
++    return bool(np.isfinite([x, y, z]).all() and not (x == 0 and y == 0 and z == 0))
++
++
++def params_body():
++    scores = {name: [SCORE_FLAT[c + b * 5] for b in range(4)] for c, name in enumerate(CLASS_NAMES)}
++    return {"iou_nms_threshold": 1.0, "remap_classes": False, "circle_nms_dist_threshold": CIRCLE,
++            "score_thresholds": scores, "distance_bin_upper_limits": BINS,
++            "yaw_norm_thresholds": {name: YAW_NORM[c] for c, name in enumerate(CLASS_NAMES)}}
++
++
++def request_body(stream):
++    xyz = np.array([[row_value(v) for v in r[:3]] for r in ROWS if usable(r)], dtype="<f4")
++    body = {"points": {"format": "bin", "data": base64.b64encode(xyz.tobytes()).decode("ascii"),
++                       "fields": ["x", "y", "z"], "dtype": "float32", "frame_id": "base_link"}}
++    if stream:
++        body["stream"] = {"id": STREAM_ID, "timestamp_s": STAMP,
++                          "T_world_from_ego": {"translation": TRANSLATION, "rotation_xyzw": ROTATION_XYZW}, "reset": True}
++    body["params"] = params_body()
++    return body, int(len(xyz))
++
++
++def make_request_fixture():
++    stream_body, n = request_body(True)
++    single_body, n2 = request_body(False)
++    assert n == n2
++    return {
++        "description": "made by gen_cp_fixtures.py with numpy (little-endian float32 x, y, z of the usable rows, base64) and json",
++        "cloud": {"frame_id": "base_link", "point_step": 16, "rows": ROWS},
++        "stream": {"id": STREAM_ID, "timestamp_s": STAMP, "translation": TRANSLATION, "rotation_xyzw": ROTATION_XYZW,
++                   "reset": True},
++        "params_config": {"class_names": CLASS_NAMES, "distance_bin_upper_limits": BINS, "score_thresholds": SCORE_FLAT,
++                          "yaw_norm_thresholds": YAW_NORM, "circle_nms_dist_threshold": CIRCLE},
++        "expected_num_points": n,
++        "expected_stream_request": stream_body,
++        "expected_single_request": single_body,
++    }
++
++
++# ------------------------------------------------------------------------------------------------- the reply
++
++DETECTIONS = [  # (label_id, score, x, y, z, length, width, height, yaw_ros); label ids of autoware_perception_msgs
++    (1, 0.9132, 12.3456, -3.2101, -0.4512, 4.5213, 1.8604, 1.6209, -3.1398),   # CAR
++    (7, 0.8521, 4.2, 6.9, -0.31, 0.7312, 0.6893, 1.7611, -0.7854),             # PEDESTRIAN
++    (2, 0.7044, -20.04, 8.8, 0.2, 7.3, 2.6, 3.1, 1.5707),                      # TRUCK
++    (3, 0.6633, 33.3, 40.4, 0.9, 11.8, 2.9, 3.3, -4.4),                        # BUS, yaw below -pi (not wrapped)
++    (6, 0.5121, -5.5, -7.7, -0.1, 1.8, 0.62, 1.55, 0.3),                       # BICYCLE
++    (1, 0.3702, 70.0, -70.0, -0.7, 4.1, 1.7, 1.5, 0.0),                        # CAR far away
++]
++
++
++def make_reply_fixture(server_code):
++    sys.path.insert(0, server_code)
++    from tt_centerpoint.ttaw.decode import AUTOWARE_LABELS
++    from tt_centerpoint.ttaw.outputs import Detections3D
++    boxes = np.array([d[2:9] for d in DETECTIONS], dtype=np.float32)
++    out = Detections3D(boxes=boxes, scores=np.array([d[1] for d in DETECTIONS], dtype=np.float32),
++                       label_ids=np.array([d[0] for d in DETECTIONS], dtype=np.int32), labels=AUTOWARE_LABELS,
++                       model="centerpoint-p150", frame_id="base_link",
++                       timing_ms={"preprocess": 5.66, "device": 15.09, "postprocess": 2.65, "decode": 32.29,
++                                  "model_call": 23.42, "total": 56.43},
++                       meta={"variant": "base", "num_points": 214301, "num_points_in_range": 193972, "num_pillars": 26836,
++                             "num_pillars_total": 26836, "pillar_overflow": False, "is_num_pillars_within_range": True,
++                             "max_points_in_pillar": 32, "pillars_over_cap": 983,
++                             "densify": {"mode": "stream", "stream_id": STREAM_ID, "num_points": 214301, "sweeps": [],
++                                         "dropped_sweeps": 0},
++                             "counts": {"after_threshold": 9, "after_circle_nms": 6, "after_iou_nms": 6},
++                             "orientation_availability": [1, 0, 1, 1, 0, 1],
++                             "label_before_remap": ["CAR", "PEDESTRIAN", "TRUCK", "BUS", "BICYCLE", "CAR"]})
++    return out.to_dict()
++
++
++OVERLAP_DETECTIONS = [  # exercises what stays in the node: IoU-BEV NMS (duplicate CAR) and the class remapper (area)
++    (1, 0.9000, 10.0, 0.0, -0.4, 4.5, 1.9, 1.6, 0.0),      # CAR, 8.6 m2: stays CAR
++    (1, 0.6000, 10.1, 0.05, -0.4, 4.5, 1.9, 1.6, 0.0),     # duplicate of the first (IoU about 0.95): suppressed by the node
++    (1, 0.8000, 30.0, 0.0, 0.0, 6.0, 3.4, 2.5, 0.0),       # CAR, 20.4 m2: remapped to TRUCK (12.1 to 36 m2)
++    (1, 0.7000, 50.0, 0.0, 0.5, 10.0, 4.0, 3.0, 0.0),      # CAR, 40 m2: remapped to TRAILER (36 m2 and more)
++]
++
++
++def make_overlap_reply(server_code):
++    sys.path.insert(0, server_code)
++    from tt_centerpoint.ttaw.decode import AUTOWARE_LABELS
++    from tt_centerpoint.ttaw.outputs import Detections3D
++    out = Detections3D(boxes=np.array([d[2:9] for d in OVERLAP_DETECTIONS], dtype=np.float32),
++                       scores=np.array([d[1] for d in OVERLAP_DETECTIONS], dtype=np.float32),
++                       label_ids=np.array([d[0] for d in OVERLAP_DETECTIONS], dtype=np.int32), labels=AUTOWARE_LABELS,
++                       model="centerpoint-p150", frame_id="base_link", timing_ms={"total": 50.0},
++                       meta={"variant": "base", "num_points": 1000, "num_pillars": 100, "num_pillars_total": 100,
++                             "is_num_pillars_within_range": True,
++                             "densify": {"mode": "stream", "num_points": 1000, "sweeps": [], "dropped_sweeps": 0}})
++    return out.to_dict()
++
++
++def verify_with_server_code(server_code, fixture):
++    """The request through the server's own input code: decode, transform, and the stream densification of two frames."""
++    sys.path.insert(0, server_code)
++    from tt_centerpoint.ttaw import geometry as geo
++    from tt_centerpoint.ttaw import io as tio
++    from tt_centerpoint.ttaw import pointcloud as pc
++    body = fixture["expected_stream_request"]
++    cloud = tio.decode_points(body["points"], default_fields=("x", "y", "z", "intensity"))
++    assert cloud.frame_id == "base_link" and len(cloud) == fixture["expected_num_points"], (cloud.frame_id, len(cloud))
++    xyz = np.ascontiguousarray(cloud.select(("x", "y", "z")), dtype=np.float32)
++    T = geo.as_transform(body["stream"]["T_world_from_ego"])
++    dens = pc.StreamDensifiers(num_past_frames=1, cloud_capacity=2_000_000)
++    d = dens.get(body["stream"]["id"], reset=bool(body["stream"]["reset"]))
++    assert d.enqueue(xyz, body["stream"]["timestamp_s"], T)
++    first, info1 = d.sweep_points(point_feature_size=4)
++    # the next frame 0.1 s later, ego moved 1 m forward along its own x axis
++    t2 = T.copy()
++    t2[:3, 3] = T[:3, 3] + T[:3, :3] @ np.array([1.0, 0.0, 0.0])
++    d = dens.get(body["stream"]["id"], reset=False)
++    assert d.enqueue(xyz, body["stream"]["timestamp_s"] + 0.1, t2)
++    second, info2 = d.sweep_points(point_feature_size=4)
++    lags = sorted(set(second[:, 3].tolist()))
++    # the past sweep, expressed in the new base_link, is the old points moved back by the 1 m
++    past = second[len(xyz):, :3]
++    err = float(np.abs(past - (xyz - np.array([1.0, 0.0, 0.0], dtype=np.float32))).max())
++    return {"first_rows": int(len(first)), "second_rows": int(len(second)), "time_lags_s": lags,
++            "past_sweep_error_m": err, "sweeps_first": info1.to_dict(), "sweeps_second": info2.to_dict()}
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    default_code = os.path.join(os.environ.get("TTAW_HOME", os.path.expanduser("~/ttaw-phase0")), "run", "pkgcode",
++                                "tt-model_centerpoint-p150_458d0316a799")
++    ap.add_argument("--server-code", default=default_code)
++    ap.add_argument("--out-dir", default=HERE)
++    ap.add_argument("--verify-only", action="store_true", help="do not write the fixtures; check the committed request")
++    args = ap.parse_args()
++
++    fixture = make_request_fixture()
++    if args.verify_only:
++        with open(os.path.join(args.out_dir, "cp_request_fixture.json")) as f:
++            assert json.load(f) == json.loads(json.dumps(fixture)), "the committed request fixture differs from the generator"
++        print("request fixture matches the generator")
++    else:
++        with open(os.path.join(args.out_dir, "cp_request_fixture.json"), "w") as f:
++            json.dump(fixture, f, indent=1)
++            f.write("\n")
++        with open(os.path.join(args.out_dir, "cp_reply_sample.json"), "w") as f:
++            json.dump(make_reply_fixture(args.server_code), f, indent=1)
++            f.write("\n")
++        with open(os.path.join(args.out_dir, "cp_reply_overlap.json"), "w") as f:
++            json.dump(make_overlap_reply(args.server_code), f, indent=1)
++            f.write("\n")
++        print("wrote cp_request_fixture.json, cp_reply_sample.json and cp_reply_overlap.json to", args.out_dir)
++    result = verify_with_server_code(args.server_code, fixture)
++    print("server input code accepts the request:", json.dumps(result))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/perception/autoware_lidar_centerpoint/test/fake_cp_server.py b/perception/autoware_lidar_centerpoint/test/fake_cp_server.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..4a15743a5348154aeef45bb4b9c04657ba6b154c
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/test/fake_cp_server.py
+@@ -0,0 +1,539 @@
++#!/usr/bin/env python3
++# Copyright 2026 tt-autoware contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Fake CenterPoint server (the wire contract of tt-model/centerpoint-p150) for the autoware_lidar_centerpoint tests.
++Standard library only (Python 3.8+); no chip, no numpy.
++
++    fake_cp_server.py [--host 0.0.0.0] [--port 20000] [--ctl-port 0] [--portfile F] [--variant base|tiny]
++                      [--reply FILE] [--service-ms 1.0] [-v]
++
++Routes: GET /health, GET /info, POST /predict. /predict is validated like the real server (FastAPI extra="forbid" gives a
++422 for an unknown or misspelled key; InputError gives a 400): the points envelope (format bin, fields, dtype, base64,
++rows of 3 float32, non-empty), the stream object (server-side densification: a missing pose, timestamp or an improper
++rotation is a 400), the params (names, ranges and the per-class structure of ttaw RUNTIME_PARAMS). A request is answered
++with the committed reply (test/data/cp_reply_sample.json, made by gen_cp_fixtures.py from the real server's Detections3D)
++with meta.variant, meta.num_points and meta.densify filled from the request; the stream cache per id is emulated, so the
++densify info says what the real server would have done (one sweep after a reset, two otherwise, the past sweep's time lag).
++Like the real device /predict is serialised behind one lock (an abandoned request keeps it), /health does not take it.
++
++Control (POST /ctl on 127.0.0.1, a JSON object, reply {"ok": true}); an ACTION is an object with any of
++    delay_ms   sleep this long (inside the device lock) before replying
++    status     HTTP status to answer instead of the normal reply; 503 and 4xx answer before the lock, 5xx after the delay
++    detail     the {"detail": ...} text of that status
++    drop       "close" (FIN, no reply) or "reset" (RST) after the request was read
++    hang       true: never reply (until "release" or "reset")
++    raw_body   answer 200 with this text instead of JSON
++    health     (health actions only) "ok" | "starting" | "error"
++    model      model name to report (in /health and in the reply)
++    variant    variant to report in the reply meta
++keys of the control object: predict / health (sticky action; {} clears), predict_queue / health_queue (consumed one per
++request first), starting (true: /health says starting and /predict answers 503), service_ms, reply (path of another reply
++file), release, reset.
++GET /stats on the control port: connections, predict_count, health_count, peak_inflight, requests (one record per
++/predict: stream, num_points, crc32 of the point bytes, params, headers, body size, connection id).
++"""
++import argparse
++import base64
++import binascii
++import copy
++import json
++import math
++import os
++import signal
++import socket
++import struct
++import sys
++import threading
++import time
++import zlib
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++MODEL = "centerpoint-p150"
++CLASSES = ("CAR", "TRUCK", "BUS", "BICYCLE", "PEDESTRIAN")
++TOP_KEYS = {"points", "sweeps", "images", "calibration", "stream", "inputs", "params", "output_format"}
++POINTS_KEYS = {"format", "data", "values", "fields", "dtype", "key", "frame_id"}
++STREAM_KEYS = {"id", "reset", "timestamp_s", "T_world_from_ego"}
++SCALARS = {  # ttaw RUNTIME_PARAMS: name -> (type, min, max)
++    "score_threshold": (float, 0.0, 0.999), "circle_nms_dist_threshold": (float, 0.0, 10.0),
++    "iou_nms_threshold": (float, 0.0, 1.0), "iou_nms_search_distance_2d": (float, 0.0, 200.0),
++    "remap_classes": (bool, None, None), "max_detections": (int, 1, None)}
++STRUCTURED = ("score_thresholds", "distance_bin_upper_limits", "yaw_norm_thresholds", "z_range")
++
++
++class InputError(Exception):
++    """HTTP 400 (the real server's io.InputError)."""
++
++
++class SchemaError(Exception):
++    """HTTP 422 (pydantic: unknown or misspelled key, wrong type)."""
++
++
++def number(value, what, lo, hi):
++    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
++        raise InputError("%s must be a number" % what)
++    try:
++        v = float(value)
++    except ValueError:
++        raise InputError("%s must be a number" % what)
++    if not math.isfinite(v) or not lo <= v <= hi:
++        raise InputError("%s=%s is outside [%s, %s]" % (what, v, lo, hi))
++    return v
++
++
++def validate_params(params):
++    out = {}
++    for k, v in (params or {}).items():
++        if k in SCALARS:
++            typ, lo, hi = SCALARS[k]
++            if typ is bool:
++                if not isinstance(v, bool):
++                    raise InputError("parameter %r must be a boolean" % k)
++                out[k] = v
++            else:
++                out[k] = number(v, k, lo if lo is not None else -1e30, hi if hi is not None else 1e30)
++        elif k in ("score_thresholds", "yaw_norm_thresholds"):
++            if not isinstance(v, dict):
++                raise InputError("parameter %r must be an object {class name: value}" % k)
++            for cls, val in v.items():
++                if str(cls).upper() not in CLASSES:
++                    raise InputError("%s: unknown class %r; allowed: %s" % (k, cls, list(CLASSES)))
++                for x in (val if isinstance(val, list) else [val]):
++                    number(x, "%s[%r]" % (k, cls), 0.0, 0.999)
++            out[k] = v
++        elif k == "distance_bin_upper_limits":
++            if not isinstance(v, list) or not v:
++                raise InputError("distance_bin_upper_limits must be a list of distances in m")
++            vals = [number(x, "distance_bin_upper_limits", 0.0, 1000.0) for x in v]
++            if vals[0] <= 0.0 or any(b <= a for a, b in zip(vals, vals[1:])):
++                raise InputError("distance_bin_upper_limits must be positive and strictly ascending, got %s" % vals)
++            out[k] = vals
++        elif k == "z_range":
++            out[k] = v
++        else:
++            raise InputError("unknown parameter %r; allowed: %s" % (k, sorted(list(SCALARS) + list(STRUCTURED))))
++    return out
++
++
++def rotation_from_xyzw(q):
++    x, y, z, w = (float(v) for v in q)
++    return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
++            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
++            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
++
++
++def parse_transform(obj):
++    """{translation, rotation_xyzw} -> (translation, quaternion) as the real io.parse_transform checks it."""
++    if not isinstance(obj, dict) or "translation" not in obj or "rotation_xyzw" not in obj:
++        raise InputError("stream.T_world_from_ego: translation needs rotation_wxyz | rotation_xyzw | rotation (3x3)")
++    try:
++        t = [float(v) for v in obj["translation"]]
++        q = [float(v) for v in obj["rotation_xyzw"]]
++    except (TypeError, ValueError):
++        raise InputError("stream.T_world_from_ego: not numbers")
++    if len(t) != 3 or len(q) != 4 or not all(math.isfinite(v) for v in t + q):
++        raise InputError("stream.T_world_from_ego: translation needs 3 and rotation_xyzw 4 finite numbers")
++    r = rotation_from_xyzw(q)
++    for i in range(3):
++        for j in range(3):
++            dot = sum(r[k][i] * r[k][j] for k in range(3))
++            if abs(dot - (1.0 if i == j else 0.0)) > 1e-3:
++                raise InputError("stream.T_world_from_ego: rotation part is not a proper rotation")
++    return t, q
++
++
++def decode_request(req):
++    """The request object -> the record of what arrived; InputError (400) / SchemaError (422) like the server."""
++    if not isinstance(req, dict):
++        raise SchemaError("the body must be a JSON object")
++    unknown = sorted(set(req) - TOP_KEYS)
++    if unknown:
++        raise SchemaError("extra fields not permitted: %s" % unknown)
++    pts = req.get("points")
++    if pts is None:
++        raise InputError("this model needs 'points'")
++    if not isinstance(pts, dict) or set(pts) - POINTS_KEYS:
++        raise SchemaError("points: extra fields not permitted or not an object")
++    fmt = str(pts.get("format") or "bin").lower()
++    if fmt != "bin":
++        raise InputError("this fake only accepts points.format 'bin', got %r" % fmt)
++    fields = pts.get("fields")
++    if fields is not None and (not isinstance(fields, list) or not all(isinstance(f, str) for f in fields)):
++        raise InputError("points.fields must be a list of column names")
++    dtype = str(pts.get("dtype") or "float32")
++    if dtype not in ("float32", "float64"):
++        raise InputError("bin dtype must be float32 or float64")
++    try:
++        raw = base64.b64decode(pts.get("data") or "", validate=True)
++    except (binascii.Error, ValueError):
++        raise InputError("points.data is not valid base64")
++    names = list(fields) if fields else ["x", "y", "z", "intensity"]
++    row = (4 if dtype == "float32" else 8) * len(names)
++    if len(raw) % row:
++        raise InputError("bin payload of %d bytes is not a multiple of %d x %s (%d bytes per point); check 'fields'"
++                         % (len(raw), len(names), dtype, row))
++    n = len(raw) // row
++    if n == 0:
++        raise InputError("the point cloud is empty")
++    if not {"x", "y", "z"} <= set(names):
++        raise InputError("points.fields must name x, y and z")
++    rec = {"num_points": n, "fields": names, "dtype": dtype, "frame_id": pts.get("frame_id") or "base_link",
++           "data_crc32": zlib.crc32(raw) & 0xffffffff, "data_bytes": len(raw), "time_lag_column": "time_lag" in names}
++    if "time_lag" in names:
++        rec["mode"] = "pre-densified"
++    elif req.get("stream") is not None:
++        st = req["stream"]
++        if not isinstance(st, dict) or set(st) - STREAM_KEYS:
++            raise SchemaError("stream: extra fields not permitted or not an object")
++        try:
++            stamp = float(st["timestamp_s"])
++        except (KeyError, TypeError, ValueError):
++            stamp = float("nan")
++        if not math.isfinite(stamp):
++            raise InputError("stream.timestamp_s (seconds) is required for server-side densification")
++        if st.get("T_world_from_ego") is None:
++            raise InputError("stream.T_world_from_ego is required with num_past_frames=1: Autoware skips a frame without "
++                             "its map->base_link transform and does not cache it (nor did this request)")
++        t, q = parse_transform(st["T_world_from_ego"])
++        rec["mode"] = "stream"
++        rec["stream"] = {"id": str(st.get("id", "default")), "reset": bool(st.get("reset", False)),
++                         "timestamp_s": stamp, "translation": t, "rotation_xyzw": q}
++    else:
++        rec["mode"] = "single"
++    rec["params"] = validate_params(req.get("params"))
++    if req.get("output_format", "json") not in ("json", "npz"):
++        raise SchemaError("output_format: unexpected value")
++    return rec
++
++
++# ----------------------------------------------------------------------------------------------------- state
++
++class State:
++    def __init__(self, reply_path, variant, service_ms):
++        self.device = threading.Lock()
++        self.mu = threading.Lock()
++        self.cond = threading.Condition(self.mu)
++        self.release_gen = 0
++        self.stopping = False
++        self.variant = variant
++        self.reply = None
++        self.load_reply(reply_path)
++        self.service_ms = service_ms
++        self.reset()
++
++    def load_reply(self, path):
++        with open(path) as f:
++            self.reply = json.load(f)
++
++    def reset(self):
++        with self.mu:
++            self.connections = 0
++            self.conn_ids = {}
++            self.requests = []
++            self.predict_count = 0
++            self.health_count = 0
++            self.inflight = 0
++            self.peak_inflight = 0
++            self.actions = {"predict": {}, "health": {}}
++            self.queues = {"predict": [], "health": []}
++            self.streams = {}   # id -> (num_points, timestamp_s) of the cached past sweep
++            self.release_gen += 1
++            self.cond.notify_all()
++
++    def pop_action(self, kind):
++        with self.mu:
++            act = dict(self.actions[kind])
++            if self.queues[kind]:
++                act.update(self.queues[kind].pop(0))
++            return act
++
++    def wait(self, seconds, forever=False):
++        with self.mu:
++            gen = self.release_gen
++            end = time.monotonic() + seconds
++            while not self.stopping and self.release_gen == gen:
++                left = end - time.monotonic()
++                if left <= 0 and not forever:
++                    break
++                self.cond.wait(timeout=None if forever else left)
++
++    def densify(self, rec):
++        """What the server's SweepDensifier would report for this request (num_past_frames 1, no age limit)."""
++        n = rec["num_points"]
++        if rec["mode"] != "stream":
++            return {"mode": rec["mode"], "num_points": n}
++        st = rec["stream"]
++        with self.mu:
++            past = None if st["reset"] else self.streams.get(st["id"])
++            self.streams[st["id"]] = (n, st["timestamp_s"])
++        sweeps = [{"points": n, "time_lag_s": 0.0, "age_index": 0}]
++        if past is not None:
++            sweeps.append({"points": past[0], "time_lag_s": st["timestamp_s"] - past[1], "age_index": 1})
++            rec["time_lag_s"] = st["timestamp_s"] - past[1]
++        return {"mode": "stream", "stream_id": st["id"], "num_points": sum(s["points"] for s in sweeps),
++                "sweeps": sweeps, "dropped_sweeps": 0}
++
++    def stats(self):
++        with self.mu:
++            return {"connections": self.connections, "predict_count": self.predict_count,
++                    "health_count": self.health_count, "peak_inflight": self.peak_inflight,
++                    "requests": list(self.requests)}
++
++
++class ApiServer(ThreadingHTTPServer):
++    daemon_threads = True
++    allow_reuse_address = True
++    request_queue_size = 64
++
++    def __init__(self, addr, handler, state):
++        self.state = state
++        if ":" in addr[0]:
++            self.address_family = socket.AF_INET6
++        super().__init__(addr, handler)
++
++    def get_request(self):
++        conn, addr = super().get_request()
++        with self.state.mu:
++            self.state.connections += 1
++            self.state.conn_ids[addr] = self.state.connections
++        return conn, addr
++
++    def handle_error(self, request, client_address):
++        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
++            return
++        super().handle_error(request, client_address)
++
++
++class ApiHandler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++    server_version = "fake-cp/0.1"
++    wbufsize = 1 << 16
++
++    def setup(self):
++        super().setup()
++        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++
++    def handle_expect_100(self):
++        ok = super().handle_expect_100()
++        self.wfile.flush()
++        return ok
++
++    def log_message(self, fmt, *args):
++        if VERBOSE:
++            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
++
++    def _send(self, status, obj=None, raw=None):
++        body = raw if raw is not None else json.dumps(obj).encode()
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def _drop(self, how):
++        self.close_connection = True
++        try:
++            if how == "reset":
++                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
++            else:
++                self.connection.shutdown(socket.SHUT_RDWR)
++        except OSError:
++            pass
++        self.connection.close()
++
++    def do_GET(self):
++        st = self.server.state
++        if self.path in ("/health", "/v1/health"):
++            with st.mu:
++                st.health_count += 1
++            act = st.pop_action("health")
++            if act.get("delay_ms"):
++                st.wait(act["delay_ms"] / 1000.0)
++            if act.get("drop"):
++                return self._drop(act["drop"])
++            if act.get("raw_body") is not None:
++                return self._send(200, raw=act["raw_body"].encode())
++            status = act.get("health", "ok")
++            self._send(200, {"status": status, "model": act.get("model", MODEL), "device": {"arch": "fake"},
++                             "error": "fake boot failure" if status == "error" else None})
++        elif self.path == "/info":
++            self._send(200, {"model": MODEL, "variant": st.variant, "input": {"point_fields": ["x", "y", "z"]},
++                             "host_params": {"iou_nms_threshold": 0.1, "circle_nms_dist_threshold": 0.5},
++                             "output": {"labels": ["UNKNOWN", "CAR", "TRUCK", "BUS", "TRAILER", "MOTORCYCLE",
++                                                   "BICYCLE", "PEDESTRIAN"]}})
++        elif self.path == "/":
++            self._send(200, {"model": MODEL, "routes": ["/health", "/info", "/predict"]})
++        else:
++            self._send(404, {"detail": "Not Found"})
++
++    def do_POST(self):
++        st = self.server.state
++        n = int(self.headers.get("Content-Length") or 0)
++        body = self.rfile.read(n) if n else b""
++        if self.path != "/predict":
++            return self._send(404, {"detail": "Not Found"})
++        with st.mu:
++            st.predict_count += 1
++        self._predict(body, st.pop_action("predict"))
++
++    def _predict(self, body, act):
++        st = self.server.state
++        t0 = time.perf_counter()
++        try:
++            try:
++                req = json.loads(body)
++            except ValueError:
++                raise SchemaError("JSON decode error")
++            if act.get("drop"):
++                return self._drop(act["drop"])
++            status = act.get("status")
++            if status == 503 or (status and status < 500):
++                return self._send(status, {"detail": act.get("detail", "forced status %d" % status)})
++            rec = decode_request(req)
++        except SchemaError as e:
++            return self._send(422, {"detail": [{"type": "extra_forbidden", "msg": str(e)}]})
++        except InputError as e:
++            return self._send(400, {"detail": str(e)})
++        rec["body_bytes"] = len(body)
++        rec["t"] = time.time()
++        rec["headers"] = [[k, v] for k, v in self.headers.items()]
++        rec["connection"] = st.conn_ids.get(self.client_address, 0)
++        t1 = time.perf_counter()
++        with st.device:
++            with st.mu:
++                st.inflight += 1
++                st.peak_inflight = max(st.peak_inflight, st.inflight)
++            try:
++                st.wait(float(act.get("delay_ms", 0)) / 1000.0 + st.service_ms / 1000.0, forever=bool(act.get("hang")))
++            finally:
++                with st.mu:
++                    st.inflight -= 1
++        densify = st.densify(rec)
++        with st.mu:
++            rec["n"] = len(st.requests) + 1
++            st.requests.append(rec)
++            del st.requests[:-2000]
++        status = act.get("status")
++        if status:
++            return self._send(status, {"detail": act.get("detail", "inference failed: forced status %d" % status)})
++        if act.get("raw_body") is not None:
++            return self._send(200, raw=act["raw_body"].encode())
++        out = copy.deepcopy(st.reply)
++        out["model"] = act.get("model", MODEL)
++        out["frame_id"] = rec["frame_id"]
++        out["meta"]["variant"] = act.get("variant", st.variant)
++        out["meta"]["num_points"] = rec["num_points"]
++        out["meta"]["densify"] = densify
++        out["timing_ms"] = {"decode": round((t1 - t0) * 1e3, 3), "device": round(st.service_ms, 3),
++                            "total": round((time.perf_counter() - t0) * 1e3, 3)}
++        self._send(200, out)
++
++
++class CtlHandler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def log_message(self, fmt, *args):
++        pass
++
++    def _send(self, obj):
++        body = json.dumps(obj).encode()
++        self.send_response(200)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def do_GET(self):
++        self._send(self.server.state.stats())
++
++    def do_POST(self):
++        st = self.server.state
++        cmd = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
++        if cmd.get("reset"):
++            st.reset()
++        with st.mu:
++            for kind in ("predict", "health"):
++                if kind in cmd:
++                    st.actions[kind] = dict(cmd[kind])
++                if kind + "_queue" in cmd:
++                    st.queues[kind] = [dict(a) for a in cmd[kind + "_queue"]]
++            if "starting" in cmd:
++                if cmd["starting"]:
++                    st.actions["health"] = {"health": "starting"}
++                    st.actions["predict"] = {"status": 503, "detail": "model is still starting"}
++                else:
++                    st.actions["health"], st.actions["predict"] = {}, {}
++            if "service_ms" in cmd:
++                st.service_ms = float(cmd["service_ms"])
++            if cmd.get("release"):
++                st.release_gen += 1
++                st.cond.notify_all()
++        if "reply" in cmd:
++            st.load_reply(cmd["reply"])
++        self._send({"ok": True})
++
++
++class CtlServer(ThreadingHTTPServer):
++    daemon_threads = True
++    allow_reuse_address = True
++
++    def __init__(self, addr, handler, state):
++        self.state = state
++        super().__init__(addr, handler)
++
++
++VERBOSE = False
++
++
++def main():
++    global VERBOSE
++    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, default=0)
++    ap.add_argument("--ctl-port", type=int, default=0, help="control port on 127.0.0.1 (-1: none)")
++    ap.add_argument("--portfile", help="write {\"port\": N, \"ctl_port\": M} here once listening")
++    ap.add_argument("--reply", default=os.path.join(HERE, "data", "cp_reply_sample.json"))
++    ap.add_argument("--variant", choices=("base", "tiny"), default="base")
++    ap.add_argument("--service-ms", type=float, default=1.0)
++    ap.add_argument("-v", "--verbose", action="store_true")
++    args = ap.parse_args()
++    VERBOSE = args.verbose
++
++    state = State(args.reply, args.variant, args.service_ms)
++    api = ApiServer((args.host, args.port), ApiHandler, state)
++    ctl = CtlServer(("127.0.0.1", args.ctl_port), CtlHandler, state) if args.ctl_port >= 0 else None
++    threads = [threading.Thread(target=api.serve_forever, daemon=True)]
++    if ctl:
++        threads.append(threading.Thread(target=ctl.serve_forever, daemon=True))
++    for t in threads:
++        t.start()
++    if args.portfile:
++        tmp = args.portfile + ".tmp"
++        with open(tmp, "w") as f:
++            json.dump({"port": api.server_address[1], "ctl_port": ctl.server_address[1] if ctl else -1}, f)
++        os.replace(tmp, args.portfile)
++    print("fake centerpoint server %s/%s on %s:%d (ctl %s)" % (MODEL, args.variant, args.host, api.server_address[1],
++                                                              ctl.server_address[1] if ctl else "off"), flush=True)
++    done = threading.Event()
++    for sig in (signal.SIGTERM, signal.SIGINT):
++        signal.signal(sig, lambda *_: done.set())
++    done.wait()
++    with state.mu:
++        state.stopping = True
++        state.cond.notify_all()
++    os._exit(0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/perception/autoware_lidar_centerpoint/test/tt_detector_test.cpp b/perception/autoware_lidar_centerpoint/test/tt_detector_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc6c598b73bcf0e136ac70990e7396bad34dc23d
+--- /dev/null
++++ b/perception/autoware_lidar_centerpoint/test/tt_detector_test.cpp
+@@ -0,0 +1,1290 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Tests of `backend: tt`: the request writer (byte layout against a fixture made by numpy), the reply mapper (against
++// box3DToDetectedObject, the TensorRT path's own conversion), the TtDetector (stream state, deadline, outage, TF) and the node
++// itself (published objects, IoU NMS and class remapper, failure cycles, refusals) against the Python fake server
++// test/fake_cp_server.py. No GPU, no chip and no real server are involved; the node tests run in a container without a GPU.
++
++#include "autoware/lidar_centerpoint/node.hpp"
++#include "autoware/lidar_centerpoint/ros_utils.hpp"
++#include "autoware/lidar_centerpoint/tt_detector.hpp"
++
++#include <autoware/tt_client/tt_client.hpp>
++#include <nlohmann/json.hpp>
++#include <rclcpp/rclcpp.hpp>
++#include <tf2_ros/buffer.h>
++#include <tf2_ros/transform_broadcaster.h>
++
++#include <autoware_internal_debug_msgs/msg/float64_stamped.hpp>
++#include <autoware_perception_msgs/msg/detected_objects.hpp>
++#include <diagnostic_msgs/msg/diagnostic_array.hpp>
++#include <geometry_msgs/msg/transform_stamped.hpp>
++#include <sensor_msgs/msg/point_cloud2.hpp>
++
++#include <arpa/inet.h>
++#include <gtest/gtest.h>
++#include <netinet/in.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace autoware::lidar_centerpoint::test
++{
++namespace
++{
++using nlohmann::json;
++namespace fs = std::filesystem;
++namespace tt = autoware::tt_client;
++using namespace std::chrono_literals;  // NOLINT
++using autoware_perception_msgs::msg::DetectedObject;
++using autoware_perception_msgs::msg::DetectedObjects;
++using Label = autoware_perception_msgs::msg::ObjectClassification;
++using sensor_msgs::msg::PointCloud2;
++
++const char * const CLASSES[] = {"CAR", "TRUCK", "BUS", "BICYCLE", "PEDESTRIAN"};
++
++// -------------------------------------------------------------------------------------------- environment, files
++
++class RclcppEnvironment : public ::testing::Environment
++{
++public:
++  void SetUp() override { rclcpp::init(0, nullptr); }
++  void TearDown() override { rclcpp::shutdown(); }
++};
++const ::testing::Environment * const g_environment =
++  ::testing::AddGlobalTestEnvironment(new RclcppEnvironment);
++
++std::string data_file(const std::string & name) { return std::string(TT_CP_TEST_DIR) + "/data/" + name; }
++
++json load_json(const std::string & path)
++{
++  std::ifstream f(path);
++  auto j = json::parse(f, nullptr, false);
++  EXPECT_FALSE(j.is_discarded()) << path;
++  return j;
++}
++
++std::string make_temp_dir()
++{
++  static std::vector<std::string> dirs;
++  static const bool registered = [] {
++    std::atexit([] {
++      for (const auto & d : dirs) {
++        std::error_code ec;
++        fs::remove_all(d, ec);
++      }
++    });
++    return true;
++  }();
++  (void)registered;
++  char templ[] = "/tmp/tt_cp_test_XXXXXX";
++  const char * dir = mkdtemp(templ);
++  dirs.push_back(dir != nullptr ? dir : "/tmp");
++  return dirs.back();
++}
++
++std::uint32_t crc32(const void * data, std::size_t size)
++{
++  static const std::array<std::uint32_t, 256> table = [] {
++    std::array<std::uint32_t, 256> t{};
++    for (std::uint32_t i = 0; i < 256; ++i) {
++      std::uint32_t c = i;
++      for (int k = 0; k < 8; ++k) {
++        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
++      }
++      t[i] = c;
++    }
++    return t;
++  }();
++  std::uint32_t c = 0xFFFFFFFFu;
++  for (std::size_t i = 0; i < size; ++i) {
++    c = table[(c ^ static_cast<const std::uint8_t *>(data)[i]) & 0xFFu] ^ (c >> 8);
++  }
++  return c ^ 0xFFFFFFFFu;
++}
++
++bool contains(const std::string & text, const std::string & part)
++{
++  return text.find(part) != std::string::npos;
++}
++
++// ------------------------------------------------------------------------------------------- the fake server
++
++// one HTTP exchange on the control port of the fake (plain sockets: no libcurl dependency in this test)
++json control_request(int port, const std::string & method, const std::string & path, const std::string & body)
++{
++  const int fd = socket(AF_INET, SOCK_STREAM, 0);
++  sockaddr_in addr{};
++  addr.sin_family = AF_INET;
++  addr.sin_port = htons(static_cast<std::uint16_t>(port));
++  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
++  if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
++    close(fd);
++    return json();
++  }
++  const std::string request = method + " " + path +
++                              " HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n"
++                              "Content-Length: " +
++                              std::to_string(body.size()) + "\r\n\r\n" + body;
++  (void)!write(fd, request.data(), request.size());
++  std::string response;
++  char buf[65536];
++  ssize_t n;
++  while ((n = read(fd, buf, sizeof buf)) > 0) {
++    response.append(buf, static_cast<std::size_t>(n));
++  }
++  close(fd);
++  const auto split = response.find("\r\n\r\n");
++  return split == std::string::npos ? json() : json::parse(response.substr(split + 4), nullptr, false);
++}
++
++class FakeServer
++{
++public:
++  explicit FakeServer(std::string variant = "base") : variant_(std::move(variant)) {}
++  FakeServer(const FakeServer &) = delete;
++  FakeServer & operator=(const FakeServer &) = delete;
++  ~FakeServer() { stop(); }
++
++  // port 0: any free port; pass the old port to restart on it
++  bool start(int port = 0)
++  {
++    dir_ = dir_.empty() ? make_temp_dir() : dir_;
++    const std::string portfile = dir_ + "/port.json";
++    std::remove(portfile.c_str());
++    pid_ = fork();
++    if (pid_ < 0) {
++      return false;
++    }
++    if (pid_ == 0) {
++      const char * python = std::getenv("TT_CP_TEST_PYTHON");
++      std::vector<std::string> args = {python != nullptr ? python : "python3", "-I", "-B",
++                                       std::string(TT_CP_TEST_DIR) + "/fake_cp_server.py", "--host", "127.0.0.1",
++                                       "--port", std::to_string(port), "--portfile", portfile, "--variant", variant_};
++      std::vector<char *> argv;
++      for (auto & a : args) {
++        argv.push_back(a.data());
++      }
++      argv.push_back(nullptr);
++      execvp(argv[0], argv.data());
++      _exit(127);
++    }
++    for (int i = 0; i < 300; ++i) {
++      std::ifstream f(portfile);
++      const auto j = json::parse(f, nullptr, false);
++      if (j.is_object() && j.contains("port")) {
++        port_ = j["port"];
++        ctl_port_ = j["ctl_port"];
++        return true;
++      }
++      int status = 0;
++      if (waitpid(pid_, &status, WNOHANG) == pid_) {
++        pid_ = -1;
++        return false;
++      }
++      std::this_thread::sleep_for(50ms);
++    }
++    stop();
++    return false;
++  }
++
++  void stop()
++  {
++    if (pid_ > 0) {
++      kill(pid_, SIGTERM);
++      int status = 0;
++      for (int i = 0; i < 100 && waitpid(pid_, &status, WNOHANG) == 0; ++i) {
++        std::this_thread::sleep_for(20ms);
++      }
++      if (waitpid(pid_, &status, WNOHANG) == 0) {
++        kill(pid_, SIGKILL);
++        waitpid(pid_, &status, 0);
++      }
++      pid_ = -1;
++    }
++  }
++
++  int port() const { return port_; }
++  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
++  json ctl(const json & command) const { return control_request(ctl_port_, "POST", "/ctl", command.dump()); }
++  json stats() const { return control_request(ctl_port_, "GET", "/stats", ""); }
++
++  // value of a header (case-insensitive name) of a recorded request, "" if absent
++  static std::string header(const json & request, const std::string & name)
++  {
++    for (const auto & kv : request["headers"]) {
++      std::string key = kv[0];
++      for (auto & c : key) {
++        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++      }
++      if (key == name) {
++        return kv[1];
++      }
++    }
++    return "";
++  }
++
++private:
++  std::string variant_;
++  std::string dir_;
++  pid_t pid_ = -1;
++  int port_ = 0;
++  int ctl_port_ = 0;
++};
++
++// ------------------------------------------------------------------------------------- clouds, TF, configs
++
++float to_float(const json & value)
++{
++  if (value.is_string()) {
++    const std::string s = value;
++    return s == "nan" ? std::nanf("") : (s == "inf" ? INFINITY : -INFINITY);
++  }
++  return static_cast<float>(value.get<double>());
++}
++
++sensor_msgs::msg::PointField make_field(const char * name, std::uint32_t offset, std::uint8_t datatype)
++{
++  sensor_msgs::msg::PointField f;
++  f.name = name;
++  f.offset = offset;
++  f.datatype = datatype;
++  f.count = 1;
++  return f;
++}
++
++builtin_interfaces::msg::Time make_stamp(std::int32_t sec, std::uint32_t nanosec)
++{
++  builtin_interfaces::msg::Time t;
++  t.sec = sec;
++  t.nanosec = nanosec;
++  return t;
++}
++
++// PointXYZIRC, point_step 16 (what the concatenated cloud of the Autoware sample bag looks like)
++PointCloud2 make_xyzirc(
++  const std::vector<std::array<float, 3>> & xyz, const builtin_interfaces::msg::Time & stamp,
++  const std::string & frame_id = "base_link")
++{
++  using PF = sensor_msgs::msg::PointField;
++  PointCloud2 cloud;
++  cloud.header.stamp = stamp;
++  cloud.header.frame_id = frame_id;
++  cloud.height = 1;
++  cloud.width = static_cast<std::uint32_t>(xyz.size());
++  cloud.fields = {make_field("x", 0, PF::FLOAT32),          make_field("y", 4, PF::FLOAT32),
++                  make_field("z", 8, PF::FLOAT32),          make_field("intensity", 12, PF::UINT8),
++                  make_field("return_type", 13, PF::UINT8), make_field("channel", 14, PF::UINT16)};
++  cloud.is_bigendian = false;
++  cloud.point_step = 16;
++  cloud.row_step = cloud.point_step * cloud.width;
++  cloud.is_dense = false;
++  cloud.data.assign(static_cast<std::size_t>(cloud.row_step), 0);
++  for (std::size_t i = 0; i < xyz.size(); ++i) {
++    std::uint8_t * p = cloud.data.data() + i * 16;
++    std::memcpy(p, xyz[i].data(), 12);
++    p[12] = static_cast<std::uint8_t>(i);
++    p[13] = 1;
++    p[14] = static_cast<std::uint8_t>(i & 0x7f);
++  }
++  return cloud;
++}
++
++// n deterministic points (a small linear congruential generator), none of them all-zero
++std::vector<std::array<float, 3>> make_points(std::size_t n, std::uint32_t seed = 1)
++{
++  std::vector<std::array<float, 3>> xyz;
++  std::uint32_t state = seed;
++  const auto next = [&state] {
++    state = state * 1664525u + 1013904223u;
++    return static_cast<float>(state >> 8) / static_cast<float>(1u << 24);
++  };
++  for (std::size_t i = 0; i < n; ++i) {
++    xyz.push_back({next() * 140.0f - 70.0f, next() * 140.0f - 70.0f, next() * 6.0f - 2.0f});
++  }
++  return xyz;
++}
++
++PointCloud2 make_cloud_from_fixture(const json & rows, const builtin_interfaces::msg::Time & stamp)
++{
++  std::vector<std::array<float, 3>> xyz;
++  for (const auto & r : rows) {
++    xyz.push_back({to_float(r[0]), to_float(r[1]), to_float(r[2])});
++  }
++  auto cloud = make_xyzirc(xyz, stamp);
++  for (std::size_t i = 0; i < rows.size(); ++i) {  // intensity, return type and channel never reach the wire
++    cloud.data[i * 16 + 12] = static_cast<std::uint8_t>(rows[i][3].get<int>());
++    cloud.data[i * 16 + 13] = static_cast<std::uint8_t>(rows[i][4].get<int>());
++  }
++  return cloud;
++}
++
++// rows that the server would keep: finite and not all-zero
++std::size_t usable_rows(const std::vector<std::array<float, 3>> & xyz)
++{
++  std::size_t n = 0;
++  for (const auto & p : xyz) {
++    n += (std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) && !(p[0] == 0 && p[1] == 0 && p[2] == 0));
++  }
++  return n;
++}
++
++struct TfFixture
++{
++  std::shared_ptr<rclcpp::Clock> clock{std::make_shared<rclcpp::Clock>(RCL_ROS_TIME)};
++  tf2_ros::Buffer buffer{clock};
++
++  TfFixture() { buffer.setUsingDedicatedThread(true); }  // lookupTransform with a timeout polls the buffer
++
++  geometry_msgs::msg::TransformStamped transform(const builtin_interfaces::msg::Time & stamp, double x, double yaw) const
++  {
++    geometry_msgs::msg::TransformStamped t;
++    t.header.stamp = stamp;
++    t.header.frame_id = "map";
++    t.child_frame_id = "base_link";
++    t.transform.translation.x = x;
++    t.transform.translation.y = -2.0 * x;
++    t.transform.translation.z = 0.25;
++    t.transform.rotation.z = std::sin(yaw / 2);
++    t.transform.rotation.w = std::cos(yaw / 2);
++    return t;
++  }
++  void add(const builtin_interfaces::msg::Time & stamp, double x, double yaw)
++  {
++    buffer.setTransform(transform(stamp, x, yaw), "test");
++  }
++};
++
++TtDetectorConfig valid_config(const std::string & url = "http://127.0.0.1:1")
++{
++  TtDetectorConfig c;
++  c.server_url = url;
++  c.variant = "base";
++  c.stream_id = "/test/lidar_centerpoint";
++  c.class_names = {"CAR", "TRUCK", "BUS", "BICYCLE", "PEDESTRIAN"};
++  c.distance_bin_upper_limits = {50.0, 90.0, 121.0, 200.0};
++  c.score_thresholds.assign(20, 0.35);
++  c.yaw_norm_thresholds = {0.3, 0.3, 0.3, 0.3, 0.0};
++  return c;
++}
++
++// numbers compare exactly, except the quaternion (the writer normalises it)
++void expect_json_close(const json & actual, const json & expected, const std::string & path)
++{
++  ASSERT_EQ(actual.is_number(), expected.is_number()) << path;
++  if (expected.is_object()) {
++    ASSERT_TRUE(actual.is_object()) << path;
++    ASSERT_EQ(actual.size(), expected.size()) << path << " " << actual.dump();
++    for (auto it = expected.begin(); it != expected.end(); ++it) {
++      ASSERT_TRUE(actual.contains(it.key())) << path << "/" << it.key();
++      expect_json_close(actual.at(it.key()), it.value(), path + "/" + it.key());
++    }
++  } else if (expected.is_array()) {
++    ASSERT_TRUE(actual.is_array()) << path;
++    ASSERT_EQ(actual.size(), expected.size()) << path;
++    for (std::size_t i = 0; i < expected.size(); ++i) {
++      expect_json_close(actual[i], expected[i], path + "/" + std::to_string(i));
++    }
++  } else if (expected.is_number() && path.find("rotation_xyzw") != std::string::npos) {
++    EXPECT_NEAR(actual.get<double>(), expected.get<double>(), 1e-14) << path;
++  } else {
++    EXPECT_EQ(actual, expected) << path;  // strings (the base64 data), bools and numbers: exact
++  }
++}
++
++// ------------------------------------------------------------------------------------------ request writer
++
++TEST(TtRequestWriter, ByteLayoutEqualsThePythonFixture)
++{
++  const auto fixture = load_json(data_file("cp_request_fixture.json"));
++  const auto stamp = make_stamp(1585897255, 286000000);
++  const auto cloud = make_cloud_from_fixture(fixture["cloud"]["rows"], stamp);
++
++  TtDetectorConfig config = valid_config();
++  const auto & pc = fixture["params_config"];
++  config.class_names = pc["class_names"].get<std::vector<std::string>>();
++  config.distance_bin_upper_limits = pc["distance_bin_upper_limits"].get<std::vector<double>>();
++  config.score_thresholds = pc["score_thresholds"].get<std::vector<double>>();
++  config.yaw_norm_thresholds = pc["yaw_norm_thresholds"].get<std::vector<double>>();
++  config.circle_nms_dist_threshold = pc["circle_nms_dist_threshold"];
++  const std::string params = build_tt_params_json(config);
++
++  TtStreamInfo stream;
++  const auto & s = fixture["stream"];
++  stream.id = s["id"];
++  stream.timestamp_s = s["timestamp_s"];
++  stream.reset = s["reset"];
++  stream.world_from_ego.translation.x = s["translation"][0];
++  stream.world_from_ego.translation.y = s["translation"][1];
++  stream.world_from_ego.translation.z = s["translation"][2];
++  stream.world_from_ego.rotation.x = s["rotation_xyzw"][0];
++  stream.world_from_ego.rotation.y = s["rotation_xyzw"][1];
++  stream.world_from_ego.rotation.z = s["rotation_xyzw"][2];
++  stream.world_from_ego.rotation.w = s["rotation_xyzw"][3];
++
++  std::size_t num_points = 0;
++  const std::string body = build_tt_request(cloud, &stream, params, &num_points);
++  const auto actual = json::parse(body, nullptr, false);
++  ASSERT_FALSE(actual.is_discarded()) << body.substr(0, 200);
++  EXPECT_EQ(num_points, fixture["expected_num_points"].get<std::size_t>());
++  expect_json_close(actual, fixture["expected_stream_request"], "");
++  // the data field byte for byte: little-endian float32 x, y, z of the kept rows only (12 B per point, no time_lag)
++  EXPECT_EQ(
++    actual["points"]["data"].get<std::string>(),
++    fixture["expected_stream_request"]["points"]["data"].get<std::string>());
++
++  // num_past_frames 0: no stream object, no pose
++  std::size_t single_points = 0;
++  const auto single = json::parse(build_tt_request(cloud, nullptr, params, &single_points));
++  EXPECT_FALSE(single.contains("stream"));
++  EXPECT_EQ(single_points, num_points);
++  expect_json_close(single, fixture["expected_single_request"], "");
++}
++
++TEST(TtRequestWriter, DropsNonFiniteAndZeroRowsAndKeepsTheRest)
++{
++  auto xyz = make_points(50);
++  xyz[3] = {0.0f, 0.0f, 0.0f};
++  xyz[4] = {-0.0f, 0.0f, -0.0f};
++  xyz[5] = {std::nanf(""), 1.0f, 1.0f};
++  xyz[6] = {1.0f, INFINITY, 1.0f};
++  xyz[7] = {0.0f, 0.0f, 1e-30f};  // not all zero: kept
++  const auto cloud = make_xyzirc(xyz, make_stamp(5, 0));
++  std::size_t n = 0;
++  const auto body = json::parse(build_tt_request(cloud, nullptr, "{}", &n));
++  EXPECT_EQ(n, 46u);
++  EXPECT_EQ(n, usable_rows(xyz));
++  const auto raw = body["points"]["data"].get<std::string>();
++  EXPECT_EQ(raw.size(), (46u * 12u + 2u) / 3u * 4u);  // 12 B per kept point, base64 with padding
++  EXPECT_EQ(body["points"]["fields"], json::array({"x", "y", "z"}));
++  EXPECT_EQ(body["points"]["dtype"], "float32");
++  EXPECT_EQ(body["points"]["frame_id"], "base_link");
++}
++
++TEST(TtRequestWriter, OnlyTheDeclaredRowsAreSentWhenTheBufferIsLonger)
++{
++  auto cloud = make_xyzirc(make_points(20), make_stamp(5, 0));
++  cloud.data.resize(cloud.data.size() + 16 * 7, 0x11);  // padding after the last declared point
++  std::size_t n = 0;
++  build_tt_request(cloud, nullptr, "{}", &n);
++  EXPECT_EQ(n, 20u);
++}
++
++TEST(TtRequestWriter, TheStampAndThePoseKeepAll17DigitsAndTheQuaternionIsNormalised)
++{
++  TtStreamInfo stream;
++  stream.id = "/a\"b/c";  // escaped by the JSON writer
++  stream.timestamp_s = 1585897255.2860000134;
++  stream.world_from_ego.translation.x = -123.45678901234567;
++  stream.world_from_ego.translation.y = 456.78901234567891;
++  stream.world_from_ego.translation.z = 1e-9;
++  stream.world_from_ego.rotation.z = 0.5;  // not a unit quaternion on purpose
++  stream.world_from_ego.rotation.w = 0.5;
++  const auto cloud = make_xyzirc(make_points(10), make_stamp(1, 0));
++  const auto body = json::parse(build_tt_request(cloud, &stream, "{}"));
++  const auto & st = body["stream"];
++  EXPECT_EQ(st["id"], "/a\"b/c");
++  EXPECT_EQ(st["timestamp_s"].get<double>(), stream.timestamp_s);  // exact: fewer digits would corrupt time_lag
++  EXPECT_EQ(st["T_world_from_ego"]["translation"][0].get<double>(), -123.45678901234567);
++  EXPECT_EQ(st["T_world_from_ego"]["translation"][1].get<double>(), 456.78901234567891);
++  EXPECT_EQ(st["T_world_from_ego"]["translation"][2].get<double>(), 1e-9);
++  const auto q = st["T_world_from_ego"]["rotation_xyzw"].get<std::vector<double>>();
++  EXPECT_NEAR(q[2], std::sqrt(0.5), 1e-15);
++  EXPECT_NEAR(q[3], std::sqrt(0.5), 1e-15);
++  EXPECT_EQ(st["reset"], false);
++}
++
++TEST(TtRequestWriter, ParamsCarryTheNodesValuesAndSwitchOffTheServersIouNmsAndRemapper)
++{
++  TtDetectorConfig config = valid_config();
++  config.circle_nms_dist_threshold = 0.75;
++  // distinct values: index = class + bin * 5 must not be transposed
++  for (std::size_t i = 0; i < config.score_thresholds.size(); ++i) {
++    config.score_thresholds[i] = 0.2 + 0.01 * static_cast<double>(i);
++  }
++  config.yaw_norm_thresholds = {0.31, 0.32, 0.33, 0.34, 0.0};
++  const auto params = json::parse(build_tt_params_json(config));
++  EXPECT_EQ(params["iou_nms_threshold"].get<double>(), 1.0);
++  EXPECT_EQ(params["remap_classes"], false);
++  EXPECT_EQ(params["circle_nms_dist_threshold"].get<double>(), 0.75);
++  EXPECT_EQ(params["distance_bin_upper_limits"], json::array({50.0, 90.0, 121.0, 200.0}));
++  for (std::size_t c = 0; c < 5; ++c) {
++    for (std::size_t b = 0; b < 4; ++b) {
++      EXPECT_EQ(params["score_thresholds"][CLASSES[c]][b].get<double>(), 0.2 + 0.01 * static_cast<double>(c + b * 5))
++        << CLASSES[c] << " bin " << b;
++    }
++    EXPECT_EQ(params["yaw_norm_thresholds"][CLASSES[c]].get<double>(), config.yaw_norm_thresholds[c]);
++  }
++  EXPECT_EQ(params.size(), 6u);  // nothing the server does not know (it answers 400 to an unknown key)
++}
++
++// -------------------------------------------------------------------------------------------- reply mapper
++
++json sample_reply() { return load_json(data_file("cp_reply_sample.json")); }
++
++// The TensorRT path's own conversion of the same box: the network yaw is the ROS yaw undone
++DetectedObject reference_object(const json & d)
++{
++  Box3D box{};
++  const int label_id = d["label_id"];
++  const int class_index = label_id == 1 ? 0 : label_id == 2 ? 1 : label_id == 3 ? 2 : label_id == 6 ? 3 : 4;
++  box.label = class_index;
++  box.score = d["score"].get<float>();
++  box.x = d["center"][0].get<float>();
++  box.y = d["center"][1].get<float>();
++  box.z = d["center"][2].get<float>();
++  box.length = d["size"][0].get<float>();
++  box.width = d["size"][1].get<float>();
++  box.height = d["size"][2].get<float>();
++  box.yaw = static_cast<float>(-d["yaw"].get<double>() - M_PI / 2);
++  DetectedObject obj;
++  box3DToDetectedObject(box, {"CAR", "TRUCK", "BUS", "BICYCLE", "PEDESTRIAN"}, false, false, obj);
++  return obj;
++}
++
++TEST(TtReplyMapper, GivesWhatBox3DToDetectedObjectGivesForTheSameBoxes)
++{
++  const auto reply = sample_reply();
++  const auto parsed = parse_tt_reply(reply, "base", true);
++  ASSERT_TRUE(parsed) << parsed.error();
++  ASSERT_EQ(parsed->objects.size(), 6u);
++  EXPECT_TRUE(parsed->is_num_pillars_within_range);
++  EXPECT_NEAR(parsed->info.server_total_ms, 56.43, 1e-9);
++  for (std::size_t i = 0; i < 6; ++i) {
++    const auto & d = reply["detections"][i];
++    const auto ref = reference_object(d);
++    const auto & obj = parsed->objects[i];
++    SCOPED_TRACE(d.dump());
++    EXPECT_FLOAT_EQ(obj.existence_probability, ref.existence_probability);
++    ASSERT_EQ(obj.classification.size(), 1u);
++    EXPECT_EQ(obj.classification[0].label, ref.classification[0].label);
++    EXPECT_EQ(obj.classification[0].label, d["label_id"].get<int>());  // label_id is the message value
++    EXPECT_FLOAT_EQ(obj.classification[0].probability, 1.0f);
++    EXPECT_EQ(obj.kinematics.orientation_availability, ref.kinematics.orientation_availability);
++    const auto & p = obj.kinematics.pose_with_covariance.pose;
++    const auto & rp = ref.kinematics.pose_with_covariance.pose;
++    EXPECT_NEAR(p.position.x, rp.position.x, 1e-5);
++    EXPECT_NEAR(p.position.y, rp.position.y, 1e-5);
++    EXPECT_NEAR(p.position.z, rp.position.z, 1e-5);  // z is the box centre, as the CUDA kernel gives it
++    EXPECT_NEAR(p.orientation.x, rp.orientation.x, 1e-5);
++    EXPECT_NEAR(p.orientation.y, rp.orientation.y, 1e-5);
++    EXPECT_NEAR(p.orientation.z, rp.orientation.z, 1e-5);
++    EXPECT_NEAR(p.orientation.w, rp.orientation.w, 1e-5);
++    EXPECT_EQ(obj.shape.type, autoware_perception_msgs::msg::Shape::BOUNDING_BOX);
++    EXPECT_NEAR(obj.shape.dimensions.x, ref.shape.dimensions.x, 1e-5);  // length
++    EXPECT_NEAR(obj.shape.dimensions.y, ref.shape.dimensions.y, 1e-5);  // width
++    EXPECT_NEAR(obj.shape.dimensions.z, ref.shape.dimensions.z, 1e-5);  // height
++    EXPECT_FALSE(obj.kinematics.has_twist);
++    EXPECT_FALSE(obj.kinematics.has_position_covariance);
++    EXPECT_FALSE(obj.kinematics.has_twist_covariance);
++    for (const double v : obj.kinematics.pose_with_covariance.covariance) {
++      EXPECT_EQ(v, 0.0);
++    }
++    EXPECT_TRUE(obj.shape.footprint.points.empty());
++  }
++  // SIGN_UNKNOWN for the car-like labels only; the yaw below -pi is used as it is
++  EXPECT_EQ(parsed->objects[0].kinematics.orientation_availability, 1);  // CAR
++  EXPECT_EQ(parsed->objects[1].kinematics.orientation_availability, 0);  // PEDESTRIAN
++  EXPECT_EQ(parsed->objects[2].kinematics.orientation_availability, 1);  // TRUCK
++  EXPECT_EQ(parsed->objects[3].kinematics.orientation_availability, 1);  // BUS
++  EXPECT_EQ(parsed->objects[4].kinematics.orientation_availability, 0);  // BICYCLE
++  const auto & bus = parsed->objects[3].kinematics.pose_with_covariance.pose.orientation;
++  EXPECT_NEAR(std::atan2(2 * bus.w * bus.z, 1 - 2 * bus.z * bus.z), -4.4 + 2 * M_PI, 1e-9);  // -4.4 rad, wrapped by atan2 only
++  // the order of the server (score descending) is kept; IoU NMS and the remapper are the node's job
++  EXPECT_GT(parsed->objects[0].existence_probability, parsed->objects[5].existence_probability);
++}
++
++TEST(TtReplyMapper, RefusesAReplyThatBreaksTheContract)
++{
++  const auto good = sample_reply();
++  const auto refused = [&](const std::function<void(json &)> & change, const std::string & variant = "base",
++                           bool stream = true) {
++    json reply = good;
++    change(reply);
++    return parse_tt_reply(reply, variant, stream);
++  };
++  EXPECT_FALSE(refused([](json &) {}, "tiny"));  // another variant than the node's
++  EXPECT_FALSE(refused([](json &) {}, "base", false));  // densified as stream, asked for a single sweep
++  EXPECT_FALSE(refused([](json & r) { r["meta"].erase("variant"); }));
++  EXPECT_FALSE(refused([](json & r) { r["meta"]["densify"]["mode"] = "single"; }));
++  EXPECT_FALSE(refused([](json & r) { r["meta"].erase("is_num_pillars_within_range"); }));
++  EXPECT_FALSE(refused([](json & r) { r.erase("detections"); }));
++  EXPECT_FALSE(refused([](json & r) { r["num_detections"] = 7; }));
++  EXPECT_FALSE(refused([](json & r) { r["detections"][0]["label_id"] = 9; }));
++  EXPECT_FALSE(refused([](json & r) { r["detections"][0]["label_id"] = -1; }));
++  EXPECT_FALSE(refused([](json & r) { r["detections"][1]["score"] = nullptr; }));
++  EXPECT_FALSE(refused([](json & r) { r["detections"][1]["center"] = json::array({1.0, 2.0}); }));
++  EXPECT_FALSE(refused([](json & r) { r["detections"][2]["size"][1] = -0.5; }));
++  EXPECT_FALSE(refused([](json & r) { r["detections"][2]["yaw"] = "left"; }));
++  const auto fine = parse_tt_reply(good, "base", true);
++  EXPECT_TRUE(fine) << fine.error();
++  json empty = good;
++  empty["detections"] = json::array();
++  empty["num_detections"] = 0;
++  const auto none = parse_tt_reply(empty, "base", true);
++  ASSERT_TRUE(none);
++  EXPECT_TRUE(none->objects.empty());
++  json overflow = good;
++  overflow["meta"]["is_num_pillars_within_range"] = false;
++  EXPECT_FALSE(parse_tt_reply(overflow, "base", true)->is_num_pillars_within_range);
++}
++
++// ------------------------------------------------------------------------------------- constructor checks
++
++TEST(TtDetectorConfigTest, DefaultsAndRefusals)
++{
++  EXPECT_EQ(default_server_url("base"), "http://tt-model-centerpoint-p150-base:20000");
++  EXPECT_EQ(default_server_url("tiny"), "http://tt-model-centerpoint-p150-tiny:20000");
++
++  // no server at that address: the constructor must not contact it (it returns at once)
++  const auto start = std::chrono::steady_clock::now();
++  EXPECT_NO_THROW(TtDetector{valid_config()});
++  auto config = valid_config("");
++  const TtDetector by_default(config);
++  EXPECT_EQ(by_default.server_url(), "http://tt-model-centerpoint-p150-base:20000");
++  config.variant = "tiny";
++  config.downsample_factor = 2;
++  EXPECT_EQ(TtDetector(config).server_url(), "http://tt-model-centerpoint-p150-tiny:20000");
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 500ms);
++
++  const auto refuses = [](const std::function<void(TtDetectorConfig &)> & change, const std::string & what) {
++    auto c = valid_config();
++    change(c);
++    try {
++      const TtDetector detector(c);
++      ADD_FAILURE() << "accepted: " << what;
++    } catch (const std::invalid_argument & e) {
++      EXPECT_TRUE(contains(e.what(), "backend tt")) << what << ": " << e.what();
++    }
++  };
++  refuses([](auto & c) { c.variant = "sigma"; }, "variant sigma");
++  refuses([](auto & c) { c.variant = "short_range"; }, "variant short_range");
++  refuses([](auto & c) { c.variant = "tiny"; }, "tiny with downsample_factor 1");
++  refuses([](auto & c) { c.downsample_factor = 2; }, "base with downsample_factor 2");
++  refuses([](auto & c) { c.request_timeout_ms = 0; }, "timeout 0");
++  refuses([](auto & c) { c.request_timeout_ms = -5; }, "negative timeout");
++  refuses([](auto & c) { c.server_url = "ftp://x:1"; }, "ftp url");
++  refuses([](auto & c) { c.num_past_frames = 2; }, "num_past_frames 2");
++  refuses([](auto & c) { c.num_past_frames = -1; }, "num_past_frames -1");
++  refuses([](auto & c) { c.class_names = {"CAR", "TRUCK", "BUS", "TRAILER", "BICYCLE", "MOTORBIKE", "PEDESTRIAN"}; },
++          "the 7-class model");
++  refuses([](auto & c) { c.has_twist = true; }, "has_twist");
++  refuses([](auto & c) { c.has_variance = true; }, "has_variance (sigma)");
++  refuses([](auto & c) { c.point_feature_size = 5; }, "point_feature_size 5");
++  refuses([](auto & c) { c.max_voxel_size = 60000; }, "max_voxel_size");
++  refuses([](auto & c) { c.encoder_in_feature_size = 10; }, "encoder_in_feature_size");
++  refuses([](auto & c) { c.point_cloud_range = {-51.2, -51.2, -3.0, 51.2, 51.2, 5.0}; }, "another range (short_range)");
++  refuses([](auto & c) { c.voxel_size = {0.2, 0.2, 8.0}; }, "another voxel size");
++  refuses([](auto & c) { c.distance_bin_upper_limits = {90.0, 50.0}; }, "descending bins");
++  refuses([](auto & c) { c.score_thresholds.pop_back(); }, "a missing threshold");
++  refuses([](auto & c) { c.score_thresholds[3] = 1.0; }, "a threshold above the server's 0.999");
++  refuses([](auto & c) { c.yaw_norm_thresholds = {0.3}; }, "one yaw threshold");
++  refuses([](auto & c) { c.circle_nms_dist_threshold = 11.0; }, "circle nms above the server's 10 m");
++}
++
++// ------------------------------------------------------------------------------- TtDetector against the fake
++
++class TtDetectorTest : public ::testing::Test
++{
++protected:
++  void SetUp() override { ASSERT_TRUE(server_.start()) << "the fake server did not start (python3 and test/fake_cp_server.py)"; }
++
++  TtDetectorConfig config() const
++  {
++    auto c = valid_config(server_.url());
++    c.request_timeout_ms = 150;
++    return c;
++  }
++  PointCloud2 cloud(std::int32_t sec, std::uint32_t nanosec, std::size_t n = 300, std::uint32_t seed = 1) const
++  {
++    return make_xyzirc(make_points(n, seed), make_stamp(sec, nanosec));
++  }
++  FakeServer server_;
++};
++
++TEST_F(TtDetectorTest, StreamRequestsCarryThePoseTheTimeAndTheResetFlag)
++{
++  TfFixture tf;
++  tf.add(make_stamp(100, 0), 1.0, 0.1);
++  tf.add(make_stamp(100, 100000000), 2.5, 0.2);
++  tf.add(make_stamp(100, 200000000), 4.0, 0.3);
++  tf.add(make_stamp(98, 0), 9.0, 0.4);  // the clock jumps back 2 s (a looped bag; tf keeps 10 s)
++  tf.add(make_stamp(98, 100000000), 9.5, 0.45);
++  TtDetector detector(config());
++
++  const std::vector<std::pair<std::int32_t, std::uint32_t>> stamps = {{100, 0}, {100, 100000000}, {100, 200000000}, {98, 0}, {98, 100000000}};
++  const std::vector<bool> expected_reset = {true, false, false, true, false};
++  std::vector<std::vector<std::array<float, 3>>> sent;
++  for (std::size_t i = 0; i < stamps.size(); ++i) {
++    sent.push_back(make_points(400 + 10 * i, static_cast<std::uint32_t>(i + 1)));
++    const auto result = detector.detect(make_xyzirc(sent.back(), make_stamp(stamps[i].first, stamps[i].second)), tf.buffer);
++    ASSERT_TRUE(result) << result.error().message;
++    EXPECT_EQ(result->objects.size(), 6u);
++    EXPECT_GT(result->info.roundtrip_ms, 0.0);
++    EXPECT_GT(result->info.server_total_ms, 0.0);
++    EXPECT_EQ(result->info.num_points, sent.back().size());
++    EXPECT_GT(result->info.request_bytes, sent.back().size() * 12 / 3 * 4);
++  }
++
++  const auto stats = server_.stats();
++  ASSERT_EQ(stats["predict_count"], 5);
++  EXPECT_EQ(stats["connections"], 1) << "one kept-alive connection for all calls";
++  for (std::size_t i = 0; i < stamps.size(); ++i) {
++    const auto & r = stats["requests"][i];
++    SCOPED_TRACE("request " + std::to_string(i));
++    EXPECT_EQ(r["mode"], "stream");
++    EXPECT_EQ(r["stream"]["id"], "/test/lidar_centerpoint");
++    EXPECT_EQ(r["stream"]["reset"], expected_reset[i]);
++    EXPECT_EQ(r["num_points"].get<std::size_t>(), sent[i].size());
++    EXPECT_EQ(r["data_bytes"].get<std::size_t>(), sent[i].size() * 12);
++    std::vector<float> packed;
++    for (const auto & p : sent[i]) {
++      packed.insert(packed.end(), p.begin(), p.end());
++    }
++    EXPECT_EQ(r["data_crc32"].get<std::uint32_t>(), crc32(packed.data(), packed.size() * sizeof(float)));
++    EXPECT_EQ(r["fields"], json::array({"x", "y", "z"}));
++    EXPECT_EQ(r["frame_id"], "base_link");
++    EXPECT_FALSE(r["time_lag_column"].get<bool>());
++    EXPECT_NEAR(r["stream"]["timestamp_s"].get<double>(), rclcpp::Time(make_stamp(stamps[i].first, stamps[i].second)).seconds(), 1e-9);
++    EXPECT_EQ(r["params"]["iou_nms_threshold"], 1.0);
++    EXPECT_EQ(r["params"]["remap_classes"], false);
++    EXPECT_EQ(FakeServer::header(r, "expect"), "") << "no Expect: 100-continue";
++    EXPECT_EQ(FakeServer::header(r, "content-type"), "application/json");
++    EXPECT_EQ(r["connection"], 1);
++  }
++  const double x_of[] = {1.0, 2.5, 4.0, 9.0, 9.5};
++  const double yaw_of[] = {0.1, 0.2, 0.3, 0.4, 0.45};
++  for (std::size_t i = 0; i < 5; ++i) {
++    const auto & st = stats["requests"][i]["stream"];
++    EXPECT_NEAR(st["translation"][0].get<double>(), x_of[i], 1e-12);
++    EXPECT_NEAR(st["translation"][1].get<double>(), -2.0 * x_of[i], 1e-12);
++    EXPECT_NEAR(st["translation"][2].get<double>(), 0.25, 1e-12);
++    EXPECT_NEAR(st["rotation_xyzw"][2].get<double>(), std::sin(yaw_of[i] / 2), 1e-12);
++    EXPECT_NEAR(st["rotation_xyzw"][3].get<double>(), std::cos(yaw_of[i] / 2), 1e-12);
++  }
++  EXPECT_NEAR(stats["requests"][1]["time_lag_s"].get<double>(), 0.1, 1e-6);  // what the server derived from the two stamps
++  EXPECT_EQ(stats["requests"][3].contains("time_lag_s"), false);               // reset: one sweep only
++}
++
++TEST_F(TtDetectorTest, NoPastFramesMeansASingleSweepWithoutTfOrStream)
++{
++  auto c = config();
++  c.num_past_frames = 0;
++  TfFixture tf;  // empty: a TF lookup would fail after 0.5 s
++  TtDetector detector(c);
++  const auto start = std::chrono::steady_clock::now();
++  const auto result = detector.detect(cloud(10, 0), tf.buffer);
++  ASSERT_TRUE(result) << result.error().message;
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 400ms);
++  const auto stats = server_.stats();
++  ASSERT_EQ(stats["predict_count"], 1);
++  EXPECT_EQ(stats["requests"][0]["mode"], "single");
++  EXPECT_FALSE(stats["requests"][0].contains("stream"));
++}
++
++TEST_F(TtDetectorTest, AMissingTransformSkipsTheFrameWithoutAServerCall)
++{
++  TfFixture tf;  // no map -> base_link
++  TtDetector detector(config());
++  const auto start = std::chrono::steady_clock::now();
++  const auto result = detector.detect(cloud(10, 0), tf.buffer);
++  const auto waited = std::chrono::steady_clock::now() - start;
++  ASSERT_FALSE(result);
++  EXPECT_EQ(result.error().kind, TtFailure::Kind::Skipped);  // Autoware's TF failure: warn and skip, not a server error
++  EXPECT_GE(waited, 450ms) << "the lookup waits for the transform like Autoware's (0.5 s)";
++  EXPECT_LT(waited, 1500ms);
++  EXPECT_EQ(server_.stats()["predict_count"], 0);
++}
++
++TEST_F(TtDetectorTest, UnusableCloudsAreSkippedWithoutAServerCall)
++{
++  TfFixture tf;
++  tf.add(make_stamp(10, 0), 0.0, 0.0);
++  TtDetector detector(config());
++
++  auto xyz_only = cloud(10, 0);  // PointXYZ, point_step 12: the layout check of CenterPointTRT::preprocess
++  xyz_only.fields.resize(3);
++  xyz_only.point_step = 12;
++  auto skipped = detector.detect(xyz_only, tf.buffer);
++  ASSERT_FALSE(skipped);
++  EXPECT_EQ(skipped.error().kind, TtFailure::Kind::Skipped);
++
++  auto wide = cloud(10, 0);  // PointXYZIRC prefix of a wider layout would be misread
++  wide.point_step = 32;
++  EXPECT_FALSE(detector.detect(wide, tf.buffer));
++
++  auto truncated = cloud(10, 0);
++  truncated.data.resize(truncated.data.size() / 2);
++  EXPECT_FALSE(detector.detect(truncated, tf.buffer));
++
++  std::vector<std::array<float, 3>> junk(20, {0.0f, 0.0f, 0.0f});
++  junk[3] = {std::nanf(""), 0.0f, 0.0f};
++  skipped = detector.detect(make_xyzirc(junk, make_stamp(10, 0)), tf.buffer);
++  ASSERT_FALSE(skipped);
++  EXPECT_EQ(skipped.error().kind, TtFailure::Kind::Skipped);
++  EXPECT_EQ(server_.stats()["predict_count"], 0);
++  EXPECT_TRUE(detector.detect(cloud(10, 0), tf.buffer)) << "still usable";
++}
++
++TEST_F(TtDetectorTest, ServerErrorsAreFailuresThatNameTheirCause)
++{
++  struct Case
++  {
++    json action;
++    std::string expected_text;
++  };
++  const std::vector<Case> cases = {
++    {{{"status", 400}, {"detail", "the point cloud is empty"}}, "the point cloud is empty"},
++    {{{"status", 422}, {"detail", "extra fields not permitted"}}, "extra fields not permitted"},
++    {{{"status", 500}, {"detail", "inference failed: boom"}}, "inference failed: boom"},
++    {{{"status", 503}, {"detail", "model is still starting"}}, "starting"},
++    {{{"model", "diffusion-planner-p150"}}, "diffusion-planner-p150"},
++    {{{"variant", "tiny"}}, "tiny"},
++    {{{"raw_body", "this is not json"}}, "not a JSON object"},
++    {{{"raw_body", "{\"model\":\"centerpoint-p150\",\"detections\":[]}"}}, "malformed reply"},
++  };
++  for (const auto & c : cases) {
++    SCOPED_TRACE(c.action.dump());
++    TfFixture tf;
++    tf.add(make_stamp(10, 0), 0.0, 0.0);
++    TtDetector detector(config());  // a fresh client state per case
++    server_.ctl({{"reset", true}, {"predict", c.action}});
++    const auto result = detector.detect(cloud(10, 0), tf.buffer);
++    ASSERT_FALSE(result);
++    EXPECT_EQ(result.error().kind, TtFailure::Kind::Server);
++    EXPECT_TRUE(contains(result.error().message, c.expected_text)) << result.error().message;
++  }
++}
++
++TEST_F(TtDetectorTest, ASlowServerIsATimeoutInsideTheDeadlineThenTheDrainGuard)
++{
++  TfFixture tf;
++  for (int i = 0; i < 6; ++i) {
++    tf.add(make_stamp(10, static_cast<std::uint32_t>(i) * 100000000), i * 1.0, 0.0);
++  }
++  TtDetector detector(config());
++  ASSERT_TRUE(detector.detect(cloud(10, 0), tf.buffer));  // warm: connection, probe
++
++  server_.ctl({{"predict", {{"delay_ms", 1500}}}});
++  auto start = std::chrono::steady_clock::now();
++  const auto late = detector.detect(cloud(10, 100000000), tf.buffer);
++  const auto took = std::chrono::steady_clock::now() - start;
++  ASSERT_FALSE(late);
++  EXPECT_EQ(late.error().kind, TtFailure::Kind::Server);
++  EXPECT_TRUE(contains(late.error().message, "timeout")) << late.error().message;
++  EXPECT_LT(took, 150ms + 120ms) << "the call never blocks much longer than the deadline";
++  EXPECT_GE(took, 140ms);
++
++  // inside the guard (200 ms) the abandoned request still holds the device: no new request, no I/O
++  start = std::chrono::steady_clock::now();
++  const auto guarded = detector.detect(cloud(10, 200000000), tf.buffer);
++  ASSERT_FALSE(guarded);
++  EXPECT_TRUE(contains(guarded.error().message, "backoff")) << guarded.error().message;
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 30ms);
++  EXPECT_EQ(server_.stats()["predict_count"], 2);
++
++  server_.ctl({{"predict", json::object()}, {"release", true}});
++  std::this_thread::sleep_for(300ms);
++  const auto recovered = detector.detect(cloud(10, 300000000), tf.buffer);
++  ASSERT_TRUE(recovered) << recovered.error().message;
++  // the first request was answered, so no later request repeats the reset (the abandoned one is recorded when released)
++  const auto stats = server_.stats();
++  ASSERT_EQ(stats["predict_count"], 3);
++  EXPECT_EQ(stats["requests"][0]["stream"]["reset"], true);
++  EXPECT_EQ(stats["requests"][2]["stream"]["reset"], false);
++}
++
++TEST_F(TtDetectorTest, AnOutageFailsFastBacksOffAndRecoversWithTheResetRepeated)
++{
++  TfFixture tf;
++  for (int i = 0; i < 8; ++i) {
++    tf.add(make_stamp(10, static_cast<std::uint32_t>(i) * 100000000), i * 1.0, 0.0);
++  }
++  const int port = server_.port();
++  server_.stop();  // nothing listens: the first request of the node's life cannot be delivered
++  TtDetector detector(config());
++
++  auto start = std::chrono::steady_clock::now();
++  const auto down = detector.detect(cloud(10, 0), tf.buffer);
++  ASSERT_FALSE(down);
++  EXPECT_EQ(down.error().kind, TtFailure::Kind::Server);
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 250ms);
++  start = std::chrono::steady_clock::now();
++  const auto backoff = detector.detect(cloud(10, 100000000), tf.buffer);
++  ASSERT_FALSE(backoff);
++  EXPECT_TRUE(contains(backoff.error().message, "backoff")) << backoff.error().message;
++  EXPECT_LT(std::chrono::steady_clock::now() - start, 30ms) << "no network I/O while the backoff is pending";
++  EXPECT_EQ(detector.client_status().state, tt::State::Down);
++
++  ASSERT_TRUE(server_.start(port)) << "restart on the same port";
++  std::this_thread::sleep_for(450ms);  // the backoff (200 ms, then 400 ms) expires
++  tl::expected<TtDetection, TtFailure> result = tl::unexpected(TtFailure{});
++  for (int i = 2; i < 8 && !result; ++i) {
++    result = detector.detect(cloud(10, static_cast<std::uint32_t>(i) * 100000000), tf.buffer);
++    if (!result) {
++      std::this_thread::sleep_for(300ms);
++    }
++  }
++  ASSERT_TRUE(result) << result.error().message;
++  const auto stats = server_.stats();
++  ASSERT_GE(stats["predict_count"].get<int>(), 1);
++  // the very first delivered request carries reset=true although the node had asked for two frames before
++  EXPECT_EQ(stats["requests"][0]["stream"]["reset"], true);
++  EXPECT_EQ(detector.client_status().state, tt::State::Up);
++}
++
++// ---------------------------------------------------------------------------------------------- the node
++
++// the node in this process, a helper node with the publishers and subscribers of the test
++class TtNodeTest : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    ASSERT_TRUE(server_.start()) << "the fake server did not start";
++    root_ = make_temp_dir();
++    const fs::path config_dir = fs::path(TT_CP_TEST_DIR).parent_path() / "config";
++    for (const char * variant : {"base", "tiny", "sigma"}) {
++      fs::create_directories(fs::path(root_) / variant);
++      for (const char * file : {"ml_package.param.yaml", "detection_class_remapper.param.yaml"}) {
++        fs::copy_file(config_dir / file, fs::path(root_) / variant / file);
++      }
++    }
++    common_yaml_ = (config_dir / "centerpoint_common.param.yaml").string();
++  }
++  void TearDown() override
++  {
++    if (executor_) {
++      executor_->cancel();
++    }
++    if (spinner_.joinable()) {
++      spinner_.join();
++    }
++  }
++
++  rclcpp::NodeOptions options(const std::string & variant, const std::vector<std::string> & extra = {}) const
++  {
++    std::vector<std::string> args = {"--ros-args",
++                                     "--params-file", (fs::path(root_) / variant / "ml_package.param.yaml").string(),
++                                     "--params-file", common_yaml_,
++                                     "-p", "model_path:=" + (fs::path(root_) / variant).string(),
++                                     "-p", "logger_name:=lidar_centerpoint",
++                                     "-r", "__node:=lidar_centerpoint",
++                                     "-r", "__ns:=/tt_cp_test",
++                                     "-r", "~/input/pointcloud:=/tt_cp_test/cloud",
++                                     "-r", "~/output/objects:=/tt_cp_test/objects"};
++    args.insert(args.end(), extra.begin(), extra.end());
++    return rclcpp::NodeOptions().use_global_arguments(false).arguments(args);
++  }
++  std::vector<std::string> tt_args() const
++  {
++    return {"-p", "backend:=tt", "-p", "tt.server_url:=" + server_.url(), "-p", "tt.request_timeout_ms:=150"};
++  }
++
++  // node + helper in one multi-threaded executor
++  void start_node(const std::vector<std::string> & extra = {})
++  {
++    auto args = tt_args();
++    args.insert(args.end(), extra.begin(), extra.end());
++    node_ = std::make_shared<LidarCenterPointNode>(options("base", args));
++    helper_ = std::make_shared<rclcpp::Node>("tt_cp_test_helper");
++    cloud_pub_ = helper_->create_publisher<PointCloud2>("/tt_cp_test/cloud", rclcpp::SensorDataQoS());
++    tf_pub_ = std::make_unique<tf2_ros::TransformBroadcaster>(helper_);
++    objects_sub_ = helper_->create_subscription<DetectedObjects>(
++      "/tt_cp_test/objects", rclcpp::QoS(1), [this](DetectedObjects::ConstSharedPtr msg) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        objects_.push_back(*msg);
++      });
++    diag_sub_ = helper_->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
++      "/diagnostics", rclcpp::QoS(100), [this](diagnostic_msgs::msg::DiagnosticArray::ConstSharedPtr msg) {
++        std::lock_guard<std::mutex> lock(mutex_);
++        for (const auto & s : msg->status) {
++          if (contains(s.name, "centerpoint_trt")) {
++            levels_.push_back({s.level, s.message});
++          }
++        }
++      });
++    for (const char * name : {"num_points", "request_bytes", "roundtrip_ms", "server_total_ms"}) {
++      debug_subs_.push_back(helper_->create_subscription<autoware_internal_debug_msgs::msg::Float64Stamped>(
++        std::string("/tt_cp_test/lidar_centerpoint/debug/tt/") + name, rclcpp::QoS(10),
++        [this, key = std::string(name)](autoware_internal_debug_msgs::msg::Float64Stamped::ConstSharedPtr msg) {
++          std::lock_guard<std::mutex> lock(mutex_);
++          debug_[key] = msg->data;
++        }));
++    }
++    for (const char * name : {"processing_time_ms", "cyclic_time_ms", "pipeline_latency_ms"}) {
++      debug_subs_.push_back(helper_->create_subscription<autoware_internal_debug_msgs::msg::Float64Stamped>(
++        std::string("/tt_cp_test/lidar_centerpoint/debug/") + name, rclcpp::QoS(10),
++        [this, key = std::string(name)](autoware_internal_debug_msgs::msg::Float64Stamped::ConstSharedPtr msg) {
++          std::lock_guard<std::mutex> lock(mutex_);
++          debug_[key] = msg->data;
++        }));
++    }
++    executor_ = std::make_unique<rclcpp::executors::MultiThreadedExecutor>(rclcpp::ExecutorOptions(), 3);
++    executor_->add_node(node_);
++    executor_->add_node(helper_);
++    spinner_ = std::thread([this] { executor_->spin(); });
++  }
++
++  // TF first, then the cloud, like the sample bag; the stamp is base_sec + index / 10 s; returns the number of points
++  std::size_t send(std::int32_t base_sec, int index, double x, std::size_t n = 600)
++  {
++    TfFixture tf;
++    const auto stamp = make_stamp(base_sec + index / 10, static_cast<std::uint32_t>(index % 10) * 100000000u);
++    auto transform = tf.transform(stamp, x, 0.1);
++    transform.header.frame_id = "map";
++    tf_pub_->sendTransform(transform);
++    std::this_thread::sleep_for(20ms);
++    cloud_pub_->publish(make_xyzirc(make_points(n, static_cast<std::uint32_t>(index) + 7u), stamp));
++    return n;
++  }
++
++  struct Baseline
++  {
++    std::size_t objects{0};
++    std::size_t requests{0};
++  };
++  // The node publishes only while somebody listens, and discovery takes a moment: send clouds (stamps from 1 s) until the first
++  // objects arrive, let the pipeline settle and return what the server and the subscriber have seen so far.
++  Baseline warm_up()
++  {
++    for (int i = 0; i < 100; ++i) {
++      send(1, i, 0.0, 200);
++      std::this_thread::sleep_for(100ms);
++      std::lock_guard<std::mutex> lock(mutex_);
++      if (!objects_.empty()) {
++        break;
++      }
++    }
++    std::this_thread::sleep_for(600ms);
++    std::lock_guard<std::mutex> lock(mutex_);
++    return {objects_.size(), static_cast<std::size_t>(server_.stats()["predict_count"].get<int>())};
++  }
++
++  bool wait_for(const std::function<bool()> & done, std::chrono::milliseconds timeout)
++  {
++    const auto end = std::chrono::steady_clock::now() + timeout;
++    while (std::chrono::steady_clock::now() < end) {
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (done()) {
++          return true;
++        }
++      }
++      std::this_thread::sleep_for(20ms);
++    }
++    std::lock_guard<std::mutex> lock(mutex_);
++    return done();
++  }
++
++  // the node only works while somebody listens to its output: wait for the match, then the first cloud finds a subscriber
++  bool wait_for_matches()
++  {
++    const auto end = std::chrono::steady_clock::now() + 10s;
++    while (std::chrono::steady_clock::now() < end) {
++      if (cloud_pub_->get_subscription_count() >= 1 && helper_->count_publishers("/tt_cp_test/objects") >= 1) {
++        std::this_thread::sleep_for(200ms);
++        return true;
++      }
++      std::this_thread::sleep_for(50ms);
++    }
++    return false;
++  }
++
++  FakeServer server_;
++  std::string root_;
++  std::string common_yaml_;
++  std::shared_ptr<LidarCenterPointNode> node_;
++  std::shared_ptr<rclcpp::Node> helper_;
++  rclcpp::Publisher<PointCloud2>::SharedPtr cloud_pub_;
++  std::unique_ptr<tf2_ros::TransformBroadcaster> tf_pub_;
++  rclcpp::Subscription<DetectedObjects>::SharedPtr objects_sub_;
++  rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_sub_;
++  std::vector<rclcpp::Subscription<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr> debug_subs_;
++  std::unique_ptr<rclcpp::executors::MultiThreadedExecutor> executor_;
++  std::thread spinner_;
++  std::mutex mutex_;
++  std::vector<DetectedObjects> objects_;
++  std::vector<std::pair<int, std::string>> levels_;
++  std::map<std::string, double> debug_;
++};
++
++TEST_F(TtNodeTest, PublishesTheServersDetectionsForEveryCloudWithoutAnyCudaObject)
++{
++  start_node();
++  ASSERT_TRUE(wait_for_matches());
++  const auto warm = warm_up();
++  ASSERT_GE(warm.objects, 1u);
++  std::vector<std::size_t> points;
++  for (int i = 0; i < 12; ++i) {
++    points.push_back(send(100, i, 1.0 + i, 500 + 20 * static_cast<std::size_t>(i)));
++    std::this_thread::sleep_for(80ms);
++  }
++  ASSERT_TRUE(wait_for([&] { return objects_.size() >= warm.objects + 12; }, 10s))
++    << "got " << objects_.size() - warm.objects << " of 12";
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    ASSERT_EQ(objects_.size(), warm.objects + 12);
++    for (std::size_t i = 0; i < 12; ++i) {
++      const auto & msg = objects_[warm.objects + i];
++      EXPECT_EQ(msg.header.stamp.sec, 100 + static_cast<int>(i) / 10) << i;
++      EXPECT_EQ(msg.header.stamp.nanosec, static_cast<std::uint32_t>(i % 10) * 100000000u) << i;  // the cloud's stamp
++      EXPECT_EQ(msg.header.frame_id, "base_link");
++      ASSERT_EQ(msg.objects.size(), 6u);  // nothing of the sample is suppressed by IoU NMS or remapped
++    }
++    const auto & first = objects_[warm.objects].objects[0];
++    EXPECT_EQ(first.classification[0].label, Label::CAR);
++    EXPECT_NEAR(first.existence_probability, 0.9132, 1e-6);
++    EXPECT_NEAR(first.kinematics.pose_with_covariance.pose.position.x, 12.346, 1e-9);
++    EXPECT_NEAR(first.kinematics.pose_with_covariance.pose.position.z, -0.451, 1e-9);
++    EXPECT_NEAR(first.shape.dimensions.x, 4.521, 1e-9);
++    EXPECT_EQ(first.kinematics.orientation_availability, 1);
++    EXPECT_EQ(objects_[warm.objects].objects[1].classification[0].label, Label::PEDESTRIAN);
++  }
++  const auto stats = server_.stats();
++  EXPECT_EQ(stats["predict_count"].get<std::size_t>(), warm.requests + 12);  // one request per cloud
++  EXPECT_EQ(stats["connections"], 1);
++  EXPECT_EQ(stats["requests"][0]["stream"]["reset"], true) << "the first request of the node's life";
++  for (std::size_t i = 0; i < warm.requests + 12; ++i) {
++    EXPECT_EQ(stats["requests"][i]["stream"]["id"], "/tt_cp_test/lidar_centerpoint") << "the node's fully qualified name";
++    EXPECT_EQ(stats["requests"][i]["stream"]["reset"], i == 0) << i;
++  }
++  for (std::size_t i = 0; i < 12; ++i) {
++    EXPECT_EQ(stats["requests"][warm.requests + i]["num_points"].get<std::size_t>(), points[i]);
++  }
++  // the debug topics of the TensorRT node, plus the tt ones
++  ASSERT_TRUE(wait_for([&] { return debug_.count("num_points") && debug_.count("processing_time_ms"); }, 3s));
++  std::lock_guard<std::mutex> lock(mutex_);
++  EXPECT_GT(debug_["processing_time_ms"], 0.0);
++  EXPECT_GT(debug_["roundtrip_ms"], 0.0);
++  EXPECT_GT(debug_["server_total_ms"], 0.0);
++  EXPECT_GE(debug_["request_bytes"], 500.0 * 12);
++  EXPECT_EQ(debug_["num_points"], static_cast<double>(points[11]));
++  EXPECT_GT(debug_.count("cyclic_time_ms"), 0u);
++  EXPECT_GT(debug_.count("pipeline_latency_ms"), 0u);
++}
++
++TEST_F(TtNodeTest, IouNmsAndTheClassRemapperRunInTheNodeOnTheServersList)
++{
++  server_.ctl({{"reply", data_file("cp_reply_overlap.json")}});
++  start_node();
++  ASSERT_TRUE(wait_for_matches());
++  const auto warm = warm_up();
++  for (int i = 0; i < 3; ++i) {
++    send(200, i, 1.0 * i);
++    std::this_thread::sleep_for(80ms);
++  }
++  ASSERT_TRUE(wait_for([&] { return objects_.size() >= warm.objects + 3; }, 8s));
++  std::lock_guard<std::mutex> lock(mutex_);
++  for (const auto & msg : objects_) {
++    // 4 detections from the server (the second is a duplicate of the first car): NMS drops it, the remapper retypes two
++    std::vector<int> labels;
++    for (const auto & o : msg.objects) {
++      labels.push_back(o.classification[0].label);
++    }
++    EXPECT_EQ(labels, std::vector<int>({Label::CAR, Label::TRUCK, Label::TRAILER}));
++    ASSERT_EQ(msg.objects.size(), 3u);
++    EXPECT_EQ(msg.objects[0].classification[0].label, Label::CAR);
++    EXPECT_NEAR(msg.objects[0].kinematics.pose_with_covariance.pose.position.x, 10.0, 1e-6);
++    EXPECT_NEAR(msg.objects[0].existence_probability, 0.9, 1e-6);       // the higher score survived
++    EXPECT_EQ(msg.objects[1].classification[0].label, Label::TRUCK);    // CAR of 20.4 m2
++    EXPECT_EQ(msg.objects[2].classification[0].label, Label::TRAILER);  // CAR of 40 m2
++  }
++}
++
++TEST_F(TtNodeTest, AFailedCyclePublishesNothingSetsAnErrorDiagnosticAndTheNodeRecovers)
++{
++  start_node();
++  ASSERT_TRUE(wait_for_matches());
++  const auto warm = warm_up();
++  for (int i = 0; i < 3; ++i) {
++    send(300, i, 1.0 * i);
++    std::this_thread::sleep_for(80ms);
++  }
++  ASSERT_TRUE(wait_for([&] { return objects_.size() >= warm.objects + 3; }, 8s));
++
++  server_.ctl({{"predict", {{"status", 500}, {"detail", "inference failed: boom"}}}});
++  std::size_t before;
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    before = objects_.size();
++    levels_.clear();
++  }
++  for (int i = 3; i < 9; ++i) {
++    send(300, i, 1.0 * i);
++    std::this_thread::sleep_for(80ms);
++  }
++  ASSERT_TRUE(wait_for([&] {
++    return std::any_of(levels_.begin(), levels_.end(), [](const auto & l) { return l.first == 2; });
++  }, 5s)) << "no ERROR diagnostic";
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    EXPECT_EQ(objects_.size(), before) << "nothing is published for a failed cycle";
++    const auto error = std::find_if(levels_.begin(), levels_.end(), [](const auto & l) { return l.first == 2; });
++    EXPECT_FALSE(error->second.empty());
++  }
++
++  // the server is back: after the client's backoff (at most 2 s) the objects flow again, without a restart
++  server_.ctl({{"predict", json::object()}});
++  bool recovered = false;
++  for (int i = 9; i < 70 && !recovered; ++i) {
++    send(300, i, 1.0 * i);
++    std::this_thread::sleep_for(100ms);
++    std::lock_guard<std::mutex> lock(mutex_);
++    recovered = objects_.size() > before;
++  }
++  EXPECT_TRUE(recovered);
++}
++
++TEST_F(TtNodeTest, ParametersThatThisBackendCannotServeAreRefusedAtConstruction)
++{
++  EXPECT_THROW(std::make_shared<LidarCenterPointNode>(options("base", {"-p", "backend:=bogus"})), std::invalid_argument);
++  auto bad_timeout = tt_args();
++  bad_timeout.back() = "tt.request_timeout_ms:=0";
++  EXPECT_THROW(std::make_shared<LidarCenterPointNode>(options("base", bad_timeout)), std::invalid_argument);
++  EXPECT_THROW(std::make_shared<LidarCenterPointNode>(options("sigma", tt_args())), std::invalid_argument);
++  EXPECT_THROW(std::make_shared<LidarCenterPointNode>(options("tiny", tt_args())), std::invalid_argument)
++    << "the tiny directory with the base ml_package (downsample_factor 1)";
++  // the variant comes from the last directory of model_path, also with a trailing slash
++  auto slash = tt_args();
++  slash.push_back("-p");
++  slash.push_back("model_path:=" + (fs::path(root_) / "base").string() + "/");
++  EXPECT_NO_THROW(std::make_shared<LidarCenterPointNode>(options("base", slash)));
++}
++
++}  // namespace
++}  // namespace autoware::lidar_centerpoint::test

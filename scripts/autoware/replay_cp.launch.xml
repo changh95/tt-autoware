@@ -1,0 +1,32 @@
+<launch>
+  <!-- replay_cp.launch.xml - the standalone CenterPoint node of the Phase 3 replay (started by replay_cp_inside.sh).
+       USAGE (inside the Autoware container):
+         ros2 launch /ttaw_scripts/replay_cp.launch.xml common_param_path:=/ttaw_out/cp_common_param.yaml model_path:=/root/autoware_data/ml_models/lidar_centerpoint/base
+       Same namespace, node name, remaps and parameter files as in the logging simulator
+       (autoware_perception_launch/launch/object_recognition/detection/detector/lidar_dnn_detector.launch.xml), but the node runs as its own process
+       (use_pointcloud_container false: the node executable lib/autoware_lidar_centerpoint/autoware_lidar_centerpoint_node), so a replayed bag reaches it
+       unchanged and its outputs appear on the topics of the logging simulator:
+         in   /sensing/lidar/concatenated/pointcloud (PointCloud2, PointXYZIRC, base_link)      out  /perception/object_recognition/detection/centerpoint/objects
+         node /perception/object_recognition/detection/centerpoint/lidar_centerpoint            debug <node>/debug/{processing_time_ms,cyclic_time_ms,pipeline_latency_ms[,tt/...]}
+       The parameters come from the stock autoware_perception_config centerpoint_common.param.yaml (replay_cp_inside.sh copies it to common_param_path; for
+       the TT backend make_tt_cp_param.py adds backend: tt and the tt.* keys) and from <model_path>/ml_package.param.yaml (the package launch file loads both).
+       use_sim_time is set for every node of this launch: the bag player publishes /clock (ros2 bag play with its clock option). -->
+  <arg name="common_param_path" default="/ttaw_out/cp_common_param.yaml" description="centerpoint_common.param.yaml, stock or TT variant (written by replay_cp_inside.sh)"/>
+  <arg name="model_path" default="/root/autoware_data/ml_models/lidar_centerpoint/base" description="model directory: ml_package.param.yaml, detection_class_remapper.param.yaml (+ ONNX/engines for TensorRT)"/>
+  <arg name="node_name" default="lidar_centerpoint"/>
+  <arg name="input_pointcloud" default="/sensing/lidar/concatenated/pointcloud"/>
+  <arg name="output_objects" default="/perception/object_recognition/detection/centerpoint/objects"/>
+  <set_parameter name="use_sim_time" value="true"/>
+  <group>
+    <push-ros-namespace namespace="/perception/object_recognition/detection/centerpoint"/>
+    <include file="$(find-pkg-share autoware_lidar_centerpoint)/launch/lidar_centerpoint.launch.xml">
+      <arg name="input/pointcloud" value="$(var input_pointcloud)"/>
+      <arg name="output/objects" value="$(var output_objects)"/>
+      <arg name="node_name" value="$(var node_name)"/>
+      <arg name="model_path" value="$(var model_path)"/>
+      <arg name="common_param_path" value="$(var common_param_path)"/>
+      <arg name="use_pointcloud_container" value="false"/>
+      <arg name="build_only" value="false"/>
+    </include>
+  </group>
+</launch>

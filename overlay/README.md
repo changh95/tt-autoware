@@ -8,7 +8,8 @@ compares against and is never edited. The Phase 1 changes live here, in the repo
 | --- | --- | --- |
 | `src/<package>/` | new ROS 2 packages (`autoware_tt_client`) | `ttaw/<package>/` (below an imported repo on purpose: `overlay_check.py` resolves the package to that repo) |
 | `patches/0001-diffusion-planner-tt-backend.patch` | changes to `planning/autoware_diffusion_planner` (`TtInference`, the `tt` backend branch, tests, README) | applied with `git apply` at the pinned commit; written by `overlay_sync.sh export` |
+| `patches/0002-centerpoint-tt-backend.patch` | Phase 3: changes to `perception/autoware_lidar_centerpoint` (`TtDetector`, the `backend` selection in the node, tests, fake server) | applied with `git apply` next to 0001; written by `overlay_sync.sh export --module centerpoint` |
 
-Workflow, plain-command equivalents and the rules: `docs/phase1/README.md`; design: `docs/phase1/design.md` section 5.2.
+Workflow, plain-command equivalents and the rules: `docs/phase1/README.md`; design: `docs/phase1/design.md` section 5.2. The CenterPoint patch: `docs/phase3/centerpoint-backend.md`.
 `overlay/src` is the source of truth for new packages (edit here, then `overlay_sync.sh apply`); the planner patch is the source of truth
 for planner changes (edit in `aw_ws_tt`, then `overlay_sync.sh export`).

@@ -231,6 +231,7 @@ Long form for READMEs and papers: add the citation P. Xiao et al., "PandaSet: Ad
 ## 6. Phase 3 converter contract
 
 Scope: what the converter step must produce. No bag has been written yet (Phase 3 needs custom remap and TF code); nothing in this section was run end to end.
+**Update 2026-11-22 (Phase 3):** the converter now exists (`scripts/autoware/pandaset_to_bag.py`), bags were written and replayed, and the lidar bags were consumed by the real CenterPoint nodes; the sentence above is the state at Phase 0. This section stays as the contract the converter was built from; where the build found a statement wrong or settled an open item it is marked **[Phase 3]** inline (details and evidence: `docs/phase3/README.md`, sections 10 and 14).
 Source tags: **[measured]** = section 5.4, **[source]** = read at universe 9ceaccf (the checkout kept at `~/ttaw-phase0/tmp/universe-9ceaccf-shallow`), **[recon]** = earlier recon, **[inferred]** = reasoning, to be confirmed in Phase 3.
 
 ### 6.1 Why a converter is needed
@@ -270,22 +271,23 @@ Per-point `t` is available (absolute seconds) if deskewing is ever wanted; it is
 | --- | --- | --- | --- | --- |
 | `/nuscenes/CAM_FRONT/image`, `_FRONT_LEFT`, `_FRONT_RIGHT`, `_BACK`, `_BACK_LEFT`, `_BACK_RIGHT` | `sensor_msgs/msg/Image` | the camera frame (same name) | 2 Hz | 1920x1080, `bgr8` (node calls `cv_bridge::toCvShare(msg, "bgr8")`) [source] |
 | `/nuscenes/CAM_*/camera_info` | `sensor_msgs/msg/CameraInfo` | same | 2 Hz | `K` from `intrinsics.json` (`fx, fy, cx, cy`), `D = 0`, `plumb_bob`, 1920x1080 |
-| `/nuscenes/can_bus` | `autoware_localization_msgs/msg/KinematicState` | `world` | 2 Hz | pose (position + orientation w,x,y,z), twist linear and angular, accel linear; same stamp as the lidar frame [source: `extractCanBusFromKinematicState`] |
+| `/nuscenes/can_bus` | `autoware_localization_msgs/msg/KinematicState` | `world` | 2 Hz | pose (position + orientation w,x,y,z), twist linear and angular, accel linear; same stamp as the lidar frame [source: `extractCanBusFromKinematicState`]. **[Phase 3]** the node writes twist.linear to can_bus[7:10], twist.angular to [10:13] and accel.linear to [13:16], whereas BEVFormer's training layout is accel, rotation rate, velocity: a client that talks to the TT server must map the fields (`ego.accel` = can_bus[7:10], `ego.rotation_rate` = [10:13], `ego.velocity` = [13:16]) |
 
 - The node synchronises 6 images + can_bus with an ApproximateTime policy (queue 10, 7 inputs) [source].
 - TF it looks up [source]: static `base_link <- <camera_info frame_id>` at Time(0); static `base_link <- LIDAR_TOP` (waits 1 s); dynamic `world -> base_link` at `this->now()` (waits 0.5 s). Frames `world`, `base_link`, `LIDAR_TOP` are hard-coded. Output boxes come out in frame `LIDAR_TOP`.
-- Subsample images, camera_info and can_bus to 2 Hz (every 5th frame, 16 key frames per sequence): BEVFormer was trained on 2 Hz key frames [recon]. **Keep `/tf` and `/clock` at the full 10 Hz**: the node asks for `world -> base_link` at its own clock, so sparse TF would fail the lookup [inferred from the source, not run].
+- Subsample images, camera_info and can_bus to 2 Hz (every 5th frame, 16 key frames per sequence): BEVFormer was trained on 2 Hz key frames [recon]. **Keep `/tf` and `/clock` at the full 10 Hz**: the node asks for `world -> base_link` at its own clock, so sparse TF would fail the lookup [inferred from the source, not run]. **[Phase 3]** the converter's key frames are frames 1, 6, ..., 76 (not 0, 5, ...), because the camera stamp of frame 0 is 50 ms before the first TF; the node subscribes to the images only after ALL six `camera_info` (first message per camera, QoS depth 1) and the static `base_link <- LIDAR_TOP` have arrived, so `camera_info` should be published earlier than the first key frame; a lookup at the node's `now()` (the cloud arrives 50 ms after its stamp) fails immediately and needs the node's 0.5 s wait.
 - Camera slot mapping (geometric, inferred): `front -> CAM_FRONT`, `front_left -> CAM_FRONT_LEFT`, `front_right -> CAM_FRONT_RIGHT`, `left -> CAM_BACK_LEFT`, `right -> CAM_BACK_RIGHT`, `back -> CAM_BACK`. The measured optical-axis yaws (+92 and -88 deg for the side cameras versus nuScenes +-110 deg, a narrow 52 deg front lens versus the nuScenes front camera) differ from the nuScenes rig, so feed the REAL extrinsics through TF; the model reads them from there.
 - Static camera TF: `T_base_cam` = per-camera median over all 80 frames of `inverse(T_world_base[f]) * T_world_cam[f]` (optical frame is already OpenCV, so no extra optical rotation) [measured]; expect up to 0.35 m of noise in 090.
-- `LIDAR_TOP`: virtual, x right / y forward / z up. Choose its pose relative to `base_link` explicitly: the pose frame itself (`Rz(-90 deg)` from `base_link`, zero translation) is the natural default; the p150 package's convention is about 1.84 m above the road, and the right value is an open decision [recon, open].
+  **[Phase 3 correction]** this recipe is biased by the 50 ms offset between the camera stamp and the lidar stamp: the vehicle moves 0.55 m (seq 019, 11 m/s) and 0.82 m (seq 090, 16 m/s) in that time. The converter first interpolates the lidar pose to each camera stamp (lerp + slerp, frame 0 skipped) and then takes the median / SVD-projected median: the interpolated CAM_FRONT x is 0.855 m in both sequences (the same rig), the naive pairing gives 0.307 m (019) and 0.013 m (090).
+- `LIDAR_TOP`: virtual, x right / y forward / z up. Choose its pose relative to `base_link` explicitly: the pose frame itself (`Rz(-90 deg)` from `base_link`, zero translation) is the natural default; the p150 package's convention is about 1.84 m above the road, and the right value is an open decision [recon, open]. **[Phase 3]** the converter default is the pose frame itself (translation (0, 0, -M) in `base_link` for a base_link z offset M, rotation `Rz(-90 deg)`); `--lidar-top-xyz` overrides it (for example `0 0 1.84`); the TT BEVFormer package's own PandaSet sample puts the virtual `LIDAR_TOP` 1.84 m above the road, so the height is still an open decision.
 - Expectations: 22 of 63 published boxes matched the 78 annotations on 019 frame 40 in the p150 card, so judge TT versus TensorRT agreement on identical input, not accuracy against PandaSet labels [recon].
 
 ### 6.5 Open items for Phase 3
 
 1. `base_link` height (0 versus -0.29 m) and `LIDAR_TOP` pose; confirm by running both models on the converted frames.
 2. CenterPoint input sensors (`d = 0` only versus both) against the p150 card's frame 40 result.
-3. Whether the loop-play of a 7.9 s bag works, or whether the converter should stitch repeats with continuing time and pose.
-4. rosbags typestore for `KinematicState`, and whether the Autoware container opens a bag with those types.
+3. Whether the loop-play of a 7.9 s bag works, or whether the converter should stitch repeats with continuing time and pose. **[Phase 3, partly resolved]** `ros2 bag play -l` (26 s, 3 seams) keeps TF working (258 of 258 lookups, including the first 3 clouds after every seam) but `/clock` and the cloud stamps jump back at every seam, so the first frame of each loop sees a backwards stamp (the TT node sends `reset=true` then); comparisons stay single-pass; no stitching was implemented.
+4. rosbags typestore for `KinematicState`, and whether the Autoware container opens a bag with those types. **[Phase 3, resolved]** registered in the typestore from the `autoware_msgs` definition; rosbags writer version 8 (version 9 is unreadable by Humble); `ros2 bag info` / `play` and a subscriber in the `--no-gpu` container read all bags, the custom type included.
 5. Annotations (`cuboids`, `semseg`) are not needed for the TT-versus-TensorRT comparison; decide whether to convert cuboids to `DetectedObjects` for a ground-truth overlay (read them statically, never unpickle).
 
 ## 7. Re-verify everything
@@ -306,7 +308,7 @@ python3 -I scripts/data/pandaset_inspect.py --root "$TTAW_DATA/pandaset" --seq 0
 - Integrity: the zip sha256 is not independently recomputed (by design); CRC32 plus the pinned revision are the checks.
 - Pickle residual risk as in 5.5; keep unpickling out of the main environment.
 - The 0.29 m pose-frame offset and the camera slot mapping come from static analysis; confirm in Phase 3.
-- Not run: the converter, pandaset2bag, any ROS 2 playback of these data, TensorRT engine builds on the sample data.
+- Not run (state at Phase 0): the converter, pandaset2bag, any ROS 2 playback of these data, TensorRT engine builds on the sample data. **[Phase 3]** the converter was written and run, the bags were played back in the Autoware container and consumed by the TensorRT and TT CenterPoint nodes (`docs/phase3/README.md`); the camera bags were played back to a subscriber only; the PandaSet engine builds stay not run.
 
 ## Appendix A. ML model path mapping and what the Phase 0 exit criterion needs
 

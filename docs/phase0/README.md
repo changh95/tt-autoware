@@ -26,7 +26,7 @@ plugin at all (so the `IPluginV3` question in the plan only matters for later mo
 and MultiScaleDeformableAttention, also work on sm_120).
 
 Phase 0 data item: the Autoware sample maps, the sample rosbag, the five ML bundles and two PandaSet sequences (019, 090) are in
-place and verified. Converting PandaSet to a ROS 2 bag is the Phase 3 converter (contract in `data.md` part 6), not done here.
+place and verified. Converting PandaSet to a ROS 2 bag is the Phase 3 converter (contract in `data.md` part 6), not done here. (Done in Phase 3: `docs/phase3/README.md`, `scripts/autoware/pandaset_to_bag.py`.)
 
 ## Numbers to compare against (Machine 1, single runs, host load low)
 

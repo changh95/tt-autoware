@@ -32,8 +32,9 @@ Machine 1의 목표는 "모듈 하나를 TT로 바꿔도 Autoware가 똑같이 �
 - [x] Autoware 버전을 포팅 패키지들이 기준으로 삼은 autoware_universe 커밋(`9ceaccf`)에 맞춘다. 전처리·후처리가 이 커밋 기준으로 포팅되어 있다.
 - [x] tt-metal을 패키지들이 쓰는 커밋(`44d6650`)과 각 모델의 `patches/`로 고정하고, `tt` / `tt-model` CLI를 설치한다. (이미지에 내장된 44d6650과 패치 2개로 고정했다. 호스트 빌드는 하지 않았다.)
 - [x] Autoware를 CUDA 포함으로 빌드한다. TensorRT 기준선용이다. (사전 빌드된 CUDA 이미지 + 55개 패키지 오버레이)
-- [ ] 데이터 준비: Autoware 샘플 맵(Planning simulator용), Autoware 샘플 rosbag, PandaSet 일부를 ROS 2 bag으로 변환(카메라 6대 + LiDAR, CC BY 4.0).
+- [x] 데이터 준비: Autoware 샘플 맵(Planning simulator용), Autoware 샘플 rosbag, PandaSet 일부를 ROS 2 bag으로 변환(카메라 6대 + LiDAR, CC BY 4.0).
   - 진행: 샘플 맵·rosbag·ML 모델 5종과 PandaSet 2개 시퀀스(019, 090) 원본 추출·검증은 끝났다. ROS 2 bag 변환은 Phase 3의 변환기 작업으로 넘긴다(계약은 `docs/phase0/data.md` 6장).
+  - 갱신(Phase 3, 2026-11-22): 변환기(`scripts/autoware/pandaset_to_bag.py`)를 만들어 두 시퀀스를 라이다 트랙(`pandaset_019`, `pandaset_090`, 각 80프레임)과 카메라 트랙(`pandaset_*_camera`, 6대 x 16 키프레임)으로 변환했다. 라이다 bag은 TensorRT와 TT CenterPoint 노드가 실제로 소비했고, 카메라 bag은 구독자 수준(메시지 수, 주기, TF, 이미지 픽셀)까지만 확인했다(어떤 노드도 아직 소비하지 않았다). 근거는 `docs/phase3/README.md` 10절과 14절.
 
 종료 조건: 5090에서 기본 TensorRT 구성으로 두 시뮬레이터가 돌고, p150a에서 Diffusion Planner와 CenterPoint 서버가 각각 샘플 요청에 응답한다.
 
@@ -73,12 +74,32 @@ Machine 1의 목표는 "모듈 하나를 TT로 바꿔도 Autoware가 똑같이 �
 ### Phase 3. Perception 모듈 단위 검증 (Logging simulator, 하이브리드)
 
 - [ ] 검증 대상 모듈 하나만 TT로, 나머지는 TensorRT로 돌린다.
+  - 상태: CenterPoint는 했다. 로깅 시뮬레이터에서 CenterPoint 노드만 `backend: tt`로 바꾸고 GPU를 가린 컨테이너에서 돌렸고, 같은 두 인자(`occupancy_grid_map_method:=laserscan_based`, `use_traffic_light_recognition:=false`)로 TensorRT 기준선도 다시 돌렸다. 이 두 인자 때문에 이 스택에는 GPU가 필요한 다른 모듈이 없어서 "나머지는 TensorRT"가 아니라 "나머지도 GPU 없이"로 돈다. 카메라·퓨전과 YOLOX는 아직이다.
 - [ ] 순서: CenterPoint(Autoware 기존 파라미터 `lidar_detection_model`로 base/tiny 전환) → 카메라·퓨전 3D 검출(BEVFormer 등, PandaSet bag) → YOLOX.
+  - 상태: 1번 CenterPoint는 끝났다(아래). 2번 BEVFormer: TT 패키지는 받아서 검증했지만(`changh95/bevformer-p150@ebb837a`) **TensorRT 기준선을 구할 수 없다**(Autoware의 `bevformer_small.onnx` 링크가 죽었고 어디에도 없다 — recon 보고, 독립 재검증 안 함). 노드의 `tt` 백엔드도 아직 없다. 3번 YOLOX: **TT 패키지가 있다**(`changh95/yolox-p150@c8ee921`, Autoware 기본 모델 YOLOX-s+ seg16 그대로이고 가중치 ONNX가 로컬 것과 바이트 단위로 같다 — recon 보고, 독립 재검증 안 함). 노드 백엔드는 아직 없다. 정찰 결과는 YOLOX를 먼저 하는 편이 싸다(이미지만 필요하고 TensorRT 기준선이 로컬에 있다). 계획과 블로커는 `docs/phase3/README.md` 14절.
 - [ ] 모듈마다 같은 bag에서 TensorRT 출력과 객체 매칭률을 비교하고, 토픽·메시지 형식이 동일한지, 주기가 유지되는지 확인한다.
-- [ ] CenterPoint base는 호스트 전처리·후처리 때문에 Python 호출 기준 약 173ms라, tiny로 갈지 호스트 최적화를 할지 이 단계에서 정한다.
-- [ ] localization을 돌리지 않으므로, bag에 기록된 pose를 Autoware 자차 위치로 쓰는 방법을 확정한다.
+  - 결과(CenterPoint만, 2026-11-21 칩 창 p3_w1): 입력 3개(샘플 bag, PandaSet 019, 090)를 TensorRT 2회와 TT base 1회로, 두 입력(샘플 bag, 019)을 tiny로, 그리고 로깅 시뮬레이터 통합 실행(TensorRT 2회, TT 1회)을 같은 bag으로 돌려 비교했다. 점수 0.5 이상, 같은 클래스, BEV 중심 거리 0.5m 이내(모델 카드의 매칭 규칙. 도구는 매칭을 양쪽 전체 목록에서 하고, 0.5 이상인지는 객체마다 자기 점수로 센다)에서 TT 대 TensorRT의 재현율/정밀도는 샘플 bag 0.9940/0.9931, PandaSet 019 0.9969/0.9958, 090 0.9982/0.9979, 통합 실행 0.9957/0.9948이고, TensorRT끼리(노이즈 하한)는 0.9974/0.9974, 0.9965/0.9962, 0.9990/0.9987, 0.9940/0.9944다. PandaSet과 통합 실행에서는 TT가 노이즈 안이고, 샘플 bag에서만 TT가 노이즈보다 0.003~0.004 낮다(tiny는 0.006). 그 차이는 TRUCK·BUS·TRAILER 클래스 경계에 몰려 있고 원인은 가리지 못했다. 위 수치는 전체 목록 매칭이다. 기준 문구를 문자 그대로 읽어 점수 0.5 이상인 객체끼리만 매칭하면(엄격한 해석) 수치가 모두 낮아지고, TT 대 TensorRT 재현율/정밀도는 샘플 bag 0.9650/0.9741, 019 0.9855/0.9894, 090 0.9856/0.9915, 통합 실행 0.9573/0.9627, TensorRT끼리는 0.9898/0.9902, 0.9888/0.9889, 0.9933/0.9925, 0.9689/0.9664다. 그러면 샘플 bag base의 재현율이 노이즈보다 0.0248 낮아 c4(노이즈 대비 0.02 이내)가 실패한다(019 -0.0033, 090 -0.0077, 통합 -0.0116, 샘플 bag tiny -0.0199, 019 tiny -0.0060은 허용 안). 객체 일치(c)가 모든 셀에서 통과한다는 말은 전체 목록 매칭에서만 맞고, 어느 해석이 사전 등록의 뜻인지는 문서에 적혀 있지 않다. 종료 조건 판정은 어느 해석이든 같다(주기 기준 a에서 실패). 토픽·메시지 형식(타입, frame_id, QoS, 채워진 필드, `orientation_availability`)은 모든 셀에서 같다(진단 WARN의 문구만 다르다). 주기는 평균이 유지되고(TT 10.17~10.20Hz, TensorRT 10.17~10.22Hz) 클라이언트 실패(타임아웃, Down, ERROR 진단)는 0건이다. 하지만 사전 등록한 기준 중 출력 주기 p99(a1)가 샘플 bag(TT 128.2ms, 기준 120ms)과 통합 실행(131.9ms, 기준 130ms, TensorRT 122ms)에서, 누락 프레임(a3)이 샘플 bag(시작 구간의 1프레임)에서 실패한다. 샘플 bag은 입력 자체가 p99 131.8ms라 TensorRT도 같은 기준을 못 넘는다(132.1ms).
+  - 미검증: 정답 라벨 대비 정확도, TT 반복(셀당 1회), 부하 중 지연, 서버 장애 상황, 통합 실행의 tiny.
+- [x] CenterPoint base는 호스트 전처리·후처리 때문에 Python 호출 기준 약 173ms라, tiny로 갈지 호스트 최적화를 할지 이 단계에서 정한다.
+  - 결정(2026-11-22, 사용자가 뒤집을 수 있다): base를 기본으로 두고, tiny는 `lidar_detection_model:=centerpoint/centerpoint_tiny`로 고를 수 있게 둔다(서버를 다시 띄워야 하고 웜 12.8초). 호스트 최적화는 지금 하지 않는다.
+  - 근거: 173ms는 모델 카드 초판 값이었고(위 "Phase 0 정찰 결과"), 이 머신에서 샘플 bag(점 21만 개)의 노드 콜백은 p50 75.8ms, p99 81.6ms, 최대 82.4ms로 100ms 주기 안이다. tiny는 7~16ms 빠를 뿐이고(디바이스·후처리 몫), 요청 디코딩 23.4ms는 같다. 서버 총 63.9ms 중 호스트 쪽(디코딩 23.4, 전처리 22.4, 후처리 2.3)이 75%다. tiny는 base와 재현율 0.85로만 일치하는 다른 모델이다(TensorRT도 똑같다). 노드 쪽 범위 자르기는 바이트를 최대 12%만 줄이고, 서버의 raw 옥텟 경로는 서버 소유자의 결정이다. 스트림 요청 방식으로 바이트는 이미 사전 누적 요청의 37.5%다. 호스트 CPU를 서버 네 개가 나눠 쓰는 Phase 6에서 다시 본다.
+- [x] localization을 돌리지 않으므로, bag에 기록된 pose를 Autoware 자차 위치로 쓰는 방법을 확정한다.
+  - 결정: 변환기가 bag에 `/tf` `world→base_link`(라이다 스탬프마다 10Hz, 회전 `q_wl⊗Rz(+90°)`, z 오프셋 기본 0)와 정적 `map→world` 항등을 넣고, 클라우드는 스탬프보다 50ms 늦게 저장한다(TF 경합 방지). PandaSet에서는 localization을 돌리지 않는다. 샘플 bag은 반대로 localization(GNSS 초기화, NDT, EKF)을 켠 스택에서 `/tf`를 녹화해 쓴다(앞 3.08초는 `map→base_link`가 없어 두 백엔드 모두 검출이 없다).
+  - 검증: 변환기 호스트 검사(점 850만 개를 bag의 TF로 월드로 되돌려 원본과 1.05e-5m 이내)와 리뷰어의 독립 재유도, 그리고 실제 노드가 두 시퀀스에서 클라우드 80개마다 검출 리스트 80개를 낸 것(TensorRT와 TT 모두).
+  - 미확정: 카메라 트랙의 can_bus와 `LIDAR_TOP` 높이, z 오프셋(0 대 -0.29m, `_z029` bag은 있으나 돌리지 않았다), 두 번째 라이다(`_d01`), bag 반복 재생(TF는 유지되지만 반복마다 첫 프레임이 시간 역행을 본다), pose의 정확도.
 
 종료 조건: 모듈별 TT 대 TensorRT 비교표가 있고, 각 모듈이 GPU 없이 동작한다.
+
+결과(2026-11-21, 칩 창 p3_w1 14:37Z~15:01Z): CenterPoint 모듈만 했고, 사전 등록한 기준으로는 **미충족**이다. 서버 호출(계약 확인 18/18과 실제 노드 12/12, base와 tiny), 형식 동일성, GPU 가림(TT 6회 모두, 케이스 A)은 모든 셀에서 통과했고, 객체 일치(재현율·정밀도 0.95 이상, 점수 오차 p95 0.05 이하, TensorRT 노이즈 대비 0.02 이내)는 도구가 구현한 전체 목록 매칭에서 모든 셀에서 통과했지만 점수 0.5 이상끼리만 매칭하는 엄격한 해석에서는 샘플 bag base의 c4가 실패한다(재현율 -0.0248, 위 항목). 출력 주기는 두 셀에서 실패했다(위 항목). PLAN이 쓴 종료 조건 문구("모듈별 TT 대 TensorRT 비교표가 있고, 각 모듈이 GPU 없이 동작한다")는 CenterPoint에 대해서는 충족하지만, 카메라·퓨전과 YOLOX가 아직이라 Phase 3 전체로는 충족하지 않는다. 지연: 노드 콜백 p50 75.8ms(샘플 bag, 점 21만 개), PandaSet 45~47ms(TensorRT 3.5ms), 서버 왕복 p99 77.5ms·최대 79.1ms(데드라인 150ms, 통합 실행에서도 최대 87.8ms). 통합 실행에서 CenterPoint 출력은 TensorRT보다 약 88~94ms 늦고(트래커 입력은 약 60ms), 이 값은 어떤 기준에도 들어 있지 않다. 한 머신, 한 번의 창(24분), TT 1회·TensorRT 2회 반복이고 노이즈 하한은 셀당 한 쌍이라 통계가 아니다. 종료 때 생긴 일: 통합 실행에서 TT 실행의 `pointcloud_container`(TT CenterPoint 컴포넌트가 들어 있는 컨테이너)가 ctrl-c 뒤 종료 코드 -11로 죽었다(TensorRT 두 실행은 정상 종료, `motion_planning_container`는 세 실행 모두 죽는 스톡 종료 충돌). 하네스는 종료 전에 찍은 스냅샷으로 세어서 이를 놓쳤고 처음 문서도 "죽은 프로세스 0"이라고 적었다. 칩 없이(가짜 서버, 전체 스택 132회와 노드 단독 60회) 조사한 결과 **우리 노드·클라이언트의 결함이 아니다**. 종료 때 rmw 라이브러리(Cyclone DDS)를 언로드하는 스톡 종료 경합이고 TT 스택이 더 자주 드러낸다(새 전체 스택 실행에서 TT 5/20이 죽고 TensorRT는 0/20, 단측 Fisher p 0.024. TT 노드만 따로 돌리면 0/60). 코드는 바꾸지 않았다. 더 자주 드러나는 이유는 시간 측정에서 추정한 것이지 추적한 원인이 아니고, 실제 칩 서버로는 재현하지 않았다. 따라서 이 컨테이너의 종료 코드를 TT 결과로 읽지 않는다(`docs/phase3/README.md` 8절). 서버가 막 떠서 첫 요청이 느린 경우(계약 확인에서 클라이언트 측정 168.1ms)는 노드가 겪지 않았고(계약 확인이 먼저 흡수했다) 150ms 데드라인을 넘길 것으로 추정하므로 launch에 워밍업 요청이 필요하다. 하지 않은 것: 부하 중 데드라인 규칙, 서버 장애 훈련, 통합 실행의 tiny, `_d01`·`_z029` bag, 정답 라벨 대비 정확도. 근거와 한계는 `docs/phase3/README.md`.
+
+사용자 결정이 필요한 것 (Phase 3):
+
+- 객체 일치 기준(c)을 어느 매칭으로 볼지. 도구가 구현한 전체 목록 매칭에서는 모든 셀에서 통과하고, 점수 0.5 이상끼리만 매칭하는 엄격한 해석에서는 샘플 bag base의 c4가 실패한다(재현율이 노이즈보다 0.0248 낮다). 종료 판정은 어느 쪽이든 미충족이다.
+- 출력 주기 기준(a1)을 어떻게 볼지. 샘플 bag에서는 입력 자체가 못 넘는 기준이다(입력 p99 131.8ms). CenterPoint를 PLAN의 문구대로 인정할지, 입력 대비로 다시 읽을지(사후 규칙이다), 꼬리를 줄이는 작업(노드 쪽 범위 자르기는 최대 12%, 서버의 raw 옥텟 경로, tiny)을 할지.
+- BEVFormer의 TensorRT 기준선: (1) fp32 CPU 레퍼런스와 비교(TensorRT와 비교는 아니다), (2) 공식 체크포인트에서 ONNX를 다시 만든다(며칠, 위험이 크다), (3) BEVDet 또는 StreamPETR을 진짜 TensorRT 대 TT 쌍으로 쓴다.
+- 서버 워밍업 요청(`ttserve.sh smoke ... -n 1`)을 모든 launch 레시피에 넣는 것.
+- GPU 없는 로깅 시뮬레이터에서 점유 격자를 `laserscan_based`로 바꾸고 신호등 인식을 끄는 것을 받아들일지.
+- Diffusion Planner 서버와 RViz 세션을 다시 띄운다(칩 창 동안 내려 둔 상태다).
 
 ### Phase 4. 패키징 (`autoware_tt`)
 
@@ -162,7 +183,7 @@ QB2에서는 새로 만드는 것 없이, Machine 1의 컨테이너와 launch �
 - [ ] 전시 날짜와 장소. 정해지면 Phase별 일정을 역산한다.
 - [ ] TIER IV 데이터 요청 범위: 센서 구성(LiDAR 종류, 카메라 수와 배치), bag 길이, 전시 화면 사용 허락.
 - [ ] 노드와 모델의 연결 방식: HTTP 서버 호출 또는 프로세스 내 Python/C++ API. Diffusion Planner 기준 HTTP 서빙은 약 37ms, Python 호출은 약 27ms라 약 10ms 차이가 난다. (Phase 1은 HTTP로 구현했다. 노드가 보내는 1.75MB 비압축 요청에서는 서버 총 37.2ms, 그중 디코딩 13.5ms였다. 아래 "Phase 1 실행 결과" 참고.)
-- [ ] 칩 1에 올릴 카메라·퓨전 모델 선택.
+- [ ] 칩 1에 올릴 카메라·퓨전 모델 선택. (BEVFormer는 TensorRT 기준선을 구할 수 없어서 BEVDet·StreamPETR도 후보다. `docs/phase3/README.md` 14절.)
 - [ ] `autoware_tt` 오버레이 패키지의 공개 여부와 Autoware 업스트림 기여 여부.
 - [ ] 학습 데이터 라이선스에 대한 법무 검토 결과.
 

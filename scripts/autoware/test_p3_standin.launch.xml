@@ -1,0 +1,7 @@
+<launch>
+  <!-- test_p3_standin.launch.xml - launches test_p3_standin_node.py with the node name, namespace and parameter file of the real CenterPoint node
+       (plumbing test only: the launch option of replay_cp.sh with this file). Same arguments as replay_cp.launch.xml. -->
+  <arg name="common_param_path" default="/ttaw_out/cp_common_param.yaml"/>
+  <arg name="model_path" default="/root/autoware_data/ml_models/lidar_centerpoint/base"/>
+  <executable cmd="python3 /ttaw_scripts/test_p3_standin_node.py --ros-args -r __ns:=/perception/object_recognition/detection/centerpoint -r __node:=lidar_centerpoint --params-file $(var common_param_path) -p model_path:=$(var model_path) -p use_sim_time:=true" output="screen"/>
+</launch>

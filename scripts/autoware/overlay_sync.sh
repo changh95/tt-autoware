@@ -1,31 +1,35 @@
 #!/usr/bin/env bash
 # overlay_sync.sh - the Phase 1 staging workspace: seed it, apply the tracked overlay, build it, export the planner patch.
 #
-# Phase 1 (docs/phase1/design.md 5.2) changes autoware_diffusion_planner (a patch) and adds autoware_tt_client (a new package). Neither may touch
+# Phase 1 (docs/phase1/design.md 5.2) changes autoware_diffusion_planner (a patch) and adds autoware_tt_client (a new package); Phase 3 adds a second
+# patch for autoware_lidar_centerpoint (module "centerpoint", docs/phase3/centerpoint-backend.md). None of them may touch
 # the TensorRT baseline workspace $TTAW_HOME/aw_ws (Phase 2 compares against it, and build_overlay.sh --promote-to would refuse to promote into
 # it anyway). They live in the staging workspace $TTAW_HOME/aw_ws_tt, which is NEVER promoted. The repository tracks only
 #   overlay/src/<package>/        new packages (autoware_tt_client)            -> copied below universe/autoware_universe/ttaw/ in the staging src
 #   overlay/patches/0001-diffusion-planner-tt-backend.patch   changes to the planner package, `git apply`-able at the pinned commit
+#   overlay/patches/0002-centerpoint-tt-backend.patch         changes to the CenterPoint package (Phase 3), independent of 0001
 #
 # USAGE
 #   scripts/autoware/overlay_sync.sh [--ws DIR] [--baseline-ws DIR] [--overlay DIR] COMMAND [args]
 #     init      copy <baseline-ws>/src to <ws>/src (cp -a, keeps .git and refs/ttaw/underlay, no network) and check: planner worktree clean,
 #               repo at the pin. Refuses without enough free disk (2 x the baseline's src+build+install+log, measured). Creates the marker
 #               <ws>/.ttaw-no-promote. Does nothing when <ws>/src already exists. Only READS the baseline workspace (no git command runs there).
-#     apply     git apply the tracked patch inside <ws>/src/universe/autoware_universe (a patch that is already applied is detected and left
+#     apply     git apply every tracked patch inside <ws>/src/universe/autoware_universe (a patch that is already applied is detected and left
 #               alone; one that does not apply cleanly stops the script) and sync every overlay/src/<package> to .../ttaw/<package> (rsync
 #               --delete: overlay/src is the source of truth for new packages). Writes <ws>/overlay_patch.sha256 (provenance, see below).
 #     build [args]   build_overlay.sh --ws <ws> --pin autoware_diffusion_planner --pin autoware_lidar_centerpoint [--pin autoware_tt_client when
 #               the package is in the staging src] [args]; all three pins are needed once the client exists: build_overlay.sh replaces its default
 #               pin list as a whole and selects the client only when pinned. Typical args: --tests autoware_diffusion_planner, --workers N --jobs N,
 #               --no-rosdep. --ws and --promote-to are refused. Refreshes overlay_patch.sha256 first. Heavy: nice -n 10 inside build_overlay.sh.
-#     export [--out FILE]   write the tracked patch from the planner worktree (default overlay/patches/0001-diffusion-planner-tt-backend.patch).
-#               Allowed paths: planning/autoware_diffusion_planner/{src,include,test,schema/*.json,CMakeLists.txt,package.xml,README.md} (production
+#     export [--module planner|centerpoint] [--out FILE]   write the tracked patch of one module from its worktree (default module planner:
+#               overlay/patches/0001-diffusion-planner-tt-backend.patch; centerpoint: overlay/patches/0002-centerpoint-tt-backend.patch).
+#               Allowed paths: planning/autoware_diffusion_planner/{src,include,test,schema/*.json,CMakeLists.txt,package.xml,README.md} and
+#               perception/autoware_lidar_centerpoint/{src,include,lib,test,schema/*.json,CMakeLists.txt,package.xml,README.md} (production
 #               code, tests, docs); it FAILS when anything else is modified in the repo (other than the synced packages below ttaw/) or when
 #               a synced package differs from overlay/src. Two routes must agree, else it fails: git diff --numstat against the pin (new files
 #               made visible with git add -N in a throwaway index) and git apply --numstat of the written patch; the -w (ignore whitespace)
 #               numbers are printed next to the raw ones. Also checks that the patch applies to the pristine pinned tree and reverts cleanly.
-#     revert    undo `apply`: reverse-apply the tracked patch, remove the synced packages (sources AND their install/ and build/ directories,
+#     revert    undo `apply`: reverse-apply the tracked patches, remove the synced packages (sources AND their install/ and build/ directories,
 #               which would otherwise be reported as stale packages) and overlay_patch.sha256. Never discards other edits (fails when the
 #               worktree is not exactly "pin + tracked patch"). Run `export` first to keep planner edits. Not while a build or simulator uses the ws.
 #     status    print what is applied (read-only).
@@ -43,7 +47,7 @@
 #           rsync -a --delete <repo>/overlay/src/autoware_tt_client/ .../autoware_universe/ttaw/autoware_tt_client/
 #   build   scripts/autoware/build_overlay.sh --ws $TTAW_HOME/aw_ws_tt --pin autoware_diffusion_planner --pin autoware_lidar_centerpoint --pin autoware_tt_client
 #   export  cd .../autoware_universe && git diff HEAD -- planning/autoware_diffusion_planner > <repo>/overlay/patches/0001-....patch
-#           (new files first made visible with git add -N)
+#           (new files first made visible with git add -N); the same with perception/autoware_lidar_centerpoint and 0002-... for --module centerpoint
 #   revert  git apply -R <patch>; rm -rf .../autoware_universe/ttaw $TTAW_HOME/aw_ws_tt/{install,build}/autoware_tt_client
 set -euo pipefail
 
@@ -55,10 +59,19 @@ BASE_WS="$TTAW_HOME/aw_ws"
 WS="$TTAW_HOME/aw_ws_tt"
 OVERLAY="$TTAW_REPO/overlay"
 UNI_REL=universe/autoware_universe
-PKG_REL=planning/autoware_diffusion_planner
 SYNC_REL=ttaw                                   # below the universe checkout: keeps OC repo_of() working (design 5.2 item 2)
-PATCH_NAME=0001-diffusion-planner-tt-backend.patch
-ALLOWED_RE="^$PKG_REL/(src/|include/|test/|schema/[^/]+[.]json\$|CMakeLists[.]txt\$|package[.]xml\$|README[.]md\$)"
+# The patched packages. PKG_REL / PATCH_NAME / PATCH always name the SELECTED module (select_module, default planner); the commands that
+# act on every module loop over MODULES (planner first: sim_common.sh reads the first patch line of the stamp).
+MODULES="planner centerpoint"
+module_pkg()     { case "$1" in planner) echo planning/autoware_diffusion_planner ;; centerpoint) echo perception/autoware_lidar_centerpoint ;; *) return 1 ;; esac; }
+module_patch()   { case "$1" in planner) echo 0001-diffusion-planner-tt-backend.patch ;; centerpoint) echo 0002-centerpoint-tt-backend.patch ;; *) return 1 ;; esac; }
+module_allowed() {   # the paths `export` accepts below a module's package (production code, tests, docs); lib/ holds the CenterPoint sources
+  local pkg; pkg="$(module_pkg "$1")" || return 1
+  case "$1" in
+    planner)     echo "^$pkg/(src/|include/|test/|schema/[^/]+[.]json\$|CMakeLists[.]txt\$|package[.]xml\$|README[.]md\$)" ;;
+    centerpoint) echo "^$pkg/(src/|include/|lib/|test/|schema/[^/]+[.]json\$|CMakeLists[.]txt\$|package[.]xml\$|README[.]md\$)" ;;
+  esac
+}
 
 die() { echo "overlay_sync.sh: $*" >&2; exit 1; }
 log() { echo "[overlay_sync] $*"; }
@@ -83,7 +96,9 @@ WS="$(abspath "$WS")"; BASE_WS="$(abspath "$BASE_WS")"; OVERLAY="$(abspath "$OVE
 [ "$WS" != "$BASE_WS" ] || die "--ws is the baseline workspace $BASE_WS: refusing (the staging workspace must be a different directory)"
 [ "$WS" != "$(abspath "$TTAW_HOME/aw_ws")" ] || die "--ws is $TTAW_HOME/aw_ws, the TensorRT baseline workspace: refusing"
 UNI="$WS/src/$UNI_REL"
-PATCH="$OVERLAY/patches/$PATCH_NAME"
+select_module() { MOD="$1"; PKG_REL="$(module_pkg "$1")" || die "unknown module '$1' (planner, centerpoint)"; PATCH_NAME="$(module_patch "$1")"; PATCH="$OVERLAY/patches/$PATCH_NAME"; }
+select_module planner
+ALLOWED_RE="$(for m in $MODULES; do module_allowed "$m"; done | paste -sd'|' -)"
 STAMP="$WS/overlay_patch.sha256"
 
 need_ws() { [ -d "$UNI/.git" ] || die "$UNI is not a git checkout: run '$0 init' first"; [ -d "$UNI/$PKG_REL" ] || die "$UNI/$PKG_REL missing"; }
@@ -108,18 +123,22 @@ outside_changes() {
 }
 
 write_stamp() {
-  local tmp="$STAMP.tmp" d same="differs from"
+  local tmp="$STAMP.tmp" d m same
   {
     echo "# written by overlay_sync.sh $(date -u +%FT%TZ)"
-    if [ ! -f "$PATCH" ]; then
-      echo "# no tracked patch in $OVERLAY/patches"
-    elif g apply --check -R "$PATCH" 2>/dev/null; then       # listed only when it is applied
-      make_diff "$tmp.diff"; if cmp -s "$tmp.diff" "$PATCH"; then same="equals"; fi; rm -f "$tmp.diff"
-      echo "# planner worktree $same the tracked patch"
-      (cd "$(dirname "$PATCH")" && sha256sum "$(basename "$PATCH")")
-    else
-      echo "# the tracked patch is NOT applied to the planner"
-    fi
+    for m in $MODULES; do
+      select_module "$m"; same="differs from"
+      if [ ! -f "$PATCH" ]; then
+        echo "# no tracked patch $PATCH_NAME in $OVERLAY/patches"
+      elif g apply --check -R "$PATCH" 2>/dev/null; then       # listed only when it is applied
+        make_diff "$tmp.diff"; if cmp -s "$tmp.diff" "$PATCH"; then same="equals"; fi; rm -f "$tmp.diff"
+        echo "# $m worktree $same the tracked patch"
+        (cd "$(dirname "$PATCH")" && sha256sum "$(basename "$PATCH")")
+      else
+        echo "# the tracked patch $PATCH_NAME is NOT applied to the $m"
+      fi
+    done
+    select_module planner
     for d in $(overlay_pkgs); do
       [ -d "$UNI/$SYNC_REL/$d" ] && echo "$(tree_sha "$UNI/$SYNC_REL/$d")  $d (tree)"
     done
@@ -128,18 +147,25 @@ write_stamp() {
 }
 
 show_state() {
-  local head pin d n
+  local head pin d n m
   head="$(g rev-parse HEAD)"
   pin="$(awk '/^  universe\/autoware_universe:/{f=1} f&&/version:/{print $2; exit}' "$SCRIPT_DIR/phase0.repos")"
   log "$UNI HEAD $head ($([ "$head" = "$pin" ] && echo "= the pin" || echo "NOT the pin $pin"))"
-  n="$(g status --porcelain -uall -- "$PKG_REL" | wc -l)"
-  log "planner worktree ($PKG_REL): $([ "$n" = 0 ] && echo clean || echo "$n changed/new path(s)")"
+  for m in $MODULES; do
+    select_module "$m"
+    n="$(g status --porcelain -uall -- "$PKG_REL" | wc -l)"
+    log "$m worktree ($PKG_REL): $([ "$n" = 0 ] && echo clean || echo "$n changed/new path(s)")"
+  done
   for d in $(overlay_pkgs); do
     if [ -d "$UNI/$SYNC_REL/$d" ]; then
-      log "package $d: $(diff -rq "$OVERLAY/src/$d" "$UNI/$SYNC_REL/$d" >/dev/null 2>&1 && echo "synced, equals overlay/src" || echo "present but DIFFERS from overlay/src")"
+      log "package $d: $(diff -rq -x __pycache__ "$OVERLAY/src/$d" "$UNI/$SYNC_REL/$d" >/dev/null 2>&1 && echo "synced, equals overlay/src" || echo "present but DIFFERS from overlay/src")"
     else log "package $d: not applied"; fi
   done
-  [ -f "$PATCH" ] && log "tracked patch: $PATCH (sha256 $(sha256sum "$PATCH" | cut -c1-12))" || log "tracked patch: none ($PATCH)"
+  for m in $MODULES; do
+    select_module "$m"
+    [ -f "$PATCH" ] && log "tracked patch: $PATCH (sha256 $(sha256sum "$PATCH" | cut -c1-12))" || log "tracked patch: none ($PATCH)"
+  done
+  select_module planner
   [ -f "$STAMP" ] && sed 's/^/[overlay_sync]   stamp: /' "$STAMP" || true
 }
 
@@ -175,18 +201,22 @@ cmd_init() {
 cmd_apply() {
   [ $# -eq 0 ] || die "apply takes no arguments"
   need_ws
-  local d
-  if [ -f "$PATCH" ]; then
-    if g apply --check -R "$PATCH" 2>/dev/null; then
-      log "patch already applied: $PATCH"
-    elif g apply --check "$PATCH"; then
-      g apply "$PATCH"; log "applied $PATCH"
+  local d m
+  for m in $MODULES; do
+    select_module "$m"
+    if [ -f "$PATCH" ]; then
+      if g apply --check -R "$PATCH" 2>/dev/null; then
+        log "patch already applied: $PATCH"
+      elif g apply --check "$PATCH"; then
+        g apply "$PATCH"; log "applied $PATCH"
+      else
+        die "$PATCH does not apply to $UNI (worktree diverged from the pin? 'export' keeps your edits, 'revert' removes the applied patch)"
+      fi
     else
-      die "$PATCH does not apply to $UNI (worktree diverged from the pin? 'export' keeps your edits, 'revert' removes the applied patch)"
+      log "no tracked patch yet ($PATCH): nothing to apply to the $m"
     fi
-  else
-    log "no tracked patch yet ($PATCH): nothing to apply to the planner"
-  fi
+  done
+  select_module planner
   mkdir -p "$UNI/$SYNC_REL"
   for d in $(overlay_pkgs); do
     rsync -a --delete "$OVERLAY/src/$d/" "$UNI/$SYNC_REL/$d/"
@@ -202,7 +232,7 @@ cmd_build() {
   for a in "$@"; do
     case "$a" in --ws|--ws=*|--promote-to|--promote-to=*) die "build refuses $a: it always builds in $WS and never promotes" ;; esac
   done
-  need_ws
+  need_ws; select_module planner
   if [ -f "$UNI/$SYNC_REL/autoware_tt_client/package.xml" ]; then pins+=(--pin autoware_tt_client)
   elif grep -q 'autoware_tt_client' "$UNI/$PKG_REL/package.xml" 2>/dev/null; then die "the planner depends on autoware_tt_client but the package is not in $UNI/$SYNC_REL: run '$0 apply'"; fi
   write_stamp
@@ -212,21 +242,27 @@ cmd_build() {
 
 # ------------------------------------------------------------------------------------------------------ export
 cmd_export() {
-  local out="$PATCH" a b wa wb d
+  local out a b wa wb d
+  out=""
   while [ $# -gt 0 ]; do
-    case "$1" in --out) [ $# -ge 2 ] || die "--out needs a value"; out="$2"; shift 2 ;; *) die "export: unknown argument '$1'" ;; esac
+    case "$1" in
+      --out)    [ $# -ge 2 ] || die "--out needs a value"; out="$2"; shift 2 ;;
+      --module) [ $# -ge 2 ] || die "--module needs a value"; select_module "$2"; shift 2 ;;
+      *) die "export: unknown argument '$1'" ;;
+    esac
   done
   need_ws
+  [ -n "$out" ] || out="$PATCH"
   local bad; bad="$(outside_changes)"
-  [ -z "$bad" ] || die "modified or untracked files outside the allowed planner paths (and outside $SYNC_REL/):
+  [ -z "$bad" ] || die "modified or untracked files outside the allowed module paths (and outside $SYNC_REL/):
 $bad"
   for d in $(overlay_pkgs); do
     [ -d "$UNI/$SYNC_REL/$d" ] || continue
-    diff -rq "$OVERLAY/src/$d" "$UNI/$SYNC_REL/$d" >/dev/null || die "$UNI/$SYNC_REL/$d differs from $OVERLAY/src/$d: edit overlay/src (the source of truth) and run apply, or copy your edits back first"
+    diff -rq -x __pycache__ "$OVERLAY/src/$d" "$UNI/$SYNC_REL/$d" >/dev/null || die "$UNI/$SYNC_REL/$d differs from $OVERLAY/src/$d: edit overlay/src (the source of truth) and run apply, or copy your edits back first"
   done
   tmp="$(mktemp "${TMPDIR:-/tmp}/overlay_sync_patch.XXXXXX")"; trap 'rm -f "$tmp" "$tmp".*' EXIT   # tmp is global on purpose: the EXIT trap runs after this function
   make_diff "$tmp"
-  [ -s "$tmp" ] || die "the planner worktree equals the pin: nothing to export"
+  [ -s "$tmp" ] || die "the $MOD worktree equals the pin: nothing to export"
   # route A: git diff --numstat against the pin; route B: git apply --numstat of the patch we are about to write
   make_diff "$tmp.a" --numstat; make_diff "$tmp.w" --numstat -w
   g apply --numstat "$tmp" >"$tmp.b"
@@ -251,19 +287,22 @@ $bad"
 cmd_revert() {
   [ $# -eq 0 ] || die "revert takes no arguments"
   need_ws
-  local d
-  if [ -f "$PATCH" ]; then
+  local d m
+  for m in $MODULES; do
+    select_module "$m"
+    [ -f "$PATCH" ] || continue
     if g apply --check -R "$PATCH" 2>/dev/null; then
       local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/overlay_sync_rev.XXXXXX")"
       make_diff "$tmp"
-      cmp -s "$tmp" "$PATCH" || { rm -f "$tmp"; die "the planner worktree is not exactly pin + tracked patch (extra edits): run '$0 export' first, or undo them by hand"; }
+      cmp -s "$tmp" "$PATCH" || { rm -f "$tmp"; die "the $m worktree is not exactly pin + tracked patch (extra edits): run '$0 export${m:+ --module $m}' first, or undo them by hand"; }
       rm -f "$tmp"
       g apply -R "$PATCH"; log "reverted $PATCH"
     else
-      [ -z "$(g status --porcelain -uall -- "$PKG_REL")" ] || die "the tracked patch is not applied but the planner worktree is not clean: not touching it"
-      log "the tracked patch is not applied"
+      [ -z "$(g status --porcelain -uall -- "$PKG_REL")" ] || die "the tracked patch is not applied but the $m worktree is not clean: not touching it"
+      log "the tracked patch $PATCH_NAME is not applied"
     fi
-  fi
+  done
+  select_module planner
   for d in $(overlay_pkgs); do
     if [ -d "$UNI/$SYNC_REL/$d" ]; then
       rm -rf "$UNI/$SYNC_REL/$d"; log "removed $UNI/$SYNC_REL/$d"
