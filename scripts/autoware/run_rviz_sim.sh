@@ -65,6 +65,7 @@ while [ $# -gt 0 ]; do
 done
 case "$PLANNER" in stock|diffusion_planner) ;; *) die "--planner must be stock or diffusion_planner" ;; esac
 case "$BACKEND" in tensorrt|tt) ;; *) die "--backend must be tensorrt or tt" ;; esac
+[[ "$TRAFFIC" =~ ^[0-9]+$ ]] || die "--traffic must be a number (0 = no roaming cars)"
 [ "$BACKEND" = tensorrt ] || [ "$PLANNER" = diffusion_planner ] || die "--backend tt needs --planner diffusion_planner"
 [[ "$NAME" =~ ^ttaw- ]] || die "container name must start with ttaw-"
 [ -n "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ] || die "needs an X11 session (DISPLAY, /tmp/.X11-unix)"
@@ -112,7 +113,9 @@ if [ "$BACKEND" = tt ]; then
     echo "[rviz_sim] the TT server is already healthy: $health" >&2
   else
     echo "[rviz_sim] starting the TT server (takes the shared chip lock; first boot of a session takes minutes)" >&2
-    "$SCRIPT_DIR/../tt/ttserve.sh" start diffusion-planner --wait 1500 --attach-net ttaw >&2 || die "the TT server did not become ready (scripts/tt/ttserve.sh status diffusion-planner)"
+    rc=0; "$SCRIPT_DIR/../tt/ttserve.sh" start diffusion-planner --wait 1500 --attach-net ttaw >&2 || rc=$?
+    # rc 4 = READY but the network attach failed: the docker network connect below does it again
+    [ "$rc" = 0 ] || [ "$rc" = 4 ] || die "the TT server did not become ready (exit $rc; scripts/tt/ttserve.sh status diffusion-planner)"
   fi
   docker network connect ttaw "$TT_CONT" >/dev/null 2>&1 || true      # already attached is fine
 fi

@@ -49,6 +49,7 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Seven things, each 
 """
 import argparse
 import bisect
+import collections
 import math
 import random
 import signal
@@ -188,8 +189,8 @@ class Lanes:
 
     def pick(self, x, y, yaw, max_dist, max_turn):
         """the lanelet under (x, y) whose direction fits yaw: (lanelet, projection) or None"""
-        near = lanelet2.geometry.findNearest(self.map.laneletLayer, BasicPoint2d(x, y), 8)
-        if not near:
+        near = [(d, ll) for d, ll in lanelet2.geometry.findNearest(self.map.laneletLayer, BasicPoint2d(x, y), 8) if self.rules.canPass(ll)]
+        if not near:                                          # crosswalks, walkways and shoulders are not roads for a car
             return None
         dmin = min(d for d, _ in near)
         if dmin > max_dist:
@@ -286,6 +287,7 @@ class Assist(Node):
             f"collision report {'off' if a.no_collision else 'on'}")
         self.lock = threading.Lock()
         self.followers = {}                                   # uuid bytes -> Follower
+        self.spawned = collections.deque(maxlen=500)          # ids of the traffic cars this node added (their ADD comes back on the topic)
         self.traffic_target = 0 if a.no_cars else a.traffic
         self.t_start = time.monotonic()
         self.t_spawn = 0.0
@@ -296,6 +298,7 @@ class Assist(Node):
         # what is around
         self.ego = None                                       # (x, y, yaw, v)
         self.ego_prev = None
+        self.replace_ego_t = None                             # when the traffic near the ego is to be replaced (after a localization initialization)
         self.perc = []                                        # Agents from /perception/object_recognition/objects
         self.perc_t = 0.0
         self.create_subscription(Odometry, "/localization/kinematic_state", self.on_ego, 10)
@@ -311,7 +314,7 @@ class Assist(Node):
         self.route_goal = None
         self.mode = OperationModeState.UNKNOWN
         self.route_goal_pose = None                           # geometry_msgs/Pose of the last route's goal
-        self.route_set_t = None                               # last time the route state was SET
+        self.route_left_set_t = None                          # last time the route state left SET/CHANGING
         self.create_subscription(RouteState, "/api/routing/state", self.on_route_state, LATCHED)
         self.create_subscription(Route, "/api/routing/route", self.on_route, LATCHED)
         self.create_subscription(OperationModeState, "/api/operation_mode/state", lambda m: setattr(self, "mode", m.mode), LATCHED)
@@ -357,6 +360,8 @@ class Assist(Node):
     # ---- localization recovery ----------------------------------------------------------------------------------------------------
     def on_loc(self, m):
         prev, self.loc_state = self.loc_state, m.state
+        if m.state == LOC.INITIALIZED and prev != LOC.INITIALIZED:
+            self.replace_ego_t = time.monotonic() + 0.5       # traffic that stands where the ego now is is replaced (after the odometry moved)
         if self.a.no_loc_recover or m.state != LOC.UNINITIALIZED or prev not in (LOC.INITIALIZED, LOC.INITIALIZING) or self.good_pose is None:
             return
         now = time.monotonic()
@@ -365,14 +370,15 @@ class Assist(Node):
             self.get_logger().warn("the localization fell to UNINITIALIZED again (2 recoveries in the last minute already): give a 2D Pose Estimate")
             return
         self.loc_recoveries.append(now)
-        threading.Thread(target=self.recover_worker, daemon=True).start()
+        # was there a route? (the state may already be UNSET when the fall is seen: the route was cleared together with it)
+        had_route = self.route_state in (RouteState.SET, RouteState.CHANGING) or (self.route_left_set_t is not None and now - self.route_left_set_t < 10.0)
+        threading.Thread(target=self.recover_worker, args=(self.route_goal_pose if had_route else None,), daemon=True).start()
 
-    def recover_worker(self):
+    def recover_worker(self, goal):
         log = self.get_logger()
         time.sleep(1.0)                                       # let the failed request finish; the user may also have clicked a pose already
         if self.loc_state != LOC.UNINITIALIZED:
             return
-        goal = self.route_goal_pose if (self.route_set_t is not None and time.monotonic() - self.route_set_t < 15.0) else None
         x, y, z, qx, qy, qz, qw = self.good_pose
         ps = PoseWithCovarianceStamped()
         ps.header.frame_id = "map"
@@ -412,9 +418,9 @@ class Assist(Node):
             self.route_goal_pose = m.data[0].goal
 
     def on_route_state(self, m):
+        if self.route_state in (RouteState.SET, RouteState.CHANGING) and m.state not in (RouteState.SET, RouteState.CHANGING):
+            self.route_left_set_t = time.monotonic()
         self.route_state = m.state
-        if m.state == RouteState.SET:
-            self.route_set_t = time.monotonic()
 
     def on_goal(self, msg):
         if self.a.no_goal:
@@ -452,9 +458,17 @@ class Assist(Node):
             if self.mode == OperationModeState.AUTONOMOUS and self.cli_stop.wait_for_service(1.0):
                 r = self.call(self.cli_stop, ChangeOperationMode.Request())
                 log.info(f"change_to_stop: {r.status.success if r else 'no answer'} {r.status.message if r else ''}")
+                # the routing node refuses clear_route ("cannot be cleared while it is in use") until it has seen the STOP mode and a stopped vehicle
+                self.wait_for(lambda: self.mode != OperationModeState.AUTONOMOUS, 3.0)
             if self.cli_clear.wait_for_service(1.0):
-                r = self.call(self.cli_clear, ClearRoute.Request())
-                log.info(f"clear_route: {r.status.success if r else 'no answer'} {r.status.message if r else ''}")
+                end = time.monotonic() + 4.0
+                while True:
+                    r = self.call(self.cli_clear, ClearRoute.Request())
+                    ok = r is not None and r.status.success
+                    log.info(f"clear_route: {r.status.success if r else 'no answer'} {r.status.message if r else ''}")
+                    if ok or time.monotonic() > end or seq != self.goal_seq:
+                        break
+                    time.sleep(0.5)
             if not self.wait_for(lambda: self.route_state == RouteState.UNSET, 4.0):
                 log.warn("the route did not become UNSET within 4 s")
         if seq != self.goal_seq:
@@ -519,6 +533,8 @@ class Assist(Node):
 
     # ---- dummy objects ------------------------------------------------------------------------------------------------------------
     def on_count(self, m):
+        if self.a.no_cars:
+            return
         self.traffic_target = max(0, int(m.data))
         self.get_logger().info(f"traffic target set to {self.traffic_target} cars")
         if self.traffic_target == 0:
@@ -570,7 +586,7 @@ class Assist(Node):
         if m.action != SimulatedObject.ADD or m.movement_model != SimulatedObject.STRAIGHT_LINE:
             return
         with self.lock:
-            if key in self.followers:
+            if key in self.followers or key in self.spawned:
                 return                                        # our own traffic car
         p = m.initial_state.pose_covariance.pose
         v = m.initial_state.twist_covariance.twist.linear.x
@@ -646,6 +662,7 @@ class Assist(Node):
             f = Follower(key, "traffic", m, path, v0, 0.8 * v0, time.monotonic())
             with self.lock:
                 self.followers[key] = f
+                self.spawned.append(key)
             self.pub.publish(m)
             return True
         return False
@@ -662,7 +679,7 @@ class Assist(Node):
         own = f.key.hex()[:8] + "-own"
         best = (None, 0.0)
         for a in agents:
-            if a.key == own or math.hypot(a.x - px, a.y - py) < 1.5:
+            if a.key == own or math.hypot(a.x - px, a.y - py) < 1.5 + 0.2 * f.v:
                 continue                                      # ourselves (also as seen by the perception)
             # an object that is moving across the path is also looked at where it will be soon
             tests = [(a.x, a.y)]
@@ -688,7 +705,11 @@ class Assist(Node):
     def tick(self):
         now = time.monotonic()
         agents = self.all_agents()
-        if self.ego is not None and self.ego_prev is not None and math.hypot(self.ego[0] - self.ego_prev[0], self.ego[1] - self.ego_prev[1]) > 15.0:
+        jump = self.ego is not None and (self.ego_prev is None or math.hypot(self.ego[0] - self.ego_prev[0], self.ego[1] - self.ego_prev[1]) > 15.0)
+        due = self.replace_ego_t is not None and self.ego is not None and now >= self.replace_ego_t
+        if due:
+            self.replace_ego_t = None
+        if jump or due:
             self.replace_near_ego()
         self.ego_prev = self.ego
         with self.lock:
@@ -825,7 +846,8 @@ def main():
     node = Assist(a)
     ex = MultiThreadedExecutor(num_threads=4)
     ex.add_node(node)
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))     # docker stop / kill PID end like Ctrl-C
+    for sig in (signal.SIGTERM, signal.SIGINT):               # docker stop, kill PID and Ctrl-C all end here, before rclpy shuts the context down
+        signal.signal(sig, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
         ex.spin()
     except KeyboardInterrupt:
