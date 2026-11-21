@@ -21,7 +21,7 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Seven things, each 
    Fix: a pedestrian added with a speed below 0.1 m/s gets --ped-speed (default 1.2 m/s) in its drag direction. 0 keeps the stock behaviour.
 
 4. Traffic: --traffic N (default 10) dummy cars roam the map on their own. They start on random lanes (not near the ego), take a random lane at
-   every junction, drive at 4 to 8 m/s, and when one reaches the end of its route or is stuck for 30 s it is replaced by a new one elsewhere.
+   every junction, drive at 4 to 8 m/s, and when one reaches the end of its route or is stuck for --stuck-timeout seconds (default 10) it is replaced by a new one elsewhere.
    Every lane-following car (traffic and "Add Car") keeps its distance like a human driver (IDM: it brakes for the car, the ego, the pedestrian
    or any other object on its path and for objects about to cross it) so the dummy cars do not drive through each other, through the ego or
    through pedestrians. Not covered: right of way at junctions (two cars may block each other; the stuck rule resolves it), lane changes, overtaking.
@@ -44,7 +44,7 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Seven things, each 
    displays and nothing sends the map again. The node republishes both on /ttaw/map/... (--map-relay, --pcd-relay), and
    run_rviz_sim.sh points the two map displays of RViz at those topics (patch_rviz_config.py), so the map is back within a few seconds (the 28 MB point cloud: --pcd-relay, 6 s).
 
-  python3 /ttaw_scripts/rviz_assist.py [--traffic 10] [--seed N] [--ped-speed 1.2] [--no-goal] [--no-cars] [--no-collision] [--no-loc-recover]
+  python3 /ttaw_scripts/rviz_assist.py [--traffic 10] [--stuck-timeout 10] [--seed N] [--ped-speed 1.2] [--no-goal] [--no-cars] [--no-collision] [--no-loc-recover]
                                        [--map-relay 3.0] [--pcd-relay 6.0] [--map FILE] [--max-dist 5.0] [--route-wait 2.5]
 """
 import argparse
@@ -713,9 +713,9 @@ class Assist(Node):
             if f.s >= f.path.length - 1.0:
                 out.action = SimulatedObject.DELETE
                 done.append((key, "reached the end of its route"))
-            elif f.kind == "traffic" and f.stuck_since is not None and now - f.stuck_since > 30.0:
+            elif f.kind == "traffic" and f.stuck_since is not None and now - f.stuck_since > self.a.stuck_timeout:
                 out.action = SimulatedObject.DELETE
-                done.append((key, "stuck for 30 s"))
+                done.append((key, f"stuck for {self.a.stuck_timeout:g} s"))
             else:
                 x, y, z, yaw = f.path.pose_at(f.s)
                 out.action = SimulatedObject.MODIFY
@@ -810,6 +810,7 @@ def main():
     ap.add_argument("--max-dist", type=float, default=5.0, help="an added vehicle farther than this from every lane keeps the straight-line movement")
     ap.add_argument("--ped-speed", type=float, default=1.2, help="speed [m/s] of a pedestrian added with speed 0 (0 = leave it standing)")
     ap.add_argument("--traffic", type=int, default=10, help="number of roaming dummy cars (0 = none)")
+    ap.add_argument("--stuck-timeout", type=float, default=10.0, help="a traffic car that stands (below 0.2 m/s) this many seconds is replaced")
     ap.add_argument("--seed", type=int, default=None, help="random seed of the traffic (default: random, logged)")
     ap.add_argument("--no-goal", action="store_true", help="do not take over goal clicks the planner refused as reroute")
     ap.add_argument("--no-cars", action="store_true", help="no lane-following cars at all (also no traffic)")
