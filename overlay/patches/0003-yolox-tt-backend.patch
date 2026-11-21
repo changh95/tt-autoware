@@ -1,0 +1,3564 @@
+diff --git a/perception/autoware_tensorrt_yolox/CMakeLists.txt b/perception/autoware_tensorrt_yolox/CMakeLists.txt
+index 75cbe51f756f2981b08c88a0445c9448bab1b8b5..b37f0b80a3e44ca451f74fdd8bc56dfbb20db30d 100644
+--- a/perception/autoware_tensorrt_yolox/CMakeLists.txt
++++ b/perception/autoware_tensorrt_yolox/CMakeLists.txt
+@@ -69,6 +69,7 @@ ament_auto_add_library(${PROJECT_NAME} SHARED
+   src/tensorrt_yolox.cpp
+   src/label.cpp
+   src/tensorrt_yolox_detector.cpp
++  src/tt_backend.cpp
+ )
+ 
+ ament_target_dependencies(${PROJECT_NAME}
+@@ -177,6 +178,21 @@ if(BUILD_TESTING)
+     test/test_label.cpp
+   )
+ 
++  # The tt backend (backend: tt): request writer, reply mapper, TtBackend, host-only detector and node
++  # against the Python fake server test/fake_yolox_server.py. Needs no GPU or model, so it is not gated.
++  ament_auto_add_gtest(test_tt_backend
++    test/tt_backend_test.cpp
++    TIMEOUT 300
++  )
++  target_link_libraries(test_tt_backend
++    ${PROJECT_NAME}
++    ${PROJECT_NAME}_node
++    ${OpenCV_LIBRARIES}
++  )
++  target_compile_definitions(test_tt_backend PRIVATE
++    TT_YOLOX_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test"
++  )
++
+   # Characterization test that drives the node end-to-end through ROS topics. It needs an NVIDIA
+   # GPU, TensorRT and the ONNX model, so it is gated here and additionally self-skips at runtime
+   # (GTEST_SKIP) when the GPU or model is unavailable. The TIMEOUT covers the first-time TensorRT
+diff --git a/perception/autoware_tensorrt_yolox/README.md b/perception/autoware_tensorrt_yolox/README.md
+index 3d53d970df876ff757e9c0bf0df6e7402a0e4da8..5bc6190c6384c0d34301c2a51517c32875fb27b6 100644
+--- a/perception/autoware_tensorrt_yolox/README.md
++++ b/perception/autoware_tensorrt_yolox/README.md
+@@ -45,6 +45,32 @@ Zheng Ge, Songtao Liu, Feng Wang, Zeming Li, Jian Sun, "YOLOX: Exceeding YOLO Se
+ 
+ {{ json_to_markdown("perception/autoware_tensorrt_yolox/schema/yolox_traffic_light_detector.schema.json") }}
+ 
++## The `tt` backend (Tenstorrent YOLOX server)
++
++`backend: tt` replaces the TensorRT engine by a call to the YOLOX model server of `tt-model/yolox-p150` (the same YOLOX-s+ seg16 weights, host letterbox, decode, NMS and mask on the
++server, the network on a Tenstorrent Blackhole chip). No `TrtYoloX` and no CUDA object is created, the node runs without a GPU (`CUDA_VISIBLE_DEVICES` empty). Selection by node
++parameters declared in code (the stock YAML is not edited; `scripts/autoware/make_tt_yolox_param.py` of tt-autoware writes a copy with the keys for `yolox_param_path:=`):
++
++| Parameter | Default | Meaning |
++| --- | --- | --- |
++| `backend` | `tensorrt` | `tensorrt` or `tt` |
++| `tt.server_url` | `""` = `http://tt-model-yolox-p150-clip6:20000` | base URL of the server |
++| `tt.request_timeout_ms` | `100` | deadline of one call; a late or failed call publishes nothing for that frame |
++| `tt.image_format` | `jpeg` | `jpeg` (lossy, cheap) or `npy` (lossless RGB, 8 MB per 1080p frame) |
++| `tt.jpeg_quality` | `95` | JPEG quality |
++
++One image per request (`images[0]`, JPEG or `.npy`), `score_threshold` and `nms_threshold` from the node parameters, `is_roi_overlap_segmentation` and `is_publish_color_mask` OFF on the
++server: the node keeps its own class remap, ROI overlay of the mask, run-length encoded mask message, debug image and timing topics, so the published messages are the stock ones. The reply's
++`rois[]` (box, model class, score; at most 18,900 entries, the rows of the network output) and `semseg` (class map as PNG, whose own header must give the mask size before it is decoded) are
++checked against the contract (model name, image and mask size, label ids against `label.txt`, boxes inside the image) before use. Failure policy: a server that is down, too slow or answers
++badly gives `detection failed: <reason>` and no output for that frame; the client (`autoware_tt_client`) keeps its Up / Down state, a 200 ms guard after a timeout and a probation request after
++an outage. The `detection failed` line is rate limited under `tt` to one per second (it says `(N failure(s) since the last line not logged)`); the first failure after a quiet time is always
++written, so a log without the line means no failed frame, and the client's own `Up -> Down` / `still Down` lines give the reason of an outage. The constructor never contacts the server. A fresh
++server answers its first request slowly: warm it before the first frame (the first request after a start or restart otherwise misses the 100 ms deadline and costs about five frames).
++`libautoware_tensorrt_yolox.so` now has `libautoware_tt_client.so` as a load-time dependency (`NEEDED`, no `RUNPATH`), also for `backend: tensorrt` and for the prebuilt traffic-light packages that
++load it: `autoware_tt_client` has to be on `LD_LIBRARY_PATH`, which sourcing the workspace that holds this package does. Extra debug topics under `tt`: `debug/tt/{roundtrip_ms, server_total_ms, request_bytes}`. The class layouts of `TrtYoloX`, `Object`, `TrtYoloXDetector` and `TrtYoloXDetectorConfig` are unchanged on
++purpose (`autoware_traffic_light_pipeline` holds a `TrtYoloXDetector` by value); the `tt` branch is `TrtYoloXDetector::detect_with()` plus the new `TtBackend` (`tt_backend.hpp`).
++
+ ## Assumptions / Known limits
+ 
+ The label contained in detected 2D bounding boxes (i.e., `out/objects`) will be either one of the followings:
+diff --git a/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_detector.hpp b/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_detector.hpp
+index be077e8392202ec17bcf58bfbc632242ed5883a5..ba7e060f472b33a077df8ed48f82f595b87b7ff0 100644
+--- a/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_detector.hpp
++++ b/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_detector.hpp
+@@ -25,6 +25,7 @@
+ #include <tier4_perception_msgs/msg/detected_objects_with_feature.hpp>
+ 
+ #include <cstdint>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -90,6 +91,19 @@ class TrtYoloXDetector
+ public:
+   explicit TrtYoloXDetector(const TrtYoloXDetectorConfig & config);
+ 
++  /// Tag of the constructor that never builds a TensorRT engine (the node's `tt` backend).
++  struct HostOnly
++  {
++  };
++
++  /**
++   * @brief Host-only detector: validates the configuration like the other constructor but builds no TrtYoloX and
++   * does not look for a GPU. detect() fails for it; use detect_with(), which takes the inference from the caller.
++   * Added for the `tt` backend; the layout of this class and of TrtYoloXDetectorConfig is unchanged on purpose
++   * (autoware_traffic_light_pipeline holds a TrtYoloXDetector by value).
++   */
++  TrtYoloXDetector(const TrtYoloXDetectorConfig & config, HostOnly);
++
+   /**
+    * @brief run inference and post-process for a single image message
+    * @param[in] image_msg input image message (BGR8 expected); its header is propagated to all
+@@ -100,6 +114,18 @@ public:
+   tl::expected<TrtYoloXDetectorResult, std::string> detect(
+     const sensor_msgs::msg::Image & image_msg);
+ 
++  /// Inference of the `tt` backend: fills the objects (class id in Object::type, boxes in image pixels) and the segmentation
++  /// class map (CV_8UC1, 0 .. 15, no ROI overlay) of one BGR8 image, or returns the reason it cannot.
++  using InferFn = std::function<tl::expected<void, std::string>(
++    const cv::Mat & bgr, tensorrt_yolox::ObjectArray & objects, cv::Mat & mask)>;
++
++  /**
++   * @brief detect() with the inference done by `infer` instead of the TensorRT engine (everything else, the class remap, the ROI
++   * overlay of the mask, the run-length encoded mask message and the debug image, is the same code). An empty `infer` is detect().
++   */
++  tl::expected<TrtYoloXDetectorResult, std::string> detect_with(
++    const sensor_msgs::msg::Image & image_msg, const InferFn & infer);
++
+ private:
+   void overlapSegmentByRoi(
+     const tensorrt_yolox::Object & object, cv::Mat & mask, const int width, const int height);
+diff --git a/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_node.hpp b/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_node.hpp
+index a52ab69bd5f37d491a364028fe5a43626ba429cf..ac5be81bfed541ec1611c73f877144b482152e6f 100644
+--- a/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_node.hpp
++++ b/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tensorrt_yolox_node.hpp
+@@ -16,6 +16,7 @@
+ #define AUTOWARE__TENSORRT_YOLOX__TENSORRT_YOLOX_NODE_HPP_
+ 
+ #include <autoware/tensorrt_yolox/tensorrt_yolox_detector.hpp>
++#include <autoware/tensorrt_yolox/tt_backend.hpp>
+ #include <autoware_utils/ros/debug_publisher.hpp>
+ #include <autoware_utils/system/stop_watch.hpp>
+ #include <image_transport/image_transport.hpp>
+@@ -48,6 +49,11 @@ private:
+   rclcpp::TimerBase::SharedPtr timer_;
+ 
+   std::unique_ptr<TrtYoloXDetector> detector_;
++  // backend tt: the server call that replaces the TensorRT engine of detector_ (null for the tensorrt backend)
++  std::unique_ptr<TtBackend> tt_backend_;
++  TtCallInfo last_tt_info_;
++  // backend tt: rate limit of the "detection failed" line (see FailureLogGate); the tensorrt backend logs every failure as before
++  FailureLogGate failure_log_;
+ 
+   std::unique_ptr<autoware_utils::StopWatch<std::chrono::milliseconds>> stop_watch_ptr_;
+   std::unique_ptr<autoware_utils::DebugPublisher> debug_publisher_;
+diff --git a/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tt_backend.hpp b/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tt_backend.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d14ab5c161571b28a7f726052cce6018bd0be86e
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/include/autoware/tensorrt_yolox/tt_backend.hpp
+@@ -0,0 +1,164 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef AUTOWARE__TENSORRT_YOLOX__TT_BACKEND_HPP_
++#define AUTOWARE__TENSORRT_YOLOX__TT_BACKEND_HPP_
++
++// The `tt` backend of the YOLOX node: the inference half of TrtYoloX (GPU letterbox, engine, grid decode, NMS, mask
++// argmax) is done by a Tenstorrent YOLOX model server (tt-model/yolox-p150) over HTTP. This header does NOT include
++// tensorrt_yolox.hpp or any CUDA / TensorRT header: nothing in it can create a GPU object.
++
++#include <autoware/tt_client/client.hpp>
++#include <nlohmann/json.hpp>
++#include <opencv2/core.hpp>
++#include <tl/expected.hpp>
++
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace autoware::tensorrt_yolox
++{
++
++/// Name the server reports in /health and in every reply.
++inline constexpr const char * TT_MODEL_NAME = "yolox-p150";
++/// "http://tt-model-yolox-p150-clip6:20000": the container name tt-model gives the one profile of the package.
++inline constexpr const char * TT_DEFAULT_SERVER_URL = "http://tt-model-yolox-p150-clip6:20000";
++/// Classes of the segmentation head (the mask values are 0 .. 15).
++inline constexpr int TT_SEG_CLASSES = 16;
++/// The class map of the network output is at most this many pixels on a side.
++inline constexpr int TT_MAX_MASK_SIDE = 960;
++/// The server refuses images with a side above this (HTTP 400); the node does not send them.
++inline constexpr int TT_MAX_IMAGE_SIDE = 8192;
++/// A reply cannot hold more ROIs than the network has anchors: the ONNX output is [18900, 13] (960 x 960 input, strides 8, 16, 32 =
++/// 14400 + 3600 + 900 rows), one box per row at most. A longer rois array is not a reply of this model and is refused.
++inline constexpr std::size_t TT_MAX_ROIS = 18900;
++
++struct TtBackendConfig
++{
++  std::string server_url;                 ///< http://host:port; empty = TT_DEFAULT_SERVER_URL
++  int request_timeout_ms{100};            ///< deadline of one infer() call (name lookup, health probe and request)
++  std::string image_format{"jpeg"};       ///< "jpeg" (lossy, cheap) or "npy" (lossless, 8 MB per 1080p frame)
++  int jpeg_quality{95};                   ///< 1 .. 100, used for jpeg
++  float score_threshold{0.35f};           ///< sent per request (the node's parameter stays authoritative)
++  float nms_threshold{0.7f};              ///< sent per request
++  std::string camera_name{"camera0"};     ///< the `camera` field of the request (the server ignores it for one camera)
++  std::vector<std::string> class_names;   ///< label.txt of the node, must be the server's eight classes in order
++  std::string logger_name{"tensorrt_yolox"};
++};
++
++/// Same fields and meaning as tensorrt_yolox::Object (the detector copies them one by one).
++struct TtObject
++{
++  std::int32_t x_offset{0};
++  std::int32_t y_offset{0};
++  std::int32_t width{0};
++  std::int32_t height{0};
++  float score{0.0f};
++  std::int32_t type{0};  ///< index into label.txt
++};
++
++/// What one successful call measured.
++struct TtCallInfo
++{
++  double roundtrip_ms{0.0};     ///< Client::predict wall time (upload, server, download)
++  double server_total_ms{0.0};  ///< reply timing_ms.total, 0 when absent
++  std::size_t request_bytes{0};
++};
++
++struct TtInference
++{
++  std::vector<TtObject> objects;  ///< the server's order (score descending), before the node's class remap
++  cv::Mat mask;                   ///< CV_8UC1, mask_hw, values 0 .. 15, argmax class map without ROI overlay
++  TtCallInfo info;
++};
++
++/// The `params` object of every request, as JSON text (shortest round-trip numbers). The overlay of the ROIs on the mask and the
++/// colourised mask are NOT done by the server (false), so the node's own code produces the published mask.
++std::string build_tt_params_json(float score_threshold, float nms_threshold);
++
++/**
++ * @brief The POST /predict body for one BGR8 image: {"images":[{"camera","data","format"}],"params":{...}}.
++ * @param bgr CV_8UC3, 2 .. 8192 pixels per side. jpeg: cv::imencode of the BGR matrix; npy: RGB uint8 H x W x 3, C order.
++ * @return the body, or the reason the image cannot be sent
++ */
++tl::expected<std::string, std::string> build_tt_request(const cv::Mat & bgr, const TtBackendConfig & config);
++
++/// Reply -> objects and mask. `image_size` is the size of the image that was sent. The text of the error says what is wrong with the reply.
++tl::expected<TtInference, std::string> parse_tt_reply(
++  const nlohmann::json & reply, const cv::Size & image_size, const std::vector<std::string> & class_names);
++
++/**
++ * @class FailureLogGate
++ * @brief Rate limit of the node's "detection failed" ERROR line (backend tt only; the stock path logs every failure, as before).
++ *
++ * While the server is down or draining after a timeout, every frame fails at once without any I/O (the client's `backoff` replies), so at
++ * 10 Hz the node would write ten ERROR lines per second on top of the client's own once-per-transition lines (which carry the reason of the
++ * outage: `Up -> Down: ...`, `still Down: ...`). admit() lets the first failure after a quiet time through and then at most one failure per
++ * `period`, whatever its text; the line says how many failures since the last line were not written. So "no failure line in the log" still
++ * means "no failed frame", and a failed frame is never silent for longer than one period.
++ */
++class FailureLogGate
++{
++public:
++  using Clock = std::chrono::steady_clock;
++  struct Decision
++  {
++    bool log{false};
++    std::size_t suppressed{0};  ///< failures since the last written line that were not written (valid when log)
++  };
++
++  explicit FailureLogGate(std::chrono::milliseconds period = std::chrono::milliseconds(1000)) : period_(period) {}
++  Decision admit(Clock::time_point now);
++
++private:
++  std::chrono::milliseconds period_;
++  bool written_{false};
++  Clock::time_point last_written_{};
++  std::size_t suppressed_{0};
++};
++
++/**
++ * @class TtBackend
++ * @brief The server call of the `tt` backend: encode, POST, parse. No TensorRT or CUDA object. One calling thread only.
++ *
++ * Failure policy (the node's, unchanged): a server that is down, too slow, or whose reply breaks the contract gives an error text; the
++ * node logs it and publishes nothing for that frame. The constructor never contacts the server.
++ */
++class TtBackend
++{
++public:
++  /// @throws std::invalid_argument for a configuration the server cannot serve
++  explicit TtBackend(const TtBackendConfig & config);
++  ~TtBackend();
++
++  /// `bgr` is the BGR8 image of the message (CV_8UC3).
++  tl::expected<TtInference, std::string> infer(const cv::Mat & bgr);
++
++  tt_client::Status client_status() const { return client_->status(); }
++  const std::string & server_url() const { return server_url_; }
++  const TtBackendConfig & config() const { return config_; }
++
++private:
++  TtBackendConfig config_;
++  std::string server_url_;
++  std::unique_ptr<tt_client::Client> client_;
++};
++
++}  // namespace autoware::tensorrt_yolox
++
++#endif  // AUTOWARE__TENSORRT_YOLOX__TT_BACKEND_HPP_
+diff --git a/perception/autoware_tensorrt_yolox/package.xml b/perception/autoware_tensorrt_yolox/package.xml
+index f991d0414362f61fbec326963c0cfd33972f4a2e..99c342994925649954b7bb35714cde1091eb456a 100644
+--- a/perception/autoware_tensorrt_yolox/package.xml
++++ b/perception/autoware_tensorrt_yolox/package.xml
+@@ -24,6 +24,7 @@
+   <depend>autoware_object_recognition_utils</depend>
+   <depend>autoware_perception_msgs</depend>
+   <depend>autoware_tensorrt_common</depend>
++  <depend>autoware_tt_client</depend>
+   <depend>autoware_utils</depend>
+   <depend>cv_bridge</depend>
+   <depend>image_transport</depend>
+diff --git a/perception/autoware_tensorrt_yolox/schema/yolox_s_plus_opt.schema.json b/perception/autoware_tensorrt_yolox/schema/yolox_s_plus_opt.schema.json
+index 35cd68e7b11bdcc8af8938b696134d5a23d878a1..3709641e2d4c063c49c8f9e9c9aa00c9c85a884f 100644
+--- a/perception/autoware_tensorrt_yolox/schema/yolox_s_plus_opt.schema.json
++++ b/perception/autoware_tensorrt_yolox/schema/yolox_s_plus_opt.schema.json
+@@ -76,6 +76,43 @@
+           "type": "string",
+           "description": "Path to file containing image paths for int8 quantization calibration.",
+           "default": ""
++        },
++        "backend": {
++          "type": "string",
++          "description": "Inference backend. tensorrt: TrtYoloX on the GPU. tt: a Tenstorrent YOLOX model server over HTTP (tt-model/yolox-p150); no TensorRT or CUDA object is created (see the README section on the tt backend). Not part of the stock parameter file: the node declares it in code with the default tensorrt.",
++          "default": "tensorrt",
++          "enum": ["tensorrt", "tt"]
++        },
++        "tt": {
++          "type": "object",
++          "description": "Parameters of the tt backend; ignored by the tensorrt backend.",
++          "properties": {
++            "server_url": {
++              "type": "string",
++              "description": "Base URL of the model server. Empty: http://tt-model-yolox-p150-clip6:20000, the container name tt-model gives the single serve profile of the package.",
++              "default": ""
++            },
++            "request_timeout_ms": {
++              "type": "integer",
++              "description": "Deadline of one server call in ms (name lookup, health probe and request). A late or failed call publishes nothing for that frame.",
++              "default": 100,
++              "minimum": 1
++            },
++            "image_format": {
++              "type": "string",
++              "description": "How the image is uploaded. jpeg: lossy, about 4 ms in the node, fits a 100 ms period. npy: lossless uint8 RGB, 8 MB per 1080p frame (about 105 ms before the device), for accuracy comparisons at a low replay rate.",
++              "default": "jpeg",
++              "enum": ["jpeg", "npy"]
++            },
++            "jpeg_quality": {
++              "type": "integer",
++              "description": "JPEG quality of the upload (image_format jpeg).",
++              "default": 95,
++              "minimum": 1,
++              "maximum": 100
++            }
++          },
++          "additionalProperties": false
+         }
+       },
+       "required": [
+diff --git a/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_detector.cpp b/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_detector.cpp
+index c48f4214ec2c4985e212b9215e6e3eb91b613c0e..a457ef424ab11d65ad4837a4b682a5e0413ba947 100644
+--- a/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_detector.cpp
++++ b/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_detector.cpp
+@@ -39,9 +39,12 @@
+ 
+ namespace autoware::tensorrt_yolox
+ {
+-TrtYoloXDetector::TrtYoloXDetector(const TrtYoloXDetectorConfig & config) : config_(config)
++namespace
++{
++// the checks of the constructors that do not depend on the inference backend
++void validate_semseg_config(const TrtYoloXDetectorConfig & config)
+ {
+-  if (config_.is_publish_color_mask && config_.semseg_color_map.empty()) {
++  if (config.is_publish_color_mask && config.semseg_color_map.empty()) {
+     std::stringstream error_msg;
+     error_msg << "semantic_segmentation_color_map_path must be specified "
+               << "when `is_publish_color_mask` is true.";
+@@ -49,14 +52,26 @@ TrtYoloXDetector::TrtYoloXDetector(const TrtYoloXDetectorConfig & config) : conf
+   }
+ 
+   const bool semseg_remap_configured = std::any_of(
+-    config_.roi_labels.begin(), config_.roi_labels.end(),
++    config.roi_labels.begin(), config.roi_labels.end(),
+     [](const RoiLabel & roi_label) { return roi_label.semseg_id != g_unmapped_label_id; });
+-  if (config_.is_roi_overlap_semseg && !semseg_remap_configured) {
++  if (config.is_roi_overlap_semseg && !semseg_remap_configured) {
+     std::stringstream error_msg;
+     error_msg << "roi_to_semantic_segmentation_remap_path must be specified "
+               << "when `is_roi_overlap_segmentation` is true.";
+     throw std::runtime_error{error_msg.str()};
+   }
++}
++}  // namespace
++
++TrtYoloXDetector::TrtYoloXDetector(const TrtYoloXDetectorConfig & config, HostOnly)
++: config_(config)
++{
++  validate_semseg_config(config_);  // no TrtYoloX, no GPU check: the inference comes from detect_with()
++}
++
++TrtYoloXDetector::TrtYoloXDetector(const TrtYoloXDetectorConfig & config) : config_(config)
++{
++  validate_semseg_config(config_);
+ 
+   TrtCommonConfig trt_config(
+     config_.model_path, config_.precision, "", (1ULL << 30U), config_.dla_core_id,
+@@ -83,6 +98,15 @@ TrtYoloXDetector::TrtYoloXDetector(const TrtYoloXDetectorConfig & config) : conf
+ tl::expected<TrtYoloXDetectorResult, std::string> TrtYoloXDetector::detect(
+   const sensor_msgs::msg::Image & image_msg)
+ {
++  return detect_with(image_msg, InferFn{});
++}
++
++tl::expected<TrtYoloXDetectorResult, std::string> TrtYoloXDetector::detect_with(
++  const sensor_msgs::msg::Image & image_msg, const InferFn & infer)
++{
++  if (!infer && !trt_yolox_) {
++    return tl::make_unexpected(std::string("this detector has no TensorRT engine (host-only): use detect_with()"));
++  }
+   cv_bridge::CvImagePtr in_image_ptr;
+   try {
+     in_image_ptr = cv_bridge::toCvCopy(image_msg, sensor_msgs::image_encodings::BGR8);
+@@ -95,8 +119,19 @@ tl::expected<TrtYoloXDetectorResult, std::string> TrtYoloXDetector::detect(
+   tensorrt_yolox::ObjectArrays objects;
+   std::vector<cv::Mat> masks = {cv::Mat(cv::Size(height, width), CV_8UC1, cv::Scalar(0))};
+ 
+-  if (!trt_yolox_->doInference({in_image_ptr->image}, objects, masks)) {
+-    return tl::make_unexpected(std::string("failed to run inference"));
++  // `infer` (the tt backend) replaces the engine; with the engine the mask exists when the model has a segmentation head
++  bool has_mask = true;
++  if (infer) {
++    objects.resize(1);
++    const auto inferred = infer(in_image_ptr->image, objects.at(0), masks.at(0));
++    if (!inferred) {
++      return tl::make_unexpected(inferred.error());
++    }
++  } else {
++    if (!trt_yolox_->doInference({in_image_ptr->image}, objects, masks)) {
++      return tl::make_unexpected(std::string("failed to run inference"));
++    }
++    has_mask = trt_yolox_->getMultitaskNum() > 0;
+   }
+   auto & mask = masks.at(0);
+ 
+@@ -135,14 +170,14 @@ tl::expected<TrtYoloXDetectorResult, std::string> TrtYoloXDetector::detect(
+       8, 0);
+     // Refine mask: replacing segmentation mask by roi class
+     // This should remove when the segmentation accuracy is high
+-    if (config_.is_roi_overlap_semseg && trt_yolox_->getMultitaskNum() > 0) {
++    if (config_.is_roi_overlap_semseg && has_mask) {
+       overlapSegmentByRoi(yolox_object, mask, width, height);
+     }
+   }
+ 
+   TrtYoloXDetectorResult result;
+ 
+-  if (trt_yolox_->getMultitaskNum() > 0) {
++  if (has_mask) {
+     sensor_msgs::msg::Image::SharedPtr out_mask_msg =
+       cv_bridge::CvImage(std_msgs::msg::Header(), sensor_msgs::image_encodings::MONO8, mask)
+         .toImageMsg();
+@@ -163,7 +198,7 @@ tl::expected<TrtYoloXDetectorResult, std::string> TrtYoloXDetector::detect(
+   out_objects.header = image_msg.header;
+   result.objects = out_objects;
+ 
+-  if (config_.is_publish_color_mask && trt_yolox_->getMultitaskNum() > 0) {
++  if (config_.is_publish_color_mask && has_mask) {
+     cv::Mat color_mask = cv::Mat::zeros(mask.rows, mask.cols, CV_8UC3);
+     getColorizedMask(mask, color_mask);
+ 
+diff --git a/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_node.cpp b/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_node.cpp
+index e95c2e012281d0be2ab3eb95ae4b54372215bffb..c8be1fb7dc48b58af68d5acd2b7e5edd34b00ab3 100644
+--- a/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_node.cpp
++++ b/perception/autoware_tensorrt_yolox/src/tensorrt_yolox_node.cpp
+@@ -14,7 +14,9 @@
+ 
+ #include "autoware/tensorrt_yolox/tensorrt_yolox_node.hpp"
+ 
++#include <cstdint>
+ #include <memory>
++#include <stdexcept>
+ #include <string>
+ 
+ // cspell: ignore semseg
+@@ -70,14 +72,41 @@ TrtYoloXNode::TrtYoloXNode(const rclcpp::NodeOptions & node_options)
+   config.is_publish_color_mask = declare_parameter<bool>("is_publish_color_mask");
+   config.overlap_roi_score_threshold = declare_parameter<float>("overlap_roi_score_threshold");
+ 
++  const auto backend = declare_parameter<std::string>("backend", "tensorrt");
+   try {
+-    detector_ = std::make_unique<TrtYoloXDetector>(config);
++    if (backend == "tt") {
++      // no TrtYoloX and no CUDA object: the inference is a call to a Tenstorrent YOLOX model server
++      TtBackendConfig tt_config;
++      tt_config.server_url = declare_parameter<std::string>("tt.server_url", "");
++      tt_config.request_timeout_ms =
++        static_cast<int>(declare_parameter<std::int64_t>("tt.request_timeout_ms", 100));
++      tt_config.image_format = declare_parameter<std::string>("tt.image_format", "jpeg");
++      tt_config.jpeg_quality = static_cast<int>(declare_parameter<std::int64_t>("tt.jpeg_quality", 95));
++      tt_config.score_threshold = config.score_threshold;
++      tt_config.nms_threshold = config.nms_threshold;
++      tt_config.logger_name = this->get_logger().get_name();
++      for (const auto & roi_label : config.roi_labels) {
++        tt_config.class_names.push_back(roi_label.name);
++      }
++      detector_ = std::make_unique<TrtYoloXDetector>(config, TrtYoloXDetector::HostOnly{});
++      tt_backend_ = std::make_unique<TtBackend>(tt_config);
++      RCLCPP_INFO(
++        this->get_logger(), "backend tt: inference on %s, deadline %d ms, %s upload",
++        tt_backend_->server_url().c_str(), tt_config.request_timeout_ms,
++        tt_config.image_format.c_str());
++    } else if (backend == "tensorrt") {
++      detector_ = std::make_unique<TrtYoloXDetector>(config);
++    } else {
++      throw std::invalid_argument("backend must be 'tensorrt' or 'tt' (got '" + backend + "')");
++    }
+   } catch (const std::exception & e) {
+     RCLCPP_ERROR(this->get_logger(), "%s", e.what());
+     rclcpp::shutdown();
+     return;
+   }
+-  RCLCPP_INFO(this->get_logger(), "GPU %d is selected for the inference!", config.gpu_id);
++  if (!tt_backend_) {
++    RCLCPP_INFO(this->get_logger(), "GPU %d is selected for the inference!", config.gpu_id);
++  }
+ 
+   timer_ =
+     rclcpp::create_timer(this, get_clock(), 100ms, std::bind(&TrtYoloXNode::onConnect, this));
+@@ -114,9 +143,45 @@ void TrtYoloXNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
+ {
+   stop_watch_ptr_->toc("processing_time", true);
+ 
+-  const auto result = detector_->detect(*msg);
++  const auto result =
++    tt_backend_ ? detector_->detect_with(
++                    *msg,
++                    [this](
++                      const cv::Mat & bgr, tensorrt_yolox::ObjectArray & objects,
++                      cv::Mat & mask) -> tl::expected<void, std::string> {
++                      auto inferred = tt_backend_->infer(bgr);
++                      if (!inferred) {
++                        return tl::make_unexpected(inferred.error());
++                      }
++                      for (const auto & o : inferred->objects) {
++                        tensorrt_yolox::Object object;
++                        object.x_offset = o.x_offset;
++                        object.y_offset = o.y_offset;
++                        object.width = o.width;
++                        object.height = o.height;
++                        object.score = o.score;
++                        object.type = o.type;
++                        objects.push_back(object);
++                      }
++                      mask = inferred->mask;
++                      last_tt_info_ = inferred->info;
++                      return {};
++                    })
++                : detector_->detect(*msg);
+   if (!result) {
+-    RCLCPP_ERROR(this->get_logger(), "detection failed: %s", result.error().c_str());
++    if (!tt_backend_) {
++      RCLCPP_ERROR(this->get_logger(), "detection failed: %s", result.error().c_str());
++    } else {
++      // a server that is down fails every frame at once: ten lines a second at 10 Hz. Each failed frame still publishes nothing.
++      const auto decision = failure_log_.admit(FailureLogGate::Clock::now());
++      if (decision.log && decision.suppressed > 0) {
++        RCLCPP_ERROR(
++          this->get_logger(), "detection failed: %s (%zu failure(s) since the last line not logged)", result.error().c_str(),
++          decision.suppressed);
++      } else if (decision.log) {
++        RCLCPP_ERROR(this->get_logger(), "detection failed: %s", result.error().c_str());
++      }
++    }
+     return;
+   }
+ 
+@@ -142,6 +207,14 @@ void TrtYoloXNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr msg)
+       "debug/processing_time_ms", processing_time_ms);
+     debug_publisher_->publish<autoware_internal_debug_msgs::msg::Float64Stamped>(
+       "debug/pipeline_latency_ms", pipeline_latency_ms);
++    if (tt_backend_) {
++      debug_publisher_->publish<autoware_internal_debug_msgs::msg::Float64Stamped>(
++        "debug/tt/roundtrip_ms", last_tt_info_.roundtrip_ms);
++      debug_publisher_->publish<autoware_internal_debug_msgs::msg::Float64Stamped>(
++        "debug/tt/server_total_ms", last_tt_info_.server_total_ms);
++      debug_publisher_->publish<autoware_internal_debug_msgs::msg::Float64Stamped>(
++        "debug/tt/request_bytes", static_cast<double>(last_tt_info_.request_bytes));
++    }
+   }
+ 
+   if (result->color_mask) {
+diff --git a/perception/autoware_tensorrt_yolox/src/tt_backend.cpp b/perception/autoware_tensorrt_yolox/src/tt_backend.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..442243d688285084711f23ad55770f3dad0d5696
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/src/tt_backend.cpp
+@@ -0,0 +1,430 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "autoware/tensorrt_yolox/tt_backend.hpp"
++
++#include <autoware/tt_client/tt_client.hpp>
++#include <opencv2/imgcodecs.hpp>
++#include <opencv2/imgproc.hpp>
++#include <rclcpp/logging.hpp>
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace autoware::tensorrt_yolox
++{
++namespace
++{
++namespace tt = autoware::tt_client;
++using nlohmann::json;
++
++// label.txt of the weights, the order of tt_yolox LABELS: the node indexes its remap tables with the same ids
++const char * const CLASS_ORDER[] = {"UNKNOWN", "CAR",        "TRUCK",  "BUS",
++                                    "BICYCLE", "MOTORBIKE",  "PEDESTRIAN", "ANIMAL"};
++
++[[noreturn]] void refuse(const std::string & what) { throw std::invalid_argument("backend tt: " + what); }
++
++void append_float(std::string & out, float value)
++{
++  char buf[40];
++  const auto result = std::to_chars(buf, buf + sizeof buf, value);  // shortest text that parses back to the same float
++  out.append(buf, result.ptr);
++}
++
++void validate(const TtBackendConfig & c)
++{
++  if (c.request_timeout_ms <= 0) {
++    refuse("tt.request_timeout_ms must be positive (got " + std::to_string(c.request_timeout_ms) + ")");
++  }
++  if (c.image_format != "jpeg" && c.image_format != "npy") {
++    refuse("tt.image_format must be 'jpeg' or 'npy' (got '" + c.image_format + "')");
++  }
++  if (c.jpeg_quality < 1 || c.jpeg_quality > 100) {
++    refuse("tt.jpeg_quality must lie in [1, 100] (got " + std::to_string(c.jpeg_quality) + ")");
++  }
++  if (!(c.score_threshold >= 0.0f && c.score_threshold <= 1.0f)) {
++    refuse("score_threshold must lie in [0, 1] (the server's limit), got " + std::to_string(c.score_threshold));
++  }
++  if (!(c.nms_threshold >= 0.0f && c.nms_threshold <= 1.0f)) {
++    refuse("nms_threshold must lie in [0, 1] (the server's limit), got " + std::to_string(c.nms_threshold));
++  }
++  if (c.camera_name.empty()) {
++    refuse("the camera name must not be empty");
++  }
++  const std::vector<std::string> expected_classes(std::begin(CLASS_ORDER), std::end(CLASS_ORDER));
++  if (c.class_names != expected_classes) {
++    refuse(
++      "label.txt must list exactly UNKNOWN, CAR, TRUCK, BUS, BICYCLE, MOTORBIKE, PEDESTRIAN, ANIMAL (the classes of the server's "
++      "model, " + std::to_string(c.class_names.size()) + " found)");
++  }
++}
++
++void log_to_rclcpp(const std::string & logger_name, tt::LogLevel level, const std::string & message)
++{
++  const auto logger = rclcpp::get_logger(logger_name + ".tt_client");
++  switch (level) {
++    case tt::LogLevel::Info:
++      RCLCPP_INFO(logger, "%s", message.c_str());
++      break;
++    case tt::LogLevel::Warn:
++      RCLCPP_WARN(logger, "%s", message.c_str());
++      break;
++    default:
++      RCLCPP_ERROR(logger, "%s", message.c_str());
++  }
++}
++
++// numpy .npy version 1.0 of a C-ordered uint8 H x W x 3 array: the header is padded so that the data starts at a multiple of 64
++std::string npy_header(int rows, int cols)
++{
++  std::string dict = "{'descr': '|u1', 'fortran_order': False, 'shape': (" + std::to_string(rows) + ", " +
++                     std::to_string(cols) + ", 3), }";
++  const std::size_t unpadded = 10 + dict.size() + 1;  // magic 6 + version 2 + length 2, the dict, the final newline
++  dict.append((64 - unpadded % 64) % 64, ' ');
++  dict += '\n';
++  std::string header("\x93NUMPY\x01\x00", 8);
++  header.push_back(static_cast<char>(dict.size() & 0xff));
++  header.push_back(static_cast<char>((dict.size() >> 8) & 0xff));
++  return header + dict;
++}
++
++const json * member(const json & object, const char * key)
++{
++  const auto it = object.find(key);
++  return it == object.end() ? nullptr : &*it;
++}
++
++// an integral JSON number inside [lo, hi]; the error names the field
++tl::expected<std::int64_t, std::string> integer_in(
++  const json & value, const std::string & name, std::int64_t lo, std::int64_t hi)
++{
++  if (!value.is_number_integer()) {
++    return tl::make_unexpected(name + " is not an integer");
++  }
++  const std::int64_t v = value.get<std::int64_t>();
++  if (v < lo || v > hi) {
++    return tl::make_unexpected(name + " " + std::to_string(v) + " is outside [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
++  }
++  return v;
++}
++}  // namespace
++
++FailureLogGate::Decision FailureLogGate::admit(Clock::time_point now)
++{
++  if (!written_ || now - last_written_ >= period_) {
++    const Decision decision{true, suppressed_};
++    written_ = true;
++    last_written_ = now;
++    suppressed_ = 0;
++    return decision;
++  }
++  ++suppressed_;
++  return Decision{false, 0};
++}
++
++std::string build_tt_params_json(float score_threshold, float nms_threshold)
++{
++  std::string params = R"({"score_threshold":)";
++  append_float(params, score_threshold);
++  params += R"(,"nms_threshold":)";
++  append_float(params, nms_threshold);
++  params += R"(,"is_roi_overlap_segmentation":false,"is_publish_color_mask":false})";
++  return params;
++}
++
++tl::expected<std::string, std::string> build_tt_request(const cv::Mat & bgr, const TtBackendConfig & config)
++{
++  if (bgr.empty() || bgr.type() != CV_8UC3) {
++    return tl::make_unexpected(std::string("the image is not a non-empty BGR8 (CV_8UC3) matrix"));
++  }
++  if (bgr.cols < 2 || bgr.rows < 2 || bgr.cols > TT_MAX_IMAGE_SIDE || bgr.rows > TT_MAX_IMAGE_SIDE) {
++    return tl::make_unexpected(
++      "the image of " + std::to_string(bgr.cols) + "x" + std::to_string(bgr.rows) + " pixels is outside what the server accepts (2 .. " +
++      std::to_string(TT_MAX_IMAGE_SIDE) + " per side)");
++  }
++  std::string body;
++  const auto begin_body = [&](std::size_t payload_bytes) {
++    body.reserve(payload_bytes / 3 * 4 + 512);
++    body += R"({"images":[{"camera":)";
++    body += json(config.camera_name).dump();
++    body += R"(,"data":")";
++  };
++  const auto end_body = [&](const char * format) {
++    body += R"(","format":")";
++    body += format;
++    body += R"("}],"params":)";
++    body += build_tt_params_json(config.score_threshold, config.nms_threshold);
++    body += '}';
++  };
++  if (config.image_format == "jpeg") {
++    std::vector<unsigned char> jpeg;
++    if (!cv::imencode(".jpg", bgr, jpeg, {cv::IMWRITE_JPEG_QUALITY, config.jpeg_quality})) {
++      return tl::make_unexpected(std::string("cv::imencode failed"));
++    }
++    begin_body(jpeg.size());
++    tt::base64_encode_append(body, jpeg.data(), jpeg.size());
++    end_body("jpeg");
++  } else {
++    cv::Mat rgb;
++    cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);  // the server wants RGB; cvtColor returns a continuous matrix
++    const std::string header = npy_header(rgb.rows, rgb.cols);
++    const std::size_t data_bytes = static_cast<std::size_t>(rgb.rows) * rgb.cols * 3;
++    std::string npy;
++    npy.reserve(header.size() + data_bytes);
++    npy += header;
++    npy.append(reinterpret_cast<const char *>(rgb.data), data_bytes);
++    begin_body(npy.size());
++    tt::base64_encode_append(body, npy.data(), npy.size());
++    end_body("npy");
++  }
++  return body;
++}
++
++tl::expected<TtInference, std::string> parse_tt_reply(
++  const json & reply, const cv::Size & image_size, const std::vector<std::string> & class_names)
++{
++  try {
++    if (!reply.is_object()) {
++      return tl::make_unexpected(std::string("the reply is not a JSON object"));
++    }
++    const auto * model = member(reply, "model");
++    if (model == nullptr || !model->is_string() || model->get<std::string>() != TT_MODEL_NAME) {
++      return tl::make_unexpected(std::string("the reply is not from model ") + TT_MODEL_NAME);
++    }
++    TtInference result;
++
++    // ---- meta: the image the server decoded and the mask it made
++    const auto * meta = member(reply, "meta");
++    if (meta == nullptr || !meta->is_object()) {
++      return tl::make_unexpected(std::string("the reply has no meta object"));
++    }
++    const auto read_hw = [&](const char * key) -> tl::expected<cv::Size, std::string> {
++      const auto * hw = member(*meta, key);
++      if (hw == nullptr || !hw->is_array() || hw->size() != 2) {
++        return tl::make_unexpected(std::string("meta.") + key + " is not [height, width]");
++      }
++      const auto h = integer_in((*hw)[0], std::string("meta.") + key + "[0]", 1, TT_MAX_IMAGE_SIDE);
++      const auto w = integer_in((*hw)[1], std::string("meta.") + key + "[1]", 1, TT_MAX_IMAGE_SIDE);
++      if (!h) {
++        return tl::make_unexpected(h.error());
++      }
++      if (!w) {
++        return tl::make_unexpected(w.error());
++      }
++      return cv::Size(static_cast<int>(*w), static_cast<int>(*h));
++    };
++    const auto image_hw = read_hw("image_hw");
++    if (!image_hw) {
++      return tl::make_unexpected(image_hw.error());
++    }
++    if (*image_hw != image_size) {
++      return tl::make_unexpected(
++        "meta.image_hw is " + std::to_string(image_hw->height) + "x" + std::to_string(image_hw->width) + " but the image sent is " +
++        std::to_string(image_size.height) + "x" + std::to_string(image_size.width));
++    }
++    const auto mask_hw = read_hw("mask_hw");
++    if (!mask_hw) {
++      return tl::make_unexpected(mask_hw.error());
++    }
++    // the mask is the network's class map cropped to the un-letterboxed region: the image's aspect ratio, at most the 960 pixels of the
++    // network output on a side (the library: out_w = int(w * s), out_h = int(h * s) with s = min(960 / w, 960 / h))
++    if (
++      mask_hw->width > TT_MAX_MASK_SIDE || mask_hw->height > TT_MAX_MASK_SIDE ||
++      std::abs(static_cast<std::int64_t>(mask_hw->width) * image_size.height - static_cast<std::int64_t>(mask_hw->height) * image_size.width) >
++        std::max(image_size.width, image_size.height)) {
++      return tl::make_unexpected(
++        "meta.mask_hw " + std::to_string(mask_hw->height) + "x" + std::to_string(mask_hw->width) + " does not have the aspect ratio of the " +
++        std::to_string(image_size.height) + "x" + std::to_string(image_size.width) + " image");
++    }
++
++    // ---- rois: the published objects of the node (class id, box in image pixels, score)
++    const auto * rois = member(reply, "rois");
++    if (rois == nullptr || !rois->is_array()) {
++      return tl::make_unexpected(std::string("the reply has no rois array"));
++    }
++    if (rois->size() > TT_MAX_ROIS) {
++      return tl::make_unexpected(
++        "rois has " + std::to_string(rois->size()) + " entries, more than the " + std::to_string(TT_MAX_ROIS) + " anchors of the network output");
++    }
++    result.objects.reserve(rois->size());
++    for (std::size_t i = 0; i < rois->size(); ++i) {
++      const json & roi = (*rois)[i];
++      const std::string at = "rois[" + std::to_string(i) + "].";
++      if (!roi.is_object()) {
++        return tl::make_unexpected(at + " is not an object");
++      }
++      std::int64_t v[5] = {0, 0, 0, 0, 0};
++      const char * const keys[5] = {"x_offset", "y_offset", "width", "height", "label_id"};
++      const std::int64_t his[5] = {image_size.width, image_size.height, image_size.width, image_size.height,
++                                   static_cast<std::int64_t>(class_names.size()) - 1};
++      for (int k = 0; k < 5; ++k) {
++        const auto * field = member(roi, keys[k]);
++        if (field == nullptr) {
++          return tl::make_unexpected(at + keys[k] + " is missing");
++        }
++        const auto value = integer_in(*field, at + keys[k], 0, his[k]);
++        if (!value) {
++          return tl::make_unexpected(value.error());
++        }
++        v[k] = *value;
++      }
++      if (v[0] + v[2] > image_size.width || v[1] + v[3] > image_size.height) {
++        return tl::make_unexpected(at + "box (x " + std::to_string(v[0]) + " + width " + std::to_string(v[2]) + ", y " + std::to_string(v[1]) + " + height " + std::to_string(v[3]) + ") leaves the image");
++      }
++      const auto * score = member(roi, "score");
++      if (score == nullptr || !score->is_number() || !std::isfinite(score->get<double>()) || score->get<double>() < 0.0 || score->get<double>() > 1.0) {
++        return tl::make_unexpected(at + "score is missing, not finite or outside [0, 1]");
++      }
++      const auto * label = member(roi, "label");
++      if (label != nullptr && (!label->is_string() || label->get<std::string>() != class_names[static_cast<std::size_t>(v[4])])) {
++        return tl::make_unexpected(at + "label " + label->dump() + " is not label.txt entry " + std::to_string(v[4]) + " (" + class_names[static_cast<std::size_t>(v[4])] + ")");
++      }
++      TtObject object;
++      object.x_offset = static_cast<std::int32_t>(v[0]);
++      object.y_offset = static_cast<std::int32_t>(v[1]);
++      object.width = static_cast<std::int32_t>(v[2]);
++      object.height = static_cast<std::int32_t>(v[3]);
++      object.score = static_cast<float>(score->get<double>());
++      object.type = static_cast<std::int32_t>(v[4]);
++      result.objects.push_back(object);
++    }
++
++    // ---- semseg: the class map as a PNG
++    const auto * semseg = member(reply, "semseg");
++    if (semseg == nullptr || !semseg->is_object()) {
++      return tl::make_unexpected(std::string("the reply has no semseg object (the model has a segmentation head)"));
++    }
++    const auto * format = member(*semseg, "format");
++    const auto * dtype = member(*semseg, "dtype");
++    const auto * shape = member(*semseg, "shape");
++    const auto * data = member(*semseg, "data");
++    if (format == nullptr || !format->is_string() || format->get<std::string>() != "png") {
++      return tl::make_unexpected(std::string("semseg.format is not png"));
++    }
++    if (dtype == nullptr || !dtype->is_string() || dtype->get<std::string>() != "uint8") {
++      return tl::make_unexpected(std::string("semseg.dtype is not uint8"));
++    }
++    if (
++      shape == nullptr || !shape->is_array() || shape->size() != 2 || !(*shape)[0].is_number_integer() || !(*shape)[1].is_number_integer() ||
++      (*shape)[0].get<std::int64_t>() != mask_hw->height || (*shape)[1].get<std::int64_t>() != mask_hw->width) {
++      return tl::make_unexpected(std::string("semseg.shape is not meta.mask_hw"));
++    }
++    if (data == nullptr || !data->is_string()) {
++      return tl::make_unexpected(std::string("semseg.data is missing"));
++    }
++    const auto png = tt::base64_decode(data->get<std::string>());
++    if (!png || png->empty()) {
++      return tl::make_unexpected(std::string("semseg.data is not valid base64"));
++    }
++    // the PNG's own header gives the size before cv::imdecode allocates it: signature (8 bytes), IHDR chunk length (4) and type (4), then the
++    // width and the height as big-endian uint32. A reply whose PNG claims another size than meta.mask_hw never reaches the decoder.
++    static const unsigned char png_signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
++    if (png->size() < 24 || std::memcmp(png->data(), png_signature, 8) != 0 || std::memcmp(png->data() + 12, "IHDR", 4) != 0) {
++      return tl::make_unexpected(std::string("semseg.data is not a PNG (signature or IHDR chunk missing)"));
++    }
++    const auto be32 = [&](std::size_t at) {
++      const auto * b = reinterpret_cast<const unsigned char *>(png->data()) + at;
++      return (static_cast<std::uint64_t>(b[0]) << 24) | (static_cast<std::uint64_t>(b[1]) << 16) | (static_cast<std::uint64_t>(b[2]) << 8) |
++             static_cast<std::uint64_t>(b[3]);
++    };
++    const std::uint64_t png_w = be32(16);
++    const std::uint64_t png_h = be32(20);
++    if (png_w != static_cast<std::uint64_t>(mask_hw->width) || png_h != static_cast<std::uint64_t>(mask_hw->height)) {
++      return tl::make_unexpected(
++        "semseg.data PNG header says " + std::to_string(png_h) + "x" + std::to_string(png_w) + " but meta.mask_hw is " +
++        std::to_string(mask_hw->height) + "x" + std::to_string(mask_hw->width));
++    }
++    cv::Mat decoded = cv::imdecode(cv::Mat(1, static_cast<int>(png->size()), CV_8UC1, const_cast<char *>(png->data())), cv::IMREAD_UNCHANGED);
++    if (decoded.empty() || decoded.type() != CV_8UC1 || decoded.size() != *mask_hw) {
++      return tl::make_unexpected(
++        "semseg.data is not an 8-bit grey PNG of " + std::to_string(mask_hw->height) + "x" + std::to_string(mask_hw->width) +
++        (decoded.empty() ? std::string(" (cv::imdecode failed)") : " (got " + std::to_string(decoded.rows) + "x" + std::to_string(decoded.cols) + " type " + std::to_string(decoded.type()) + ")"));
++    }
++    double max_value = 0.0;
++    cv::minMaxLoc(decoded, nullptr, &max_value);
++    if (max_value >= TT_SEG_CLASSES) {
++      return tl::make_unexpected("semseg holds class id " + std::to_string(static_cast<int>(max_value)) + ", the model has " + std::to_string(TT_SEG_CLASSES) + " classes");
++    }
++    result.mask = decoded;
++
++    const auto * timing = member(reply, "timing_ms");
++    if (timing != nullptr && timing->is_object()) {
++      const auto * total = member(*timing, "total");
++      if (total != nullptr && total->is_number() && std::isfinite(total->get<double>())) {
++        result.info.server_total_ms = total->get<double>();
++      }
++    }
++    return result;
++  } catch (const json::exception & e) {
++    return tl::make_unexpected(std::string("malformed reply: ") + e.what());
++  } catch (const cv::Exception & e) {
++    return tl::make_unexpected(std::string("semseg.data: ") + e.what());
++  }
++}
++
++TtBackend::TtBackend(const TtBackendConfig & config) : config_(config)
++{
++  validate(config_);
++  server_url_ = config_.server_url.empty() ? std::string(TT_DEFAULT_SERVER_URL) : config_.server_url;
++  if (server_url_.rfind("http://", 0) != 0 && server_url_.rfind("https://", 0) != 0) {
++    refuse("tt.server_url must start with http:// or https:// (got '" + server_url_ + "')");
++  }
++  tt::ClientConfig client_config;
++  client_config.base_url = server_url_;
++  client_config.expected_model = TT_MODEL_NAME;
++  client_config.request_timeout_ms = config_.request_timeout_ms;
++  const std::string logger_name = config_.logger_name;
++  client_ = std::make_unique<tt::Client>(
++    client_config, [logger_name](tt::LogLevel level, const std::string & message) {
++      log_to_rclcpp(logger_name, level, message);
++    });
++}
++
++TtBackend::~TtBackend() = default;
++
++tl::expected<TtInference, std::string> TtBackend::infer(const cv::Mat & bgr)
++{
++  try {
++    const auto body = build_tt_request(bgr, config_);
++    if (!body) {
++      return tl::make_unexpected("tt: " + body.error());
++    }
++    const auto start = std::chrono::steady_clock::now();
++    const auto reply = client_->predict(*body);
++    const double roundtrip_ms =
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    if (!reply) {
++      return tl::make_unexpected(tt::describe(reply.error()));
++    }
++    auto parsed = parse_tt_reply(*reply, bgr.size(), config_.class_names);
++    if (!parsed) {
++      return tl::make_unexpected("tt: " + parsed.error());
++    }
++    parsed->info.roundtrip_ms = roundtrip_ms;
++    parsed->info.request_bytes = body->size();
++    return parsed;
++  } catch (const std::exception & e) {  // the node must never die of one frame
++    return tl::make_unexpected(std::string("tt: unexpected exception: ") + e.what());
++  }
++}
++
++}  // namespace autoware::tensorrt_yolox
+diff --git a/perception/autoware_tensorrt_yolox/test/data/gen_yolox_fixtures.py b/perception/autoware_tensorrt_yolox/test/data/gen_yolox_fixtures.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fe9cb387314ee27eb662208aa87bdede960b25b
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/test/data/gen_yolox_fixtures.py
+@@ -0,0 +1,95 @@
++#!/usr/bin/env python3
++# Copyright 2026 tt-autoware contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Writes the fixtures of the tt backend tests with the REAL encoders of the YOLOX server package, so that field names, rounding, label
++ids and the PNG of the class map are the server's, not a guess. Run it INSIDE the model image (no device, no weights):
++
++  docker run --rm --user 0:0 --entrypoint python3 -e PYTHONPATH=/opt/tt-metal \\
++      -v <this dir>:/out -v <this dir>/gen_yolox_fixtures.py:/gen.py:ro tt-model/yolox-p150:a4a43cce1dfa /gen.py /out
++
++Files written next to the script:
++  yolox_reply_sample.json   the reply of a 1920x1080 frame with six objects (every class but ANIMAL; scores to 6 decimals): Detections2D.to_dict()
++                            of tt_yolox (host/output.py to_detections2d) with the class map ((x // 60) + (y // 45)) % 16 at 540 x 960 as PNG
++  yolox_reply_empty.json    the same frame with no object and an all-zero class map
++  yolox_npy_fixture.json    numpy's own .npy bytes (hex) for a 16 x 24 RGB image whose pixels the C++ test regenerates, and numpy's header of
++                            three more shapes: the request writer must produce the same bytes
++The class map and the RGB image are plain formulas (below) so the C++ test regenerates them instead of storing them.
++"""
++import io
++import json
++import sys
++
++import numpy as np
++
++from tt_yolox.api import YOLOX
++from tt_yolox.host.labels import default_tables
++from tt_yolox.host.output import to_detections2d
++from tt_yolox.host.postprocess import Detection, YoloxResult
++from tt_yolox.host.preprocess import prepare_image
++
++
++def class_map(h, w):
++    y, x = np.mgrid[0:h, 0:w]
++    return (((x // 60) + (y // 45)) % 16).astype(np.uint8)
++
++
++def rgb_formula(rows, cols):
++    y, x = np.mgrid[0:rows, 0:cols]
++    r = (x * 7 + y * 3) % 256
++    g = (x * 5 + y * 11 + 17) % 256
++    b = (x * 13 + y * 2 + 101) % 256
++    return np.stack([r, g, b], axis=2).astype(np.uint8)
++
++
++def reply(dets, mask, w=1920, h=1080):
++    tables = default_tables()
++    prep = prepare_image(np.zeros((h, w, 3), np.uint8))
++    m_h, m_w = prep.geometry.mask_hw
++    assert mask.shape == (m_h, m_w), (mask.shape, (m_h, m_w))
++    res = YoloxResult(dets, mask, mask, len(dets))
++    out = to_detections2d(res, prep.geometry, tables, model=YOLOX.MODEL_NAME, variant="clip6")
++    out.timing_ms.update({"decode": 11.2, "preprocess": 3.1, "device": 8.9, "postprocess": 1.5, "model_call": 30.1, "total": 48.9})
++    return out.to_dict()
++
++
++def main(out_dir):
++    tables = default_tables()
++    cid = lambda t: tables.roi_labels[t].class_id  # noqa: E731
++    # (x, y, w, h, score float32, model class): CAR, PEDESTRIAN, TRUCK, UNKNOWN, BICYCLE, BUS; one box touches the right / bottom edge
++    spec = [(100, 200, 300, 150, 0.912345678, 1), (1500, 700, 120, 330, 0.81, 6), (800, 300, 400, 250, 0.7777777, 2),
++            (50, 50, 40, 60, 0.55, 0), (1200, 900, 719, 179, 0.4321, 4), (300, 600, 200, 120, 0.36, 3)]
++    dets = [Detection(x, y, bw, bh, float(np.float32(s)), t, cid(t)) for x, y, bw, bh, s, t in spec]
++    mask = class_map(540, 960)
++    with open(f"{out_dir}/yolox_reply_sample.json", "w") as f:
++        json.dump(reply(dets, mask), f, indent=1, sort_keys=False)
++    with open(f"{out_dir}/yolox_reply_empty.json", "w") as f:
++        json.dump(reply([], np.zeros((540, 960), np.uint8)), f, indent=1)
++    rgb = rgb_formula(16, 24)
++    buf = io.BytesIO()
++    np.save(buf, rgb, allow_pickle=False)
++    headers = {}
++    for shape in ((1080, 1920, 3), (2, 2, 3), (8192, 8192, 3)):
++        hb = io.BytesIO()
++        np.lib.format.write_array_header_1_0(hb, {"descr": "|u1", "fortran_order": False, "shape": shape})
++        headers["%dx%d" % (shape[0], shape[1])] = hb.getvalue().hex()
++    with open(f"{out_dir}/yolox_npy_fixture.json", "w") as f:
++        json.dump({"rows": 16, "cols": 24, "formula": "r=(7x+3y)%256 g=(5x+11y+17)%256 b=(13x+2y+101)%256", "npy_hex": buf.getvalue().hex(),
++                   "headers_hex": headers, "numpy": np.__version__}, f, indent=1)
++    d = reply(dets, mask)
++    print("wrote 3 fixtures; reply keys", sorted(d), "num_detections", d["num_detections"], "semseg PNG base64 chars", len(d["semseg"]["data"]),
++          "rois", [(r["label"], r["autoware_label"], r["score"]) for r in d["rois"]])
++
++
++if __name__ == "__main__":
++    main(sys.argv[1] if len(sys.argv) > 1 else ".")
+diff --git a/perception/autoware_tensorrt_yolox/test/data/yolox_npy_fixture.json b/perception/autoware_tensorrt_yolox/test/data/yolox_npy_fixture.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7b06712c3acd93246f0f4c6a2e5519e684d6b56
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/test/data/yolox_npy_fixture.json
+@@ -0,0 +1,12 @@
++{
++ "rows": 16,
++ "cols": 24,
++ "formula": "r=(7x+3y)%256 g=(5x+11y+17)%256 b=(13x+2y+101)%256",
++ "npy_hex": "934e554d5059010076007b276465736372273a20277c7531272c2027666f727472616e5f6f72646572273a2046616c73652c20277368617065273a202831362c2032342c2033292c207d20202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020200a0011650716720e1b7f15208c1c2599232aa62a2fb33134c03839cd3f3eda4643e74d48f4544d015b520e62571b695c287061357766427e6b4f85705c8c7569937a769a7f83a18490031c670a2174112681182b8e1f309b2635a82d3ab5343fc23b44cf4249dc494ee95053f65758035e5d1065621d6c672a736c377a7144817651887b5e8f806b9685789d8a85a48f920627690d2c761431831b3690223b9d2940aa3045b7374ac43e4fd14554de4c59eb535ef85a6305616812686d1f6f722c7677397d7c468481538b8660928b6d99907aa09587a79a9409326b103778173c851e419225469f2c4bac3350b93a55c6415ad3485fe04f64ed5669fa5d6e076473146b7821727d2e79823b808748878c558e916295966f9c9b7ca3a089aaa5960c3d6d13427a1a4787214c942851a12f56ae365bbb3d60c84465d54b6ae2526fef5974fc607909677e166e83237588307c8d3d83924a8a9757919c6498a1719fa67ea6ab8badb0980f486f164d7c1d52892457962b5ca33261b03966bd406bca4770d74e75e4557af15c7ffe63840b6a8918718e257893327f983f869d4c8da25994a7669bac73a2b180a9b68db0bb9a12537119587e205d8b2762982e67a5356cb23c71bf4376cc4a7bd95180e65885f35f8a00668f0d6d941a7499277b9e3482a34189a84e90ad5b97b2689eb775a5bc82acc18fb3c69c155e731c638023688d2a6d9a3172a73877b43f7cc14681ce4d86db548be85b90f5629502699a0f709f1c77a4297ea93685ae438cb35093b85d9abd6aa1c277a8c784afcc91b6d19e1869751f6e8226738f2d789c347da93b82b64287c3498cd05091dd5796ea5e9bf765a0046ca51173aa1e7aaf2b81b43888b9458fbe5296c35f9dc86ca4cd79abd286b2d793b9dca01b7477227984297e9130839e3788ab3e8db84592c54c97d2539cdf5aa1ec61a6f968ab066fb01376b5207dba2d84bf3a8bc44792c95499ce61a0d36ea7d87baedd88b5e295bce7a21e7f792584862c8993338ea03a93ad4198ba489dc74fa2d456a7e15dacee64b1fb6bb60872bb1579c02280c52f87ca3c8ecf4995d4569cd963a3de70aae37db1e88ab8ed97bff2a4218a7b288f882f94953699a23d9eaf44a3bc4ba8c952add659b2e360b7f067bcfd6ec10a75c6177ccb2483d0318ad53e91da4b98df589fe465a6e972adee7fb4f38cbbf899c2fda624957d2b9a8a329f9739a4a440a9b147aebe4eb3cb55b8d85cbde563c2f26ac7ff71cc0c78d1197fd62686db338de04094e54d9bea5aa2ef67a9f474b0f981b7fe8ebe039bc508a827a07f2ea58c35aa993cafa643b4b34ab9c051becd58c3da5fc8e766cdf46dd20174d70e7bdc1b82e12889e63590eb4297f04f9ef55ca5fa69acff76b30483ba0990c10e9dc813aa2aab8131b08e38b59b3fbaa846bfb54dc4c254c9cf5bcedc62d3e969d8f670dd0377e2107ee71d85ec2a8cf13793f6449afb51a1005ea8056baf0a78b60f85bd1492c4199fcb1eac2db68334bb903bc09d42c5aa49cab750cfc457d4d15ed9de65deeb6ce3f873e8057aed1281f21f88f72c8ffc399601469d0653a40b60ab106db2157ab91a87c01f94c724a1ce29ae",
++ "headers_hex": {
++  "1080x1920": "934e554d5059010076007b276465736372273a20277c7531272c2027666f727472616e5f6f72646572273a2046616c73652c20277368617065273a2028313038302c20313932302c2033292c207d202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020200a",
++  "2x2": "934e554d5059010076007b276465736372273a20277c7531272c2027666f727472616e5f6f72646572273a2046616c73652c20277368617065273a2028322c20322c2033292c207d202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020200a",
++  "8192x8192": "934e554d5059010076007b276465736372273a20277c7531272c2027666f727472616e5f6f72646572273a2046616c73652c20277368617065273a2028383139322c20383139322c2033292c207d202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020200a"
++ },
++ "numpy": "1.26.4"
++}
+\ No newline at end of file
+diff --git a/perception/autoware_tensorrt_yolox/test/data/yolox_reply_empty.json b/perception/autoware_tensorrt_yolox/test/data/yolox_reply_empty.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6577c6b5507b58ba46e16e420dcbe8c806d4496
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/test/data/yolox_reply_empty.json
+@@ -0,0 +1,37 @@
++{
++ "model": "yolox-p150",
++ "frame_id": "camera",
++ "meta": {
++  "variant": "clip6",
++  "image_hw": [
++   1080,
++   1920
++  ],
++  "mask_hw": [
++   540,
++   960
++  ],
++  "scale": 0.5
++ },
++ "timing_ms": {
++  "decode": 11.2,
++  "preprocess": 3.1,
++  "device": 8.9,
++  "postprocess": 1.5,
++  "model_call": 30.1,
++  "total": 48.9
++ },
++ "num_detections": 0,
++ "detections": [],
++ "semseg": {
++  "format": "png",
++  "key": "mask",
++  "dtype": "uint8",
++  "shape": [
++   540,
++   960
++  ],
++  "data": "iVBORw0KGgoAAAANSUhEUgAAA8AAAAIcCAAAAAAcNpinAAACDklEQVR4nO3BMQEAAADCoPVPbQsvoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAhwHrhQABNIfwewAAAABJRU5ErkJggg=="
++ },
++ "rois": []
++}
+\ No newline at end of file
+diff --git a/perception/autoware_tensorrt_yolox/test/data/yolox_reply_sample.json b/perception/autoware_tensorrt_yolox/test/data/yolox_reply_sample.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..400e52f38daf4127a33a55d8d1c37b3f50bd4e2c
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/test/data/yolox_reply_sample.json
+@@ -0,0 +1,165 @@
++{
++ "model": "yolox-p150",
++ "frame_id": "camera",
++ "meta": {
++  "variant": "clip6",
++  "image_hw": [
++   1080,
++   1920
++  ],
++  "mask_hw": [
++   540,
++   960
++  ],
++  "scale": 0.5
++ },
++ "timing_ms": {
++  "decode": 11.2,
++  "preprocess": 3.1,
++  "device": 8.9,
++  "postprocess": 1.5,
++  "model_call": 30.1,
++  "total": 48.9
++ },
++ "num_detections": 6,
++ "detections": [
++  {
++   "label": "CAR",
++   "label_id": 1,
++   "score": 0.9123,
++   "box_xyxy": [
++    100.0,
++    200.0,
++    400.0,
++    350.0
++   ]
++  },
++  {
++   "label": "PEDESTRIAN",
++   "label_id": 6,
++   "score": 0.81,
++   "box_xyxy": [
++    1500.0,
++    700.0,
++    1620.0,
++    1030.0
++   ]
++  },
++  {
++   "label": "TRUCK",
++   "label_id": 2,
++   "score": 0.7778,
++   "box_xyxy": [
++    800.0,
++    300.0,
++    1200.0,
++    550.0
++   ]
++  },
++  {
++   "label": "UNKNOWN",
++   "label_id": 0,
++   "score": 0.55,
++   "box_xyxy": [
++    50.0,
++    50.0,
++    90.0,
++    110.0
++   ]
++  },
++  {
++   "label": "BICYCLE",
++   "label_id": 4,
++   "score": 0.4321,
++   "box_xyxy": [
++    1200.0,
++    900.0,
++    1919.0,
++    1079.0
++   ]
++  },
++  {
++   "label": "BUS",
++   "label_id": 3,
++   "score": 0.36,
++   "box_xyxy": [
++    300.0,
++    600.0,
++    500.0,
++    720.0
++   ]
++  }
++ ],
++ "semseg": {
++  "format": "png",
++  "key": "mask",
++  "dtype": "uint8",
++  "shape": [
++   540,
++   960
++  ],
++  "data": "iVBORw0KGgoAAAANSUhEUgAAA8AAAAIcCAAAAAAcNpinAAAGoElEQVR4nO3VMWoDMBBFwSjo/nfVDVKkNhiWWH7OTP/Z6rHra2DZ2tpe3X4PtsBlAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhbK3J2NbWdrw9g60PDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFsr8HY1tb217l01weGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAELbXYGxr+0nbc+nuZOsDQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAjbazC2tX237bl099bWB4YwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQttdgbGv7F9tz6W5x6wNDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCNtrMLa1feRcuvvftj4whAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChrC9BmPbz96eS3dtn+cDQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAjbazC2ff/tuXTX9jVbHxjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFD2F6Dse1rtufSXdv33/rAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGML2Goxtn3cu3bX97K0PDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFsr8H4v23Ppbu2to/4wBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCBAxhAoYwAUOYgCFMwBAmYAgTMIQJGMIEDGEChjABQ5iAIUzAECZgCBMwhAkYwgQMYQKGMAFDmIAhTMAQJmAIEzCECRjCfgAYLQ9acGew2wAAAABJRU5ErkJggg=="
++ },
++ "rois": [
++  {
++   "x_offset": 100,
++   "y_offset": 200,
++   "width": 300,
++   "height": 150,
++   "label": "CAR",
++   "label_id": 1,
++   "autoware_label": 1,
++   "score": 0.912346
++  },
++  {
++   "x_offset": 1500,
++   "y_offset": 700,
++   "width": 120,
++   "height": 330,
++   "label": "PEDESTRIAN",
++   "label_id": 6,
++   "autoware_label": 7,
++   "score": 0.81
++  },
++  {
++   "x_offset": 800,
++   "y_offset": 300,
++   "width": 400,
++   "height": 250,
++   "label": "TRUCK",
++   "label_id": 2,
++   "autoware_label": 2,
++   "score": 0.777778
++  },
++  {
++   "x_offset": 50,
++   "y_offset": 50,
++   "width": 40,
++   "height": 60,
++   "label": "UNKNOWN",
++   "label_id": 0,
++   "autoware_label": 9,
++   "score": 0.55
++  },
++  {
++   "x_offset": 1200,
++   "y_offset": 900,
++   "width": 719,
++   "height": 179,
++   "label": "BICYCLE",
++   "label_id": 4,
++   "autoware_label": 6,
++   "score": 0.4321
++  },
++  {
++   "x_offset": 300,
++   "y_offset": 600,
++   "width": 200,
++   "height": 120,
++   "label": "BUS",
++   "label_id": 3,
++   "autoware_label": 3,
++   "score": 0.36
++  }
++ ]
++}
+\ No newline at end of file
+diff --git a/perception/autoware_tensorrt_yolox/test/fake_yolox_server.py b/perception/autoware_tensorrt_yolox/test/fake_yolox_server.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..30ed535383b33f3a991ed78a9f18ec6c9ec52b51
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/test/fake_yolox_server.py
+@@ -0,0 +1,581 @@
++#!/usr/bin/env python3
++# Copyright 2026 tt-autoware contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Fake YOLOX server (the wire contract of tt-model/yolox-p150) for the autoware_tensorrt_yolox tests.
++Standard library only (Python 3.8+); no chip, no numpy, no Pillow.
++
++    fake_yolox_server.py [--host 0.0.0.0] [--port 20000] [--ctl-port 0] [--portfile F] [--service-ms 1.0] [-v]
++
++Routes: GET /health, GET /info, POST /predict. /predict is validated like the real server (FastAPI extra="forbid" gives a 422 with a LIST
++`detail` for an unknown or misspelled key; InputError gives a 400 with a string `detail`): `images` exactly one entry {camera, data, format,
++...}, `data` strict base64 of a JPEG (SOI marker, SOF dimensions, EOI marker), a PNG (IHDR) or a numpy .npy (version 1.x header, descr |u1,
++C order, shape (H, W, 3), exact payload size), every side 2 .. 8192, `params` limited to the five RUNTIME_PARAMS with their ranges (a bool
++must be a JSON boolean). The reply has the real shape (tt_yolox host/output.py via ttaw Detections2D.to_dict): model, frame_id, meta
++{variant, image_hw, mask_hw, scale}, timing_ms, num_detections, detections, semseg {format png, key mask, dtype uint8, shape, data}, rois;
++the boxes are three fixed fractions of the image (like the package's StubModel), filtered by params.score_threshold, the mask is the pattern
++((x // 60) + (y // 45)) % 16 at the size the model would return (the network's 960 pixels on the long side), written as a PNG with zlib only.
++Like the real device /predict is serialised behind one lock (an abandoned request keeps it), /health does not take it.
++
++Control (POST /ctl on 127.0.0.1, a JSON object, reply {"ok": true}); an ACTION is an object with any of
++    delay_ms   sleep this long (inside the device lock) before replying
++    status     HTTP status to answer instead of the normal reply; 503 and 4xx answer before the lock, 5xx after the delay
++    detail     the {"detail": ...} text of that status (a list is allowed: the 422 shape)
++    drop       "close" (FIN, no reply) or "reset" (RST) after the request was read
++    hang       true: never reply (until "release" or "reset")
++    raw_body   answer 200 with this text instead of JSON
++    health     (health actions only) "ok" | "starting" | "error"
++    model      model name to report (in /health and in the reply)
++    patch      object merged (top level, shallow) into the reply, e.g. {"meta": {...}} or {"rois": [...]}
++keys of the control object: predict / health (sticky action; {} clears), predict_queue / health_queue (consumed one per request first),
++starting (true: /health says starting and /predict answers 503), service_ms, reply (path of a JSON file served verbatim instead of the
++generated reply, "" = back to generated), release, reset.
++GET /stats on the control port: connections, predict_count, health_count, peak_inflight, requests (one record per /predict: the image
++format, size, byte counts, crc32 of the decoded pixels for npy, params, headers, body size, connection id).
++"""
++import argparse
++import base64
++import binascii
++import copy
++import json
++import math
++import os
++import re
++import signal
++import socket
++import struct
++import sys
++import threading
++import time
++import zlib
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++MODEL = "yolox-p150"
++LABELS = ("UNKNOWN", "CAR", "TRUCK", "BUS", "BICYCLE", "MOTORBIKE", "PEDESTRIAN", "ANIMAL")
++AUTOWARE_LABEL = {"UNKNOWN": 9, "CAR": 1, "TRUCK": 2, "BUS": 3, "BICYCLE": 6, "MOTORBIKE": 5, "PEDESTRIAN": 7, "ANIMAL": 8}
++TOP_KEYS = {"points", "sweeps", "images", "calibration", "stream", "inputs", "params", "output_format"}
++IMAGE_KEYS = {"camera", "data", "format", "intrinsics", "T_ref_from_camera", "distortion", "timestamp_s"}
++RUNTIME_PARAMS = {  # ttaw RUNTIME_PARAMS of tt_yolox/api.py: name -> (type, min, max)
++    "score_threshold": (float, 0.0, 1.0), "nms_threshold": (float, 0.0, 1.0), "is_roi_overlap_segmentation": (bool, None, None),
++    "overlap_roi_score_threshold": (float, 0.0, 1.0), "is_publish_color_mask": (bool, None, None)}
++MAX_SIDE = 8192
++NET = 960  # the network input / the class map is 960 x 960
++
++
++class InputError(Exception):
++    """HTTP 400 (the real server's io.InputError)."""
++
++
++class SchemaError(Exception):
++    """HTTP 422 (pydantic: unknown or misspelled key, wrong type)."""
++
++
++def jpeg_size(raw):
++    """(width, height) of a baseline / progressive JPEG from its SOF marker; the stream must end with EOI."""
++    if raw[:3] != b"\xff\xd8\xff":
++        raise ValueError("no SOI marker")
++    if raw[-2:] != b"\xff\xd9":
++        raise ValueError("image file is truncated (no EOI marker)")
++    i = 2
++    while i + 4 <= len(raw):
++        if raw[i] != 0xFF:
++            i += 1
++            continue
++        marker = raw[i + 1]
++        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7 or marker == 0xFF:
++            i += 1 if marker == 0xFF else 2
++            continue
++        seg = struct.unpack(">H", raw[i + 2:i + 4])[0]
++        if marker in (0xC0, 0xC1, 0xC2):
++            precision, h, w, comps = struct.unpack(">BHHB", raw[i + 4:i + 10])
++            if precision != 8 or comps not in (1, 3):
++                raise ValueError("unsupported JPEG (precision %d, %d components)" % (precision, comps))
++            return w, h
++        if marker == 0xDA:
++            break
++        i += 2 + seg
++    raise ValueError("no SOF marker")
++
++
++def png_size(raw):
++    if raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
++        raise ValueError("no PNG signature")
++    return struct.unpack(">II", raw[16:24])
++
++
++def npy_array(raw):
++    """(width, height, payload offset) of a .npy uint8 H x W x 3 array, strict like numpy.load(allow_pickle=False) + load_image."""
++    if raw[:6] != b"\x93NUMPY":
++        raise ValueError("not a .npy file (magic string)")
++    major = raw[6]
++    if major == 1:
++        hlen, off = struct.unpack("<H", raw[8:10])[0], 10
++    elif major in (2, 3):
++        hlen, off = struct.unpack("<I", raw[8:12])[0], 12
++    else:
++        raise ValueError("unsupported .npy version %d" % major)
++    header = raw[off:off + hlen].decode("latin1")
++    off += hlen
++    m = re.match(r"^\{'descr': '([^']*)', 'fortran_order': (True|False), 'shape': \(([^)]*)\), \}\s*$", header)
++    if not m:
++        raise ValueError("cannot parse the .npy header")
++    descr, fortran, shape = m.group(1), m.group(2) == "True", [int(x) for x in m.group(3).replace(" ", "").split(",") if x]
++    if descr != "|u1":
++        raise ValueError("image array must be uint8 (descr %r)" % descr)
++    if fortran:
++        raise ValueError("fortran_order arrays are not supported by this fake")
++    if len(shape) != 3 or shape[2] != 3:
++        raise ValueError("image array must be HxWx3, got %s" % (tuple(shape),))
++    if len(raw) - off != shape[0] * shape[1] * 3:
++        raise ValueError("the .npy payload has %d bytes, the header says %d" % (len(raw) - off, shape[0] * shape[1] * 3))
++    return shape[1], shape[0], off
++
++
++def png_gray(mask_rows, w):
++    """An 8-bit greyscale PNG from a list of bytes rows (zlib only)."""
++    def chunk(tag, data):
++        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
++    raw = b"".join(b"\x00" + r for r in mask_rows)
++    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, len(mask_rows), 8, 0, 0, 0, 0)) +
++            chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
++
++
++def mask_pattern(mh, mw):
++    """The fake's class map: ((x // 60) + (y // 45)) % 16, rows as bytes."""
++    xs = bytes(((x // 60) % 16) for x in range(mw))
++    rows = []
++    for y in range(mh):
++        add = (y // 45) % 16
++        rows.append(bytes((v + add) % 16 for v in xs))
++    return rows
++
++
++def f32(x):
++    return struct.unpack("<f", struct.pack("<f", x))[0]
++
++
++def geometry(w, h):
++    """letterbox scale and the cropped class-map size of the real server (tt_yolox ttaw/image.py LetterboxGeometry): the float32 scale
++    s = min(960 / w, 960 / h), the mask (int(h * s), int(w * s)) with float32 products (the product of two float32 is exact in a double)."""
++    s = f32(min(f32(NET / w), f32(NET / h)))
++    return s, (int(f32(h * s)), int(f32(w * s)))
++
++
++def number(value, what, lo, hi):
++    if isinstance(value, bool) or not isinstance(value, (int, float)):
++        raise InputError("parameter %r must be a number" % what)
++    v = float(value)
++    if not math.isfinite(v) or not lo <= v <= hi:
++        raise InputError("parameter %r=%s is outside [%s, %s]" % (what, v, lo, hi))
++    return v
++
++
++def validate_params(params):
++    out = {}
++    for k, v in (params or {}).items():
++        if k not in RUNTIME_PARAMS:
++            raise InputError("unknown parameter %r; allowed: %s" % (k, sorted(RUNTIME_PARAMS)))
++        typ, lo, hi = RUNTIME_PARAMS[k]
++        if typ is bool:
++            if not isinstance(v, bool):
++                raise InputError("parameter %r must be a boolean" % k)
++            out[k] = v
++        else:
++            out[k] = number(v, k, lo, hi)
++    return out
++
++
++def decode_request(req):
++    """The request object -> the record of what arrived; InputError (400) / SchemaError (422) like the server."""
++    if not isinstance(req, dict):
++        raise SchemaError("the body must be a JSON object")
++    unknown = sorted(set(req) - TOP_KEYS)
++    if unknown:
++        raise SchemaError("extra fields not permitted: %s" % unknown)
++    if req.get("output_format", "json") not in ("json", "npz"):
++        raise SchemaError("output_format: Input should be 'json' or 'npz'")
++    images = req.get("images")
++    if images is not None and not isinstance(images, list):
++        raise SchemaError("images: Input should be a valid list")
++    for im in images or []:
++        if not isinstance(im, dict):
++            raise SchemaError("images[]: Input should be a valid dictionary")
++        extra = sorted(set(im) - IMAGE_KEYS)
++        if extra:
++            raise SchemaError("images[]: extra fields not permitted: %s" % extra)
++        if not isinstance(im.get("camera"), str) or not isinstance(im.get("data"), str):
++            raise SchemaError("images[]: camera and data are required strings")
++        if im.get("format", "auto") not in ("auto", "png", "jpeg", "npy"):
++            raise SchemaError("images[].format: Input should be 'auto', 'png', 'jpeg' or 'npy'")
++    if not images:
++        raise InputError("this model needs one camera image ('images' or the first argument)")
++    if len(images) != 1:
++        raise InputError("YOLOX takes exactly one image per request, got %d" % len(images))
++    img = images[0]
++    try:
++        raw = base64.b64decode(img["data"], validate=True)
++    except (binascii.Error, ValueError) as e:
++        raise InputError("images[0].data is not valid base64: %s" % e)
++    fmt = img.get("format", "auto")
++    rec = {"camera": img["camera"], "declared_format": fmt, "image_bytes": len(raw)}
++    if fmt == "npy":
++        try:
++            w, h, off = npy_array(raw)
++        except ValueError as e:
++            raise InputError("image npy: %s" % e)
++        rec["kind"] = "npy"
++        rec["pixel_crc32"] = zlib.crc32(raw[off:]) & 0xffffffff
++        rec["first_pixel_rgb"] = list(raw[off:off + 3])
++    else:
++        try:
++            if raw[:2] == b"\xff\xd8":
++                w, h = jpeg_size(raw)
++                rec["kind"] = "jpeg"
++            elif raw[:4] == b"\x89PNG":
++                w, h = png_size(raw)
++                rec["kind"] = "png"
++            else:
++                raise ValueError("cannot identify image file")
++        except (ValueError, struct.error) as e:
++            raise InputError("image could not be decoded as PNG/JPEG: %s" % e)
++    if max(w, h) > MAX_SIDE:
++        raise InputError("image size (%d, %d) exceeds max side %d" % (w, h, MAX_SIDE))
++    if w < 2 or h < 2:
++        raise InputError("image of %dx%d pixels is too small (the resize needs 2x2)" % (w, h))
++    rec["width"], rec["height"] = w, h
++    rec["params"] = validate_params(req.get("params"))
++    return rec
++
++
++def make_reply(rec, service_ms, timing):
++    w, h = rec["width"], rec["height"]
++    scale, (mh, mw) = geometry(w, h)
++    dets = []
++    for i, (f, t) in enumerate(zip((0.1, 0.4, 0.7), (1, 3, 5))):
++        score = round(0.9 - 0.2 * i, 6)
++        if score <= rec["params"].get("score_threshold", 0.35):
++            continue
++        x, y, bw, bh = int(w * f), int(h * f), max(1, w // 8), max(1, h // 8)
++        dets.append({"x_offset": x, "y_offset": y, "width": bw, "height": bh, "label": LABELS[t], "label_id": t,
++                     "autoware_label": AUTOWARE_LABEL[LABELS[t]], "score": score})
++    mask = png_gray(mask_pattern(mh, mw), mw)
++    return {"model": MODEL, "frame_id": "camera",
++            "meta": {"variant": "clip6", "image_hw": [h, w], "mask_hw": [mh, mw], "scale": scale},
++            "timing_ms": timing, "num_detections": len(dets),
++            "detections": [{"label": d["label"], "label_id": d["label_id"], "score": round(d["score"], 4),
++                            "box_xyxy": [float(d["x_offset"]), float(d["y_offset"]), float(d["x_offset"] + d["width"]),
++                                         float(d["y_offset"] + d["height"])]} for d in dets],
++            "semseg": {"format": "png", "key": "mask", "dtype": "uint8", "shape": [mh, mw],
++                       "data": base64.b64encode(mask).decode()},
++            "rois": dets}
++
++
++# ----------------------------------------------------------------------------------------------------- state
++
++class State:
++    def __init__(self, service_ms):
++        self.device = threading.Lock()
++        self.mu = threading.Lock()
++        self.cond = threading.Condition(self.mu)
++        self.release_gen = 0
++        self.stopping = False
++        self.reply_file = None
++        self.service_ms = service_ms
++        self.reset()
++
++    def reset(self):
++        with self.mu:
++            self.connections = 0
++            self.conn_ids = {}
++            self.requests = []
++            self.predict_count = 0
++            self.health_count = 0
++            self.inflight = 0
++            self.peak_inflight = 0
++            self.actions = {"predict": {}, "health": {}}
++            self.queues = {"predict": [], "health": []}
++            self.release_gen += 1
++            self.cond.notify_all()
++
++    def pop_action(self, kind):
++        with self.mu:
++            act = dict(self.actions[kind])
++            if self.queues[kind]:
++                act.update(self.queues[kind].pop(0))
++            return act
++
++    def wait(self, seconds, forever=False):
++        with self.mu:
++            gen = self.release_gen
++            end = time.monotonic() + seconds
++            while not self.stopping and self.release_gen == gen:
++                left = end - time.monotonic()
++                if left <= 0 and not forever:
++                    break
++                self.cond.wait(timeout=None if forever else left)
++
++    def stats(self):
++        with self.mu:
++            return {"connections": self.connections, "predict_count": self.predict_count, "health_count": self.health_count,
++                    "peak_inflight": self.peak_inflight, "requests": list(self.requests)}
++
++
++class ApiServer(ThreadingHTTPServer):
++    daemon_threads = True
++    allow_reuse_address = True
++    request_queue_size = 64
++
++    def __init__(self, addr, handler, state):
++        self.state = state
++        if ":" in addr[0]:
++            self.address_family = socket.AF_INET6
++        super().__init__(addr, handler)
++
++    def get_request(self):
++        conn, addr = super().get_request()
++        with self.state.mu:
++            self.state.connections += 1
++            self.state.conn_ids[addr] = self.state.connections
++        return conn, addr
++
++    def handle_error(self, request, client_address):
++        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
++            return
++        super().handle_error(request, client_address)
++
++
++class ApiHandler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++    server_version = "fake-yolox/0.1"
++    wbufsize = 1 << 16
++
++    def setup(self):
++        super().setup()
++        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++
++    def handle_expect_100(self):
++        ok = super().handle_expect_100()
++        self.wfile.flush()
++        return ok
++
++    def log_message(self, fmt, *args):
++        if VERBOSE:
++            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
++
++    def _send(self, status, obj=None, raw=None):
++        body = raw if raw is not None else json.dumps(obj).encode()
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def _drop(self, how):
++        self.close_connection = True
++        try:
++            if how == "reset":
++                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
++            else:
++                self.connection.shutdown(socket.SHUT_RDWR)
++        except OSError:
++            pass
++        self.connection.close()
++
++    def do_GET(self):
++        st = self.server.state
++        if self.path in ("/health", "/v1/health"):
++            with st.mu:
++                st.health_count += 1
++            act = st.pop_action("health")
++            if act.get("delay_ms"):
++                st.wait(act["delay_ms"] / 1000.0)
++            if act.get("drop"):
++                return self._drop(act["drop"])
++            if act.get("raw_body") is not None:
++                return self._send(200, raw=act["raw_body"].encode())
++            status = act.get("health", "ok")
++            self._send(200, {"status": status, "model": act.get("model", MODEL), "device": {"arch": "fake"},
++                             "error": "fake boot failure" if status == "error" else None})
++        elif self.path == "/info":
++            self._send(200, {"model": MODEL, "variant": "clip6", "task": "2-D detection + semantic segmentation",
++                             "weights": {"repo": "AutowareFoundation/tensorrt_yolox", "revision": "424d6b9cb94c939ae9ce6a22380e46c13f76b1da"},
++                             "input": {"kind": "camera"}, "output": {"labels": list(LABELS)},
++                             "runtime_params": {"score_threshold": 0.35, "nms_threshold": 0.7, "is_roi_overlap_segmentation": True,
++                                                "overlap_roi_score_threshold": 0.3, "is_publish_color_mask": False}})
++        elif self.path == "/predict":
++            self._send(405, {"detail": "Method Not Allowed"})
++        elif self.path == "/":
++            self._send(200, {"model": MODEL, "routes": ["/health", "/v1/health", "/info", "/v1/models", "/predict"]})
++        else:
++            self._send(404, {"detail": "Not Found"})
++
++    def do_POST(self):
++        st = self.server.state
++        n = int(self.headers.get("Content-Length") or 0)
++        body = self.rfile.read(n) if n else b""
++        if self.path != "/predict":
++            return self._send(404, {"detail": "Not Found"})
++        with st.mu:
++            st.predict_count += 1
++        self._predict(body, st.pop_action("predict"))
++
++    def _predict(self, body, act):
++        st = self.server.state
++        t0 = time.perf_counter()
++        try:
++            try:
++                req = json.loads(body)
++            except ValueError:
++                raise SchemaError("JSON decode error")
++            if act.get("drop"):
++                return self._drop(act["drop"])
++            status = act.get("status")
++            if status == 503 or (status and status < 500):
++                return self._send(status, {"detail": act.get("detail", "forced status %d" % status)})
++            rec = decode_request(req)
++        except SchemaError as e:
++            return self._send(422, {"detail": [{"type": "extra_forbidden", "loc": ["body"], "msg": str(e)}]})
++        except InputError as e:
++            return self._send(400, {"detail": str(e)})
++        rec["body_bytes"] = len(body)
++        rec["t"] = time.time()
++        rec["headers"] = [[k, v] for k, v in self.headers.items()]
++        rec["connection"] = st.conn_ids.get(self.client_address, 0)
++        t1 = time.perf_counter()
++        with st.device:
++            with st.mu:
++                st.inflight += 1
++                st.peak_inflight = max(st.peak_inflight, st.inflight)
++            try:
++                st.wait(float(act.get("delay_ms", 0)) / 1000.0 + st.service_ms / 1000.0, forever=bool(act.get("hang")))
++            finally:
++                with st.mu:
++                    st.inflight -= 1
++        with st.mu:
++            rec["n"] = len(st.requests) + 1
++            st.requests.append(rec)
++            del st.requests[:-2000]
++        status = act.get("status")
++        if status:
++            return self._send(status, {"detail": act.get("detail", "inference failed: forced status %d" % status)})
++        if act.get("raw_body") is not None:
++            return self._send(200, raw=act["raw_body"].encode())
++        timing = {"decode": round((t1 - t0) * 1e3, 3), "model_call": round(st.service_ms, 3), "device": round(st.service_ms, 3)}
++        if st.reply_file:
++            with open(st.reply_file) as f:
++                out = json.load(f)
++        else:
++            out = make_reply(rec, st.service_ms, timing)
++        out = copy.deepcopy(out)
++        out["model"] = act.get("model", out.get("model", MODEL))
++        out["timing_ms"] = dict(timing, total=round((time.perf_counter() - t0) * 1e3, 3))
++        for k, v in (act.get("patch") or {}).items():
++            out[k] = v
++        self._send(200, out)
++
++
++class CtlHandler(BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++
++    def log_message(self, fmt, *args):
++        pass
++
++    def _send(self, obj):
++        body = json.dumps(obj).encode()
++        self.send_response(200)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def do_GET(self):
++        self._send(self.server.state.stats())
++
++    def do_POST(self):
++        st = self.server.state
++        cmd = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
++        if cmd.get("reset"):
++            st.reset()
++        with st.mu:
++            for kind in ("predict", "health"):
++                if kind in cmd:
++                    st.actions[kind] = dict(cmd[kind])
++                if kind + "_queue" in cmd:
++                    st.queues[kind] = [dict(a) for a in cmd[kind + "_queue"]]
++            if "starting" in cmd:
++                if cmd["starting"]:
++                    st.actions["health"] = {"health": "starting"}
++                    st.actions["predict"] = {"status": 503, "detail": "model is still starting"}
++                else:
++                    st.actions["health"], st.actions["predict"] = {}, {}
++            if "service_ms" in cmd:
++                st.service_ms = float(cmd["service_ms"])
++            if "reply" in cmd:
++                st.reply_file = cmd["reply"] or None
++            if cmd.get("release"):
++                st.release_gen += 1
++                st.cond.notify_all()
++        self._send({"ok": True})
++
++
++class CtlServer(ThreadingHTTPServer):
++    daemon_threads = True
++    allow_reuse_address = True
++
++    def __init__(self, addr, handler, state):
++        self.state = state
++        super().__init__(addr, handler)
++
++
++VERBOSE = False
++
++
++def main():
++    global VERBOSE
++    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    ap.add_argument("--host", default="127.0.0.1")
++    ap.add_argument("--port", type=int, default=0)
++    ap.add_argument("--ctl-port", type=int, default=0, help="control port on 127.0.0.1 (-1: none)")
++    ap.add_argument("--portfile", help="write {\"port\": N, \"ctl_port\": M} here once listening")
++    ap.add_argument("--service-ms", type=float, default=1.0)
++    ap.add_argument("-v", "--verbose", action="store_true")
++    args = ap.parse_args()
++    VERBOSE = args.verbose
++
++    state = State(args.service_ms)
++    api = ApiServer((args.host, args.port), ApiHandler, state)
++    ctl = CtlServer(("127.0.0.1", args.ctl_port), CtlHandler, state) if args.ctl_port >= 0 else None
++    threads = [threading.Thread(target=api.serve_forever, daemon=True)]
++    if ctl:
++        threads.append(threading.Thread(target=ctl.serve_forever, daemon=True))
++    for t in threads:
++        t.start()
++    if args.portfile:
++        tmp = args.portfile + ".tmp"
++        with open(tmp, "w") as f:
++            json.dump({"port": api.server_address[1], "ctl_port": ctl.server_address[1] if ctl else -1}, f)
++        os.replace(tmp, args.portfile)
++    print("fake yolox server %s on %s:%d (ctl %s)" % (MODEL, args.host, api.server_address[1], ctl.server_address[1] if ctl else "off"), flush=True)
++    done = threading.Event()
++    for sig in (signal.SIGTERM, signal.SIGINT):
++        signal.signal(sig, lambda *_: done.set())
++    done.wait()
++    with state.mu:
++        state.stopping = True
++        state.cond.notify_all()
++    os._exit(0)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/perception/autoware_tensorrt_yolox/test/tt_backend_test.cpp b/perception/autoware_tensorrt_yolox/test/tt_backend_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5406cb7d8b17a2cf83b1820bc30999a45ded080c
+--- /dev/null
++++ b/perception/autoware_tensorrt_yolox/test/tt_backend_test.cpp
+@@ -0,0 +1,1590 @@
++// Copyright 2026 tt-autoware contributors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// Tests of `backend: tt` of the YOLOX node: the request writer (JPEG and .npy bodies against numpy's own bytes), the reply mapper (against a
++// reply made by the real server's encoders and against about two dozen contract breaks), TtBackend (deadline, drain guard, outage, error
++// texts) and the node itself (objects, class remap, ROI overlay of the mask, RLE mask message, debug image, debug topics, failed cycles) against
++// the Python fake server test/fake_yolox_server.py. No GPU, no chip and no real server are involved; the tests run in a container without a GPU.
++
++#include "autoware/tensorrt_yolox/label.hpp"
++#include "autoware/tensorrt_yolox/tensorrt_yolox_detector.hpp"
++#include "autoware/tensorrt_yolox/tensorrt_yolox_node.hpp"
++#include "autoware/tensorrt_yolox/tt_backend.hpp"
++
++#include <ament_index_cpp/get_package_share_directory.hpp>
++#include <autoware/tt_client/tt_client.hpp>
++#include <nlohmann/json.hpp>
++#include <opencv2/imgcodecs.hpp>
++#include <opencv2/imgproc.hpp>
++#include <rclcpp/rclcpp.hpp>
++#include <rcutils/logging.h>
++
++#include <autoware_internal_debug_msgs/msg/float64_stamped.hpp>
++#include <sensor_msgs/image_encodings.hpp>
++#include <sensor_msgs/msg/image.hpp>
++#include <tier4_perception_msgs/msg/detected_objects_with_feature.hpp>
++
++#if __has_include(<cv_bridge/cv_bridge.hpp>)
++#include <cv_bridge/cv_bridge.hpp>
++#else
++#include <cv_bridge/cv_bridge.h>
++#endif
++
++#include <arpa/inet.h>
++#include <gtest/gtest.h>
++#include <netinet/in.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++// cspell: ignore semseg
++
++namespace autoware::tensorrt_yolox::test
++{
++namespace
++{
++using nlohmann::json;
++namespace fs = std::filesystem;
++namespace tt = autoware::tt_client;
++using namespace std::chrono_literals;  // NOLINT
++using tier4_perception_msgs::msg::DetectedObjectsWithFeature;
++using Float64Stamped = autoware_internal_debug_msgs::msg::Float64Stamped;
++
++// ABI guard (docs/phase3/yolox-backend.md, section on the shared library): autoware_traffic_light_pipeline holds a TrtYoloXDetector by value
++// and builds a TrtYoloXDetectorConfig field by field, and both prebuilt traffic-light packages use Object and the label types, so none of these
++// layouts may change. The numbers are those of the pristine headers (universe 9ceaccf026c3), measured with the same compiler flags by
++// scripts/autoware/yolox_abi_check.sh; they are properties of x86_64 with libstdc++, hence the guard.
++#if defined(__x86_64__) && defined(__GLIBCXX__)
++static_assert(sizeof(TrtYoloXDetectorConfig) == 216, "TrtYoloXDetectorConfig changed: prebuilt autoware_traffic_light_pipeline would break");
++static_assert(sizeof(TrtYoloXDetector) == 224, "TrtYoloXDetector changed: prebuilt autoware_traffic_light_pipeline would break");
++static_assert(sizeof(TrtYoloXDetectorResult) == 416, "TrtYoloXDetectorResult changed");
++static_assert(sizeof(Object) == 24 && sizeof(RoiLabel) == 40 && sizeof(Colormap) == 64, "Object / RoiLabel / Colormap changed");
++#endif
++
++const char * const CLASSES[] = {"UNKNOWN", "CAR", "TRUCK", "BUS", "BICYCLE", "MOTORBIKE", "PEDESTRIAN", "ANIMAL"};
++
++// -------------------------------------------------------------------------------------------- environment, files
++
++class RclcppEnvironment : public ::testing::Environment
++{
++public:
++  void SetUp() override { rclcpp::init(0, nullptr); }
++  void TearDown() override
++  {
++    if (rclcpp::ok()) {
++      rclcpp::shutdown();
++    }
++  }
++};
++const ::testing::Environment * const g_environment =
++  ::testing::AddGlobalTestEnvironment(new RclcppEnvironment);
++
++std::string data_file(const std::string & name) { return std::string(TT_YOLOX_TEST_DIR) + "/data/" + name; }
++
++json load_json(const std::string & path)
++{
++  std::ifstream f(path);
++  auto j = json::parse(f, nullptr, false);
++  EXPECT_FALSE(j.is_discarded()) << path;
++  return j;
++}
++
++std::string make_temp_dir()
++{
++  static std::vector<std::string> dirs;
++  static const bool registered = [] {
++    std::atexit([] {
++      for (const auto & d : dirs) {
++        std::error_code ec;
++        fs::remove_all(d, ec);
++      }
++    });
++    return true;
++  }();
++  (void)registered;
++  char templ[] = "/tmp/tt_yolox_test_XXXXXX";
++  const char * dir = mkdtemp(templ);
++  dirs.push_back(dir != nullptr ? dir : "/tmp");
++  return dirs.back();
++}
++
++std::string write_file(const std::string & path, const std::string & content)
++{
++  std::ofstream(path) << content;
++  return path;
++}
++
++// label.txt of the weights (one name per line, no trailing newline, as shipped)
++std::string label_file(const std::vector<std::string> & names = {})
++{
++  static const std::string dir = make_temp_dir();
++  std::string text;
++  const std::vector<std::string> classes = names.empty() ? std::vector<std::string>(std::begin(CLASSES), std::end(CLASSES)) : names;
++  for (std::size_t i = 0; i < classes.size(); ++i) {
++    text += classes[i] + (i + 1 < classes.size() ? "\n" : "");
++  }
++  return write_file(dir + "/label_" + std::to_string(std::hash<std::string>{}(text)) + ".txt", text);
++}
++
++std::string config_file(const std::string & name)
++{
++  return ament_index_cpp::get_package_share_directory("autoware_tensorrt_yolox") + "/config/" + name;
++}
++
++bool contains(const std::string & text, const std::string & part) { return text.find(part) != std::string::npos; }
++
++std::vector<std::uint8_t> from_hex(const std::string & hex)
++{
++  std::vector<std::uint8_t> out;
++  for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
++    out.push_back(static_cast<std::uint8_t>(std::stoi(hex.substr(i, 2), nullptr, 16)));
++  }
++  return out;
++}
++
++std::uint32_t crc32(const void * data, std::size_t size)
++{
++  static const std::array<std::uint32_t, 256> table = [] {
++    std::array<std::uint32_t, 256> t{};
++    for (std::uint32_t i = 0; i < 256; ++i) {
++      std::uint32_t c = i;
++      for (int k = 0; k < 8; ++k) {
++        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
++      }
++      t[i] = c;
++    }
++    return t;
++  }();
++  std::uint32_t c = 0xFFFFFFFFu;
++  for (std::size_t i = 0; i < size; ++i) {
++    c = table[(c ^ static_cast<const std::uint8_t *>(data)[i]) & 0xFFu] ^ (c >> 8);
++  }
++  return c ^ 0xFFFFFFFFu;
++}
++
++// ------------------------------------------------------------------------------------------------ images and masks
++
++// the formulas of gen_yolox_fixtures.py (rgb_formula, class_map): the test regenerates them instead of storing arrays
++cv::Mat formula_bgr(int rows, int cols)
++{
++  cv::Mat bgr(rows, cols, CV_8UC3);
++  for (int y = 0; y < rows; ++y) {
++    for (int x = 0; x < cols; ++x) {
++      const int r = (x * 7 + y * 3) % 256;
++      const int g = (x * 5 + y * 11 + 17) % 256;
++      const int b = (x * 13 + y * 2 + 101) % 256;
++      bgr.at<cv::Vec3b>(y, x) = cv::Vec3b(static_cast<std::uint8_t>(b), static_cast<std::uint8_t>(g), static_cast<std::uint8_t>(r));
++    }
++  }
++  return bgr;
++}
++
++// a smooth picture: a JPEG of it stays close to the source
++cv::Mat smooth_bgr(int rows, int cols)
++{
++  cv::Mat bgr(rows, cols, CV_8UC3);
++  for (int y = 0; y < rows; ++y) {
++    for (int x = 0; x < cols; ++x) {
++      bgr.at<cv::Vec3b>(y, x) = cv::Vec3b(
++        static_cast<std::uint8_t>(40 + 150 * x / cols), static_cast<std::uint8_t>(30 + 180 * y / rows),
++        static_cast<std::uint8_t>(200 - 100 * (x + y) / (cols + rows)));
++    }
++  }
++  return bgr;
++}
++
++cv::Mat class_map(int rows, int cols)
++{
++  cv::Mat m(rows, cols, CV_8UC1);
++  for (int y = 0; y < rows; ++y) {
++    for (int x = 0; x < cols; ++x) {
++      m.at<std::uint8_t>(y, x) = static_cast<std::uint8_t>(((x / 60) + (y / 45)) % 16);
++    }
++  }
++  return m;
++}
++
++// the node's RLE: 5-byte runs (uint8 value, int32 count), row-major over the whole mask
++cv::Mat decode_rle(const std::vector<std::uint8_t> & data, int rows, int cols)
++{
++  cv::Mat m(rows, cols, CV_8UC1, cv::Scalar(255));
++  std::size_t pos = 0;
++  std::size_t i = 0;
++  for (; i + 5 <= data.size(); i += 5) {
++    std::int32_t count = 0;
++    std::memcpy(&count, &data[i + 1], 4);
++    for (std::int32_t k = 0; k < count && pos < static_cast<std::size_t>(rows) * cols; ++k, ++pos) {
++      m.data[pos] = data[i];
++    }
++  }
++  EXPECT_EQ(i, data.size()) << "RLE data is not a multiple of 5 bytes";
++  EXPECT_EQ(pos, static_cast<std::size_t>(rows) * cols) << "RLE runs do not sum to rows * cols";
++  return m;
++}
++
++bool equal_mats(const cv::Mat & a, const cv::Mat & b)
++{
++  return a.size() == b.size() && a.type() == b.type() && cv::countNonZero(a.reshape(1) != b.reshape(1)) == 0;
++}
++
++std::string decode_body_image(const json & body)
++{
++  const std::string b64 = body.at("images").at(0).at("data");
++  const auto raw = tt::base64_decode(b64);
++  EXPECT_TRUE(raw.has_value());
++  return raw ? *raw : std::string();
++}
++
++sensor_msgs::msg::Image to_image_msg(const cv::Mat & bgr, std::int32_t sec, std::uint32_t nanosec)
++{
++  std_msgs::msg::Header header;
++  header.stamp.sec = sec;
++  header.stamp.nanosec = nanosec;
++  header.frame_id = "CAM_FRONT";
++  return *cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, bgr).toImageMsg();
++}
++
++// ------------------------------------------------------------------------------------------- the fake server
++
++// one HTTP exchange on the control port of the fake (plain sockets: no libcurl dependency in this test)
++json control_request(int port, const std::string & method, const std::string & path, const std::string & body)
++{
++  const int fd = socket(AF_INET, SOCK_STREAM, 0);
++  sockaddr_in addr{};
++  addr.sin_family = AF_INET;
++  addr.sin_port = htons(static_cast<std::uint16_t>(port));
++  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
++  if (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
++    close(fd);
++    return json();
++  }
++  const std::string request = method + " " + path +
++                              " HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n"
++                              "Content-Length: " +
++                              std::to_string(body.size()) + "\r\n\r\n" + body;
++  (void)!write(fd, request.data(), request.size());
++  std::string response;
++  char buf[65536];
++  ssize_t n;
++  while ((n = read(fd, buf, sizeof buf)) > 0) {
++    response.append(buf, static_cast<std::size_t>(n));
++  }
++  close(fd);
++  const auto split = response.find("\r\n\r\n");
++  return split == std::string::npos ? json() : json::parse(response.substr(split + 4), nullptr, false);
++}
++
++class FakeServer
++{
++public:
++  FakeServer() = default;
++  FakeServer(const FakeServer &) = delete;
++  FakeServer & operator=(const FakeServer &) = delete;
++  ~FakeServer() { stop(); }
++
++  // port 0: any free port; pass the old port to restart on it
++  bool start(int port = 0)
++  {
++    dir_ = dir_.empty() ? make_temp_dir() : dir_;
++    const std::string portfile = dir_ + "/port.json";
++    std::remove(portfile.c_str());
++    pid_ = fork();
++    if (pid_ < 0) {
++      return false;
++    }
++    if (pid_ == 0) {
++      const char * python = std::getenv("TT_YOLOX_TEST_PYTHON");
++      std::vector<std::string> args = {python != nullptr ? python : "python3", "-I", "-B",
++                                       std::string(TT_YOLOX_TEST_DIR) + "/fake_yolox_server.py", "--host", "127.0.0.1",
++                                       "--port", std::to_string(port), "--portfile", portfile};
++      std::vector<char *> argv;
++      for (auto & a : args) {
++        argv.push_back(a.data());
++      }
++      argv.push_back(nullptr);
++      execvp(argv[0], argv.data());
++      _exit(127);
++    }
++    for (int i = 0; i < 300; ++i) {
++      std::ifstream f(portfile);
++      const auto j = json::parse(f, nullptr, false);
++      if (j.is_object() && j.contains("port")) {
++        port_ = j["port"];
++        ctl_port_ = j["ctl_port"];
++        return true;
++      }
++      int status = 0;
++      if (waitpid(pid_, &status, WNOHANG) == pid_) {
++        pid_ = -1;
++        return false;
++      }
++      std::this_thread::sleep_for(50ms);
++    }
++    stop();
++    return false;
++  }
++
++  void stop()
++  {
++    if (pid_ > 0) {
++      kill(pid_, SIGTERM);
++      int status = 0;
++      for (int i = 0; i < 100 && waitpid(pid_, &status, WNOHANG) == 0; ++i) {
++        std::this_thread::sleep_for(20ms);
++      }
++      if (waitpid(pid_, &status, WNOHANG) == 0) {
++        kill(pid_, SIGKILL);
++        waitpid(pid_, &status, 0);
++      }
++      pid_ = -1;
++    }
++  }
++
++  int port() const { return port_; }
++  std::string url() const { return "http://127.0.0.1:" + std::to_string(port_); }
++  json ctl(const json & command) const { return control_request(ctl_port_, "POST", "/ctl", command.dump()); }
++  json stats() const { return control_request(ctl_port_, "GET", "/stats", ""); }
++
++  // value of a header (case-insensitive name) of a recorded request, "" if absent
++  static std::string header(const json & request, const std::string & name)
++  {
++    for (const auto & kv : request["headers"]) {
++      std::string key = kv[0];
++      for (auto & c : key) {
++        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++      }
++      if (key == name) {
++        return kv[1];
++      }
++    }
++    return "";
++  }
++
++private:
++  std::string dir_;
++  pid_t pid_ = -1;
++  int port_ = 0;
++  int ctl_port_ = 0;
++};
++
++TtBackendConfig valid_config(const std::string & url = "http://127.0.0.1:1")
++{
++  TtBackendConfig c;
++  c.server_url = url;
++  c.class_names.assign(std::begin(CLASSES), std::end(CLASSES));
++  return c;
++}
++
++// ============================================================================================== request writer
++
++TEST(TtRequest, JpegBodyHasTheContractShape)
++{
++  const cv::Mat bgr = smooth_bgr(48, 64);
++  const auto body_text = build_tt_request(bgr, valid_config());
++  ASSERT_TRUE(body_text.has_value()) << body_text.error();
++  const json body = json::parse(*body_text);
++  ASSERT_EQ(body.size(), 2u);
++  ASSERT_TRUE(body.contains("images") && body.contains("params"));
++  ASSERT_EQ(body["images"].size(), 1u);
++  const json & image = body["images"][0];
++  ASSERT_EQ(image.size(), 3u);  // exactly camera, data, format: the server rejects unknown image fields with a 422
++  EXPECT_EQ(image["camera"], "camera0");
++  EXPECT_EQ(image["format"], "jpeg");
++  const std::string raw = decode_body_image(body);
++  ASSERT_GT(raw.size(), 4u);
++  EXPECT_EQ(static_cast<std::uint8_t>(raw[0]), 0xFF);
++  EXPECT_EQ(static_cast<std::uint8_t>(raw[1]), 0xD8);  // SOI
++  EXPECT_EQ(static_cast<std::uint8_t>(raw[raw.size() - 2]), 0xFF);
++  EXPECT_EQ(static_cast<std::uint8_t>(raw[raw.size() - 1]), 0xD9);  // EOI
++  const cv::Mat decoded = cv::imdecode(std::vector<std::uint8_t>(raw.begin(), raw.end()), cv::IMREAD_COLOR);
++  ASSERT_EQ(decoded.size(), bgr.size());
++  EXPECT_LT(cv::norm(decoded, bgr, cv::NORM_L1) / (3.0 * bgr.total()), 3.0) << "q95 JPEG of a smooth image stays close to the source";
++  EXPECT_EQ(body["params"], json::parse(R"({"score_threshold":0.35,"nms_threshold":0.7,"is_roi_overlap_segmentation":false,"is_publish_color_mask":false})"));
++}
++
++TEST(TtRequest, JpegQualityIsUsed)
++{
++  const cv::Mat bgr = formula_bgr(120, 160);
++  std::size_t size[3];
++  int k = 0;
++  for (const int q : {30, 95, 100}) {
++    auto c = valid_config();
++    c.jpeg_quality = q;
++    const auto text = build_tt_request(bgr, c);
++    ASSERT_TRUE(text.has_value());
++    size[k++] = decode_body_image(json::parse(*text)).size();
++  }
++  EXPECT_LT(size[0], size[1]);
++  EXPECT_LT(size[1], size[2]);
++}
++
++TEST(TtRequest, NpyBodyIsNumpysOwnBytesInRgbOrder)
++{
++  const json fixture = load_json(data_file("yolox_npy_fixture.json"));
++  auto c = valid_config();
++  c.image_format = "npy";
++  const auto text = build_tt_request(formula_bgr(fixture["rows"], fixture["cols"]), c);
++  ASSERT_TRUE(text.has_value()) << text.error();
++  const json body = json::parse(*text);
++  EXPECT_EQ(body["images"][0]["format"], "npy");
++  const std::string raw = decode_body_image(body);
++  const auto expected = from_hex(fixture["npy_hex"]);
++  ASSERT_EQ(raw.size(), expected.size());
++  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), reinterpret_cast<const std::uint8_t *>(raw.data())))
++    << "numpy.save of the RGB array and the node's npy differ";
++  // the header alone, for the 1080p shape and for the smallest one the server takes
++  for (const auto & [shape, rows, cols] : std::vector<std::tuple<std::string, int, int>>{{"1080x1920", 1080, 1920}, {"2x2", 2, 2}}) {
++    const auto hdr = from_hex(fixture["headers_hex"][shape]);
++    const auto t = build_tt_request(cv::Mat::zeros(rows, cols, CV_8UC3), c);
++    ASSERT_TRUE(t.has_value());
++    const std::string r = decode_body_image(json::parse(*t));
++    ASSERT_GE(r.size(), hdr.size()) << shape;
++    EXPECT_TRUE(std::equal(hdr.begin(), hdr.end(), reinterpret_cast<const std::uint8_t *>(r.data()))) << shape;
++    EXPECT_EQ(r.size(), hdr.size() + static_cast<std::size_t>(rows) * cols * 3) << shape;
++    EXPECT_EQ(hdr.size() % 64, 0u) << "the data of an npy starts at a multiple of 64";
++  }
++}
++
++TEST(TtRequest, ParamsAreShortestFloatTextAndOverlayIsOff)
++{
++  EXPECT_EQ(
++    build_tt_params_json(0.35f, 0.7f),
++    R"({"score_threshold":0.35,"nms_threshold":0.7,"is_roi_overlap_segmentation":false,"is_publish_color_mask":false})");
++  EXPECT_EQ(
++    build_tt_params_json(0.0f, 1.0f),
++    R"({"score_threshold":0,"nms_threshold":1,"is_roi_overlap_segmentation":false,"is_publish_color_mask":false})");
++  const json j = json::parse(build_tt_params_json(0.123456789f, 0.5f));
++  EXPECT_FLOAT_EQ(j["score_threshold"].get<float>(), 0.123456789f);
++  EXPECT_EQ(j["is_roi_overlap_segmentation"], false);
++  EXPECT_EQ(j["is_publish_color_mask"], false);
++}
++
++TEST(TtRequest, ImagesTheServerWouldRefuseAreNotSent)
++{
++  const auto c = valid_config();
++  for (const auto & [what, mat] : std::vector<std::pair<std::string, cv::Mat>>{
++         {"empty", cv::Mat()},
++         {"grey", cv::Mat::zeros(10, 10, CV_8UC1)},
++         {"bgra", cv::Mat::zeros(10, 10, CV_8UC4)},
++         {"one pixel high", cv::Mat::zeros(1, 50, CV_8UC3)},
++         {"8193 wide", cv::Mat::zeros(4, 8193, CV_8UC3)},
++         {"16 bit", cv::Mat::zeros(10, 10, CV_16UC3)}}) {
++    const auto t = build_tt_request(mat, c);
++    EXPECT_FALSE(t.has_value()) << what;
++  }
++  const auto too_wide = build_tt_request(cv::Mat::zeros(4, 8193, CV_8UC3), c);
++  ASSERT_FALSE(too_wide.has_value());
++  EXPECT_TRUE(contains(too_wide.error(), "8192")) << too_wide.error();
++  EXPECT_TRUE(build_tt_request(cv::Mat::zeros(2, 2, CV_8UC3), c).has_value()) << "2x2 is the smallest image the server takes";
++}
++
++// ================================================================================================ reply mapper
++
++TEST(TtReply, SampleReplyOfTheRealEncodersMapsFieldByField)
++{
++  const json reply = load_json(data_file("yolox_reply_sample.json"));
++  const auto result = parse_tt_reply(reply, cv::Size(1920, 1080), valid_config().class_names);
++  ASSERT_TRUE(result.has_value()) << result.error();
++  ASSERT_EQ(result->objects.size(), reply["rois"].size());
++  ASSERT_EQ(result->objects.size(), 6u);
++  for (std::size_t i = 0; i < result->objects.size(); ++i) {
++    const auto & roi = reply["rois"][i];
++    const auto & o = result->objects[i];
++    EXPECT_EQ(o.x_offset, roi["x_offset"].get<int>()) << i;
++    EXPECT_EQ(o.y_offset, roi["y_offset"].get<int>()) << i;
++    EXPECT_EQ(o.width, roi["width"].get<int>()) << i;
++    EXPECT_EQ(o.height, roi["height"].get<int>()) << i;
++    EXPECT_EQ(o.type, roi["label_id"].get<int>()) << i;
++    EXPECT_EQ(o.score, static_cast<float>(roi["score"].get<double>())) << i;
++    EXPECT_EQ(CLASSES[o.type], roi["label"].get<std::string>()) << i;
++  }
++  // the order of the server (score descending) is kept; the class ids are the model's, not Autoware's
++  EXPECT_EQ(result->objects[0].type, 1);   // CAR
++  EXPECT_EQ(result->objects[1].type, 6);   // PEDESTRIAN
++  EXPECT_EQ(result->objects[3].type, 0);   // UNKNOWN
++  EXPECT_GT(result->objects[0].score, result->objects[5].score);
++  EXPECT_TRUE(equal_mats(result->mask, class_map(540, 960))) << "the PNG of the real encoder decodes to the class map";
++  EXPECT_EQ(result->mask.type(), CV_8UC1);
++  EXPECT_DOUBLE_EQ(result->info.server_total_ms, 48.9);
++}
++
++TEST(TtReply, EmptyReplyIsAValidFrame)
++{
++  const auto result = parse_tt_reply(load_json(data_file("yolox_reply_empty.json")), cv::Size(1920, 1080), valid_config().class_names);
++  ASSERT_TRUE(result.has_value()) << result.error();
++  EXPECT_TRUE(result->objects.empty());
++  EXPECT_EQ(cv::countNonZero(result->mask), 0);
++  EXPECT_EQ(result->mask.size(), cv::Size(960, 540));
++}
++
++TEST(TtReply, TheLargestRoiListThatCanBeValidIsAccepted)
++{
++  // 18900 anchors: a reply may hold one ROI per row of the network output, and not one more (the refusal is a case of the next test)
++  json reply = load_json(data_file("yolox_reply_sample.json"));
++  const json roi = reply["rois"][0];
++  reply["rois"] = json::array();
++  for (std::size_t i = 0; i < TT_MAX_ROIS; ++i) {
++    reply["rois"].push_back(roi);
++  }
++  const auto result = parse_tt_reply(reply, cv::Size(1920, 1080), valid_config().class_names);
++  ASSERT_TRUE(result.has_value()) << result.error();
++  EXPECT_EQ(result->objects.size(), TT_MAX_ROIS);
++}
++
++TEST(TtReply, AReplyThatBreaksTheContractIsRefused)
++{
++  const json good = load_json(data_file("yolox_reply_sample.json"));
++  const auto names = valid_config().class_names;
++  ASSERT_TRUE(parse_tt_reply(good, cv::Size(1920, 1080), names).has_value());
++
++  const auto png_of = [](const cv::Mat & m) {
++    std::vector<std::uint8_t> buf;
++    cv::imencode(".png", m, buf);
++    return tt::base64_encode(buf.data(), buf.size());
++  };
++  struct Case
++  {
++    std::string name;
++    std::function<void(json &)> mutate;
++    std::string expect;  // part of the error text
++  };
++  const std::vector<Case> cases = {
++    {"other model", [](json & r) { r["model"] = "centerpoint-p150"; }, "not from model"},
++    {"no model", [](json & r) { r.erase("model"); }, "not from model"},
++    {"no meta", [](json & r) { r.erase("meta"); }, "meta"},
++    {"image_hw is another size", [](json & r) { r["meta"]["image_hw"] = {1081, 1920}; }, "image_hw"},
++    {"image_hw not a pair", [](json & r) { r["meta"]["image_hw"] = {1080}; }, "image_hw"},
++    {"mask_hw wrong aspect", [](json & r) { r["meta"]["mask_hw"] = {480, 960}; r["semseg"]["shape"] = {480, 960}; }, "aspect"},
++    {"mask_hw above 960", [](json & r) { r["meta"]["mask_hw"] = {1080, 1920}; r["semseg"]["shape"] = {1080, 1920}; }, "aspect"},
++    {"no rois", [](json & r) { r.erase("rois"); }, "rois"},
++    {"rois not an array", [](json & r) { r["rois"] = "x"; }, "rois"},
++    {"roi without width", [](json & r) { r["rois"][0].erase("width"); }, "width"},
++    {"roi x is a float", [](json & r) { r["rois"][0]["x_offset"] = 10.5; }, "x_offset"},
++    {"roi x negative", [](json & r) { r["rois"][0]["x_offset"] = -1; }, "x_offset"},
++    {"roi leaves the image", [](json & r) { r["rois"][0]["x_offset"] = 1900; }, "leaves the image"},
++    {"roi label_id out of range", [](json & r) { r["rois"][0]["label_id"] = 8; }, "label_id"},
++    {"roi label does not match", [](json & r) { r["rois"][0]["label"] = "BUS"; }, "label"},
++    {"roi score above 1", [](json & r) { r["rois"][0]["score"] = 1.5; }, "score"},
++    {"roi score a string", [](json & r) { r["rois"][0]["score"] = "0.9"; }, "score"},
++    {"roi not an object", [](json & r) { r["rois"][1] = 7; }, "rois[1]"},
++    {"no semseg", [](json & r) { r.erase("semseg"); }, "semseg"},
++    {"semseg is npz", [](json & r) { r["semseg"]["format"] = "npz"; }, "png"},
++    {"semseg dtype", [](json & r) { r["semseg"]["dtype"] = "float32"; }, "uint8"},
++    {"semseg shape", [](json & r) { r["semseg"]["shape"] = {540, 961}; }, "shape"},
++    {"semseg without data", [](json & r) { r["semseg"].erase("data"); }, "semseg.data"},
++    {"semseg base64 broken", [](json & r) { r["semseg"]["data"] = "@@@@"; }, "base64"},
++    {"semseg not a PNG", [](json & r) { r["semseg"]["data"] = tt::base64_encode("hello world", 11); }, "PNG"},
++    {"png of another size", [&](json & r) { r["semseg"]["data"] = png_of(cv::Mat::zeros(540, 959, CV_8UC1)); }, "PNG header says 540x959 but meta.mask_hw is 540x960"},
++    {"png header claims a huge image",
++     [&](json & r) {
++       // the real PNG of the right size with the IHDR width and height patched to 2^31 - 1: the header check refuses it before cv::imdecode
++       auto raw = *tt::base64_decode(png_of(cv::Mat::zeros(540, 960, CV_8UC1)));
++       const unsigned char huge[8] = {0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff};
++       std::memcpy(&raw[16], huge, 8);
++       r["semseg"]["data"] = tt::base64_encode(raw.data(), raw.size());
++     },
++     "PNG header says 2147483647x2147483647"},
++    {"png cut inside its header",
++     [&](json & r) {
++       const auto raw = *tt::base64_decode(png_of(cv::Mat::zeros(540, 960, CV_8UC1)));
++       r["semseg"]["data"] = tt::base64_encode(raw.data(), 20);
++     },
++     "not a PNG"},
++    {"png with a wrong signature",
++     [&](json & r) {
++       auto raw = *tt::base64_decode(png_of(cv::Mat::zeros(540, 960, CV_8UC1)));
++       raw[1] = 'X';
++       r["semseg"]["data"] = tt::base64_encode(raw.data(), raw.size());
++     },
++     "not a PNG"},
++    {"png signature without IHDR",
++     [&](json & r) {
++       auto raw = *tt::base64_decode(png_of(cv::Mat::zeros(540, 960, CV_8UC1)));
++       raw[12] = 'X';
++       r["semseg"]["data"] = tt::base64_encode(raw.data(), raw.size());
++     },
++     "not a PNG"},
++    {"more rois than the network has anchors",
++     [](json & r) {
++       const json roi = r["rois"][0];
++       r["rois"] = json::array();
++       for (std::size_t i = 0; i <= TT_MAX_ROIS; ++i) {
++         r["rois"].push_back(roi);
++       }
++     },
++     "18900 anchors"},
++    {"png with three channels", [&](json & r) { r["semseg"]["data"] = png_of(cv::Mat::zeros(540, 960, CV_8UC3)); }, "grey PNG"},
++    {"png with 16 bit", [&](json & r) { r["semseg"]["data"] = png_of(cv::Mat::zeros(540, 960, CV_16UC1)); }, "grey PNG"},
++    {"class id 16 in the mask", [&](json & r) { r["semseg"]["data"] = png_of(cv::Mat(540, 960, CV_8UC1, cv::Scalar(16))); }, "class id 16"},
++  };
++  for (const auto & c : cases) {
++    json r = good;
++    c.mutate(r);
++    const auto result = parse_tt_reply(r, cv::Size(1920, 1080), names);
++    if (result.has_value()) {  // non-fatal: every break is checked, a defect in one check cannot hide the others
++      ADD_FAILURE() << c.name << " was accepted";
++      continue;
++    }
++    EXPECT_TRUE(contains(result.error(), c.expect)) << c.name << ": '" << result.error() << "' lacks '" << c.expect << "'";
++  }
++  EXPECT_FALSE(parse_tt_reply(json::array(), cv::Size(1920, 1080), names).has_value());
++  EXPECT_FALSE(parse_tt_reply(good, cv::Size(1920, 1080), std::vector<std::string>(names.begin(), names.begin() + 6)).has_value())
++    << "a label_id beyond the node's label.txt (PEDESTRIAN = 6 with six names) is refused";
++  // a missing timing_ms is allowed (it only feeds a debug topic)
++  json no_timing = good;
++  no_timing.erase("timing_ms");
++  const auto r = parse_tt_reply(no_timing, cv::Size(1920, 1080), names);
++  ASSERT_TRUE(r.has_value());
++  EXPECT_EQ(r->info.server_total_ms, 0.0);
++}
++
++TEST(TtReply, TheServersAutowareLabelIsNotUsed)
++{
++  // the node remaps the class with its own table (roi_remap_path): a different autoware_label in the reply changes nothing
++  json reply = load_json(data_file("yolox_reply_sample.json"));
++  for (auto & roi : reply["rois"]) {
++    roi["autoware_label"] = 77;
++  }
++  const auto result = parse_tt_reply(reply, cv::Size(1920, 1080), valid_config().class_names);
++  ASSERT_TRUE(result.has_value()) << result.error();
++  EXPECT_EQ(result->objects.size(), 6u);
++}
++
++// ======================================================================================================== config
++
++TEST(TtBackendConfig, DefaultsAndRefusals)
++{
++  {
++    auto c = valid_config("");
++    TtBackend backend(c);  // never contacts the server
++    EXPECT_EQ(backend.server_url(), "http://tt-model-yolox-p150-clip6:20000");
++    EXPECT_EQ(backend.config().request_timeout_ms, 100);
++    EXPECT_EQ(backend.config().image_format, "jpeg");
++    EXPECT_EQ(backend.config().jpeg_quality, 95);
++  }
++  const auto refused = [](const std::function<void(TtBackendConfig &)> & change, const std::string & part) {
++    auto c = valid_config();
++    change(c);
++    try {
++      TtBackend backend(c);
++      ADD_FAILURE() << "accepted: " << part;
++    } catch (const std::invalid_argument & e) {
++      EXPECT_TRUE(contains(e.what(), part)) << e.what() << " lacks " << part;
++    }
++  };
++  refused([](TtBackendConfig & c) { c.request_timeout_ms = 0; }, "request_timeout_ms");
++  refused([](TtBackendConfig & c) { c.request_timeout_ms = -5; }, "request_timeout_ms");
++  refused([](TtBackendConfig & c) { c.image_format = "png"; }, "image_format");
++  refused([](TtBackendConfig & c) { c.image_format = ""; }, "image_format");
++  refused([](TtBackendConfig & c) { c.jpeg_quality = 0; }, "jpeg_quality");
++  refused([](TtBackendConfig & c) { c.jpeg_quality = 101; }, "jpeg_quality");
++  refused([](TtBackendConfig & c) { c.score_threshold = -0.1f; }, "score_threshold");
++  refused([](TtBackendConfig & c) { c.score_threshold = 1.1f; }, "score_threshold");
++  refused([](TtBackendConfig & c) { c.nms_threshold = 1.5f; }, "nms_threshold");
++  refused([](TtBackendConfig & c) { c.nms_threshold = std::nanf(""); }, "nms_threshold");
++  refused([](TtBackendConfig & c) { c.camera_name = ""; }, "camera");
++  refused([](TtBackendConfig & c) { c.server_url = "ftp://x:1"; }, "http");
++  refused([](TtBackendConfig & c) { c.server_url = "tt-model-yolox-p150-clip6:20000"; }, "http");
++  refused([](TtBackendConfig & c) { c.class_names.pop_back(); }, "label.txt");
++  refused([](TtBackendConfig & c) { std::swap(c.class_names[1], c.class_names[2]); }, "label.txt");
++  refused([](TtBackendConfig & c) { c.class_names.push_back("EXTRA"); }, "label.txt");
++  refused([](TtBackendConfig & c) { c.class_names.clear(); }, "label.txt");
++}
++
++// ======================================================================================== TtBackend with the fake
++
++class TtBackendTest : public ::testing::Test
++{
++protected:
++  void SetUp() override { ASSERT_TRUE(server_.start()) << "could not start tests' fake_yolox_server.py"; }
++  FakeServer server_;
++};
++
++TEST_F(TtBackendTest, InferReturnsTheServersObjectsAndMask)
++{
++  TtBackend backend(valid_config(server_.url()));
++  const cv::Mat bgr = smooth_bgr(1080, 1920);
++  const auto result = backend.infer(bgr);
++  ASSERT_TRUE(result.has_value()) << result.error();
++  ASSERT_EQ(result->objects.size(), 3u);
++  EXPECT_EQ(result->objects[0].type, 1);
++  EXPECT_EQ(result->objects[0].x_offset, 192);
++  EXPECT_EQ(result->objects[0].y_offset, 108);
++  EXPECT_EQ(result->objects[0].width, 240);
++  EXPECT_EQ(result->objects[0].height, 135);
++  EXPECT_FLOAT_EQ(result->objects[0].score, 0.9f);
++  EXPECT_EQ(result->objects[1].type, 3);
++  EXPECT_EQ(result->objects[2].type, 5);
++  EXPECT_TRUE(equal_mats(result->mask, class_map(540, 960)));
++  EXPECT_GT(result->info.roundtrip_ms, 0.0);
++  EXPECT_GT(result->info.server_total_ms, 0.0);
++  EXPECT_GT(result->info.request_bytes, 10000u);
++
++  const json stats = server_.stats();
++  ASSERT_EQ(stats["requests"].size(), 1u);
++  const json & rq = stats["requests"][0];
++  EXPECT_EQ(rq["kind"], "jpeg");
++  EXPECT_EQ(rq["width"], 1920);
++  EXPECT_EQ(rq["height"], 1080);
++  EXPECT_EQ(rq["camera"], "camera0");
++  EXPECT_EQ(rq["params"]["score_threshold"], 0.35);
++  EXPECT_EQ(rq["params"]["nms_threshold"], 0.7);
++  EXPECT_EQ(rq["params"]["is_roi_overlap_segmentation"], false);
++  EXPECT_EQ(rq["params"]["is_publish_color_mask"], false);
++  EXPECT_EQ(FakeServer::header(rq, "content-type"), "application/json");
++  EXPECT_EQ(FakeServer::header(rq, "expect"), "") << "no Expect: 100-continue";
++}
++
++TEST_F(TtBackendTest, NpyUploadIsLossless)
++{
++  auto c = valid_config(server_.url());
++  c.image_format = "npy";
++  c.request_timeout_ms = 2000;
++  TtBackend backend(c);
++  const cv::Mat bgr = formula_bgr(180, 320);
++  const auto result = backend.infer(bgr);
++  ASSERT_TRUE(result.has_value()) << result.error();
++  cv::Mat rgb;
++  cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
++  const json rq = server_.stats()["requests"][0];
++  EXPECT_EQ(rq["kind"], "npy");
++  EXPECT_EQ(rq["pixel_crc32"].get<std::uint32_t>(), crc32(rgb.data, rgb.total() * 3)) << "the server got exactly the RGB pixels";
++  EXPECT_EQ(rq["first_pixel_rgb"], json::array({bgr.at<cv::Vec3b>(0, 0)[2], bgr.at<cv::Vec3b>(0, 0)[1], bgr.at<cv::Vec3b>(0, 0)[0]}));
++  // 320x180 -> the network canvas scales by 3: mask 540 x 960, the same as for 1080p
++  EXPECT_EQ(result->mask.size(), cv::Size(960, 540));
++}
++
++TEST_F(TtBackendTest, ThresholdsAreSentAndTheServerFilters)
++{
++  auto c = valid_config(server_.url());
++  c.score_threshold = 0.65f;
++  c.nms_threshold = 0.5f;
++  TtBackend backend(c);
++  const auto result = backend.infer(smooth_bgr(360, 640));
++  ASSERT_TRUE(result.has_value()) << result.error();
++  EXPECT_EQ(result->objects.size(), 2u) << "scores 0.9 and 0.7 stay above 0.65";
++  const json rq = server_.stats()["requests"][0];
++  EXPECT_FLOAT_EQ(rq["params"]["score_threshold"].get<float>(), 0.65f);
++  EXPECT_FLOAT_EQ(rq["params"]["nms_threshold"].get<float>(), 0.5f);
++}
++
++TEST_F(TtBackendTest, OneConnectionIsKeptAlive)
++{
++  TtBackend backend(valid_config(server_.url()));
++  for (int i = 0; i < 5; ++i) {
++    ASSERT_TRUE(backend.infer(smooth_bgr(90, 160)).has_value()) << i;
++  }
++  const json stats = server_.stats();
++  EXPECT_EQ(stats["predict_count"], 5);
++  EXPECT_EQ(stats["connections"], 1) << "/health probe and the five requests share one connection";
++  EXPECT_EQ(backend.client_status().state, tt::State::Up);
++}
++
++TEST_F(TtBackendTest, ServerErrorsAreNamedInTheFailureText)
++{
++  auto c = valid_config(server_.url());
++  c.request_timeout_ms = 1000;
++  TtBackend backend(c);
++  const cv::Mat image = smooth_bgr(90, 160);
++  ASSERT_TRUE(backend.infer(image).has_value());
++  const auto failing = [&](const json & action, const std::string & part) {
++    server_.ctl({{"predict", action}});
++    const auto r = backend.infer(image);
++    ASSERT_FALSE(r.has_value()) << action.dump();
++    EXPECT_TRUE(contains(r.error(), part)) << action.dump() << ": '" << r.error() << "' lacks '" << part << "'";
++    server_.ctl({{"predict", json::object()}});
++    // after a failure the client may be in a drain guard or probation: wait it out and make sure the next call works
++    for (int i = 0; i < 40; ++i) {
++      if (backend.infer(image).has_value()) {
++        return;
++      }
++      std::this_thread::sleep_for(100ms);
++    }
++    ADD_FAILURE() << "no recovery after " << action.dump();
++  };
++  failing({{"status", 400}, {"detail", "image of 1x1 pixels is too small (the resize needs 2x2)"}}, "too small");
++  failing({{"status", 422}, {"detail", json::array({{{"type", "extra_forbidden"}, {"msg", "Extra inputs are not permitted"}}})}}, "Extra inputs");
++  failing({{"status", 500}, {"detail", "inference failed: RuntimeError: device timeout"}}, "device timeout");
++  failing({{"raw_body", "not json"}}, "");
++  failing({{"model", "centerpoint-p150"}}, "centerpoint-p150");
++  failing({{"patch", {{"meta", {{"image_hw", {100, 100}}, {"mask_hw", {540, 960}}}}}}}, "image_hw");
++  failing({{"patch", {{"rois", json::array({{{"x_offset", 0}, {"y_offset", 0}, {"width", 99999}, {"height", 1}, {"label_id", 1}, {"score", 0.5}}})}}}}, "width");
++}
++
++TEST_F(TtBackendTest, ServerStartingIsAFailureNotAnException)
++{
++  server_.ctl({{"starting", true}});
++  TtBackend backend(valid_config(server_.url()));
++  const auto r = backend.infer(smooth_bgr(90, 160));
++  ASSERT_FALSE(r.has_value());
++  EXPECT_TRUE(contains(r.error(), "starting")) << r.error();
++  server_.ctl({{"starting", false}});
++}
++
++TEST_F(TtBackendTest, SlowServerTimesOutInsideTheDeadlineThenTheDrainGuardAndRecovery)
++{
++  auto c = valid_config(server_.url());
++  c.request_timeout_ms = 150;
++  TtBackend backend(c);
++  const cv::Mat image = smooth_bgr(90, 160);
++  ASSERT_TRUE(backend.infer(image).has_value());
++  server_.ctl({{"predict", {{"delay_ms", 600}}}});
++  auto t0 = std::chrono::steady_clock::now();
++  const auto late = backend.infer(image);
++  const double late_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++  ASSERT_FALSE(late.has_value());
++  EXPECT_TRUE(contains(late.error(), "timeout")) << late.error();
++  EXPECT_LT(late_ms, 150 + 120) << "the call returns inside the deadline (plus scheduling slack)";
++  EXPECT_GT(late_ms, 100.0);
++  // the drain guard: no new request while the server may still be busy, and no I/O at all
++  t0 = std::chrono::steady_clock::now();
++  const auto guarded = backend.infer(image);
++  const double guarded_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++  ASSERT_FALSE(guarded.has_value());
++  EXPECT_TRUE(contains(guarded.error(), "backoff")) << guarded.error();
++  EXPECT_LT(guarded_ms, 30.0);
++  // the slow request finishes, the guard ends, the next call works (the fake serialises on one device lock)
++  server_.ctl({{"predict", json::object()}});
++  bool recovered = false;
++  for (int i = 0; i < 60 && !recovered; ++i) {
++    std::this_thread::sleep_for(100ms);
++    recovered = backend.infer(image).has_value();
++  }
++  EXPECT_TRUE(recovered);
++}
++
++TEST_F(TtBackendTest, OutageFailsFastAndTheClientRecoversWhenTheServerIsBack)
++{
++  auto c = valid_config(server_.url());
++  c.request_timeout_ms = 200;
++  TtBackend backend(c);
++  const cv::Mat image = smooth_bgr(90, 160);
++  ASSERT_TRUE(backend.infer(image).has_value());
++  const int port = server_.port();
++  server_.stop();
++  for (int i = 0; i < 4; ++i) {
++    const auto t0 = std::chrono::steady_clock::now();
++    const auto r = backend.infer(image);
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    ASSERT_FALSE(r.has_value());
++    EXPECT_LT(ms, 260.0) << "a dead server never costs more than the deadline";
++  }
++  EXPECT_EQ(backend.client_status().state, tt::State::Down);
++  ASSERT_TRUE(server_.start(port));
++  bool recovered = false;
++  for (int i = 0; i < 60 && !recovered; ++i) {
++    std::this_thread::sleep_for(100ms);
++    recovered = backend.infer(image).has_value();
++  }
++  EXPECT_TRUE(recovered);
++  EXPECT_EQ(backend.client_status().state, tt::State::Up);
++}
++
++// =========================================================================== detector: host-only, detect_with
++
++TrtYoloXDetectorConfig detector_config(
++  const std::string & remap = "", bool overlap = true, bool color = false, bool with_color_map = false)
++{
++  TrtYoloXDetectorConfig config{};
++  config.score_threshold = 0.35f;
++  config.nms_threshold = 0.7f;
++  config.roi_labels = load_label_maps(
++    label_file(), remap.empty() ? config_file("roi_label_remap.csv") : remap, config_file("roi_to_semseg_label_remap.csv"));
++  if (with_color_map) {
++    static const std::string dir = make_temp_dir();
++    std::string csv = "id, name, r, g, b\n";
++    for (int i = 0; i < 16; ++i) {
++      csv += std::to_string(i) + ", c" + std::to_string(i) + ", " + std::to_string(10 + i) + ", " + std::to_string(100 + i) + ", " + std::to_string(200 + i) + "\n";
++    }
++    config.semseg_color_map = load_segmentation_colormap(write_file(dir + "/colors.csv", csv));
++  }
++  config.is_roi_overlap_semseg = overlap;
++  config.is_publish_color_mask = color;
++  config.overlap_roi_score_threshold = 0.3f;
++  return config;
++}
++
++TEST(TtDetector, HostOnlyConstructorBuildsNoEngineAndKeepsTheStockChecks)
++{
++  EXPECT_NO_THROW(TrtYoloXDetector(detector_config(), TrtYoloXDetector::HostOnly{}));
++  // the checks of the stock constructor still apply
++  EXPECT_THROW(TrtYoloXDetector(detector_config("", true, true, false), TrtYoloXDetector::HostOnly{}), std::runtime_error)
++    << "is_publish_color_mask needs a colour map";
++  auto no_semseg_remap = detector_config();
++  for (auto & l : no_semseg_remap.roi_labels) {
++    l.semseg_id = g_unmapped_label_id;
++  }
++  EXPECT_THROW(TrtYoloXDetector(no_semseg_remap, TrtYoloXDetector::HostOnly{}), std::runtime_error) << "overlay needs the ROI-to-semseg remap";
++  // there is no engine: detect() says so instead of crashing
++  TrtYoloXDetector detector(detector_config(), TrtYoloXDetector::HostOnly{});
++  const auto r = detector.detect(to_image_msg(smooth_bgr(48, 64), 1, 0));
++  ASSERT_FALSE(r.has_value());
++  EXPECT_TRUE(contains(r.error(), "host-only")) << r.error();
++}
++
++TEST(TtDetector, DetectWithRemapsOverlaysAndEncodesLikeTheStockPath)
++{
++  TrtYoloXDetector detector(detector_config(), TrtYoloXDetector::HostOnly{});
++  // an image 64 x 48 and a mask at half resolution, as a 1920x1080 frame would give 960 x 540
++  const cv::Mat image = smooth_bgr(48, 64);
++  const cv::Mat mask_in = class_map(24, 32);
++  std::vector<Object> served;
++  const auto add = [&](int x, int y, int w, int h, float score, int type) {
++    Object o;
++    o.x_offset = x;
++    o.y_offset = y;
++    o.width = w;
++    o.height = h;
++    o.score = score;
++    o.type = type;
++    served.push_back(o);
++  };
++  add(4, 6, 20, 12, 0.9f, 1);    // CAR: no overlay (semseg -1)
++  add(30, 8, 10, 20, 0.8f, 6);   // PEDESTRIAN: semseg id 6
++  add(40, 30, 16, 10, 0.25f, 5); // MOTORBIKE below overlap_roi_score_threshold: not painted
++  add(2, 36, 12, 8, 0.7f, 0);    // UNKNOWN: Autoware label 9, semseg 3
++  add(50, 2, 8, 8, 0.6f, 7);     // ANIMAL: Autoware label 8, semseg 0
++  const auto msg = to_image_msg(image, 1557540817, 250004053);
++  const auto result = detector.detect_with(msg, [&](const cv::Mat & bgr, ObjectArray & objects, cv::Mat & mask) -> tl::expected<void, std::string> {
++    EXPECT_EQ(bgr.size(), image.size());
++    EXPECT_EQ(bgr.type(), CV_8UC3);
++    EXPECT_TRUE(equal_mats(bgr, image)) << "the callback sees the BGR pixels of the message";
++    objects = served;
++    mask = mask_in.clone();
++    return {};
++  });
++  ASSERT_TRUE(result.has_value()) << result.error();
++  // objects: the node's class remap (roi_label_remap.csv), probability 1.0, existence_probability = score, ROI as served, header of the input
++  const auto & out = result->objects;
++  EXPECT_EQ(out.header.stamp.sec, 1557540817);
++  EXPECT_EQ(out.header.stamp.nanosec, 250004053u);
++  EXPECT_EQ(out.header.frame_id, "CAM_FRONT");
++  ASSERT_EQ(out.feature_objects.size(), served.size());
++  const int expected_label[] = {1, 7, 5, 9, 8};
++  for (std::size_t i = 0; i < served.size(); ++i) {
++    const auto & o = out.feature_objects[i];
++    ASSERT_EQ(o.object.classification.size(), 1u);
++    EXPECT_EQ(o.object.classification[0].label, expected_label[i]) << i;
++    EXPECT_FLOAT_EQ(o.object.classification[0].probability, 1.0f);
++    EXPECT_FLOAT_EQ(o.object.existence_probability, served[i].score);
++    EXPECT_EQ(o.feature.roi.x_offset, static_cast<std::uint32_t>(served[i].x_offset));
++    EXPECT_EQ(o.feature.roi.y_offset, static_cast<std::uint32_t>(served[i].y_offset));
++    EXPECT_EQ(o.feature.roi.width, static_cast<std::uint32_t>(served[i].width));
++    EXPECT_EQ(o.feature.roi.height, static_cast<std::uint32_t>(served[i].height));
++  }
++  // mask: the class map with the ROI overlay of overlapSegmentByRoi (scale 0.5), then the node's RLE in a mono8 image
++  cv::Mat expected_mask = mask_in.clone();
++  const auto paint = [&](const Object & o, int id) {
++    expected_mask(cv::Rect(static_cast<int>(o.x_offset * 0.5f), static_cast<int>(o.y_offset * 0.5f), static_cast<int>(o.width * 0.5f), static_cast<int>(o.height * 0.5f))).setTo(id);
++  };
++  paint(served[1], 6);
++  paint(served[3], 3);
++  paint(served[4], 0);
++  ASSERT_TRUE(result->mask.has_value());
++  EXPECT_EQ(result->mask->encoding, "mono8");
++  EXPECT_EQ(result->mask->height, 24u);
++  EXPECT_EQ(result->mask->width, 32u);
++  EXPECT_EQ(result->mask->header.frame_id, "CAM_FRONT");
++  EXPECT_EQ(result->mask->header.stamp.nanosec, 250004053u);
++  EXPECT_TRUE(equal_mats(decode_rle(result->mask->data, 24, 32), expected_mask));
++  EXPECT_FALSE(result->color_mask.has_value());
++  // debug image: the input with a red rectangle of every published object (the corner pixel is red)
++  EXPECT_EQ(result->image.encoding, "bgr8");
++  EXPECT_EQ(result->image.header.frame_id, "CAM_FRONT");
++  const cv::Mat drawn = cv_bridge::toCvCopy(result->image, "bgr8")->image;
++  for (const auto & o : served) {
++    EXPECT_EQ(drawn.at<cv::Vec3b>(o.y_offset, o.x_offset), cv::Vec3b(0, 0, 255));
++  }
++}
++
++TEST(TtDetector, ObjectsMappedToMinusOneAreDroppedAndColorMaskIsMade)
++{
++  static const std::string dir = make_temp_dir();
++  const std::string remap = write_file(
++    dir + "/remap_drop.csv", "from, to\nUNKNOWN, 9\nCAR, -1\nTRUCK, 2\nBUS, 3\nBICYCLE, 6\nMOTORBIKE, 5\nPEDESTRIAN, 7\nANIMAL, 8\n");
++  TrtYoloXDetector detector(detector_config(remap, true, true, true), TrtYoloXDetector::HostOnly{});
++  const cv::Mat image = smooth_bgr(48, 64);
++  const auto result = detector.detect_with(to_image_msg(image, 5, 6), [&](const cv::Mat &, ObjectArray & objects, cv::Mat & mask) -> tl::expected<void, std::string> {
++    Object car{4, 6, 12, 20, 0.9f, 1};     // x, y, height, width, score, type: dropped by the remap
++    Object truck{30, 8, 20, 10, 0.8f, 2};
++    objects = {car, truck};
++    mask = class_map(24, 32);
++    return {};
++  });
++  ASSERT_TRUE(result.has_value()) << result.error();
++  ASSERT_EQ(result->objects.feature_objects.size(), 1u) << "the CAR mapped to -1 is not published";
++  EXPECT_EQ(result->objects.feature_objects[0].object.classification[0].label, 2);
++  const cv::Mat drawn = cv_bridge::toCvCopy(result->image, "bgr8")->image;
++  EXPECT_NE(drawn.at<cv::Vec3b>(6, 4), cv::Vec3b(0, 0, 255)) << "no rectangle for the dropped object";
++  ASSERT_TRUE(result->color_mask.has_value());
++  EXPECT_EQ(result->color_mask->encoding, "bgr8");
++  const cv::Mat color = cv_bridge::toCvCopy(*result->color_mask, "bgr8")->image;
++  ASSERT_EQ(color.size(), cv::Size(32, 24));
++  // pixel (0, 0) has class 0: the map entry (r, g, b) = (10, 100, 200) comes out as BGR (200, 100, 10)
++  EXPECT_EQ(color.at<cv::Vec3b>(0, 0), cv::Vec3b(200, 100, 10));
++  // pixel (x 60.., y 0) is class 1 in the map pattern but the grid is 32 wide: take x = 31, y = 0 -> ((31 / 60) + 0) % 16 = 0, and y = 23 -> 0 too
++  EXPECT_EQ(color.at<cv::Vec3b>(23, 31), cv::Vec3b(200, 100, 10));
++}
++
++TEST(TtDetector, AnInferenceFailureIsReturnedNotThrown)
++{
++  TrtYoloXDetector detector(detector_config(), TrtYoloXDetector::HostOnly{});
++  const auto msg = to_image_msg(smooth_bgr(48, 64), 1, 2);
++  const auto failed = detector.detect_with(msg, [](const cv::Mat &, ObjectArray &, cv::Mat &) -> tl::expected<void, std::string> {
++    return tl::make_unexpected(std::string("timeout: no reply within 100 ms"));
++  });
++  ASSERT_FALSE(failed.has_value());
++  EXPECT_EQ(failed.error(), "timeout: no reply within 100 ms");
++  // an image that is not BGR8 convertible is reported by the conversion, before any inference
++  sensor_msgs::msg::Image bad = msg;
++  bad.encoding = "16UC1";
++  bool called = false;
++  const auto r = detector.detect_with(bad, [&](const cv::Mat &, ObjectArray &, cv::Mat &) -> tl::expected<void, std::string> {
++    called = true;
++    return {};
++  });
++  EXPECT_FALSE(r.has_value());
++  EXPECT_FALSE(called);
++}
++
++// ===================================================================================== the failure log gate
++
++TEST(FailureLogGate, TheFirstFailureIsWrittenThenOneLinePerPeriodWithTheCountOfTheRest)
++{
++  using Clock = FailureLogGate::Clock;
++  FailureLogGate gate(1000ms);
++  const Clock::time_point t0 = Clock::time_point(10s);
++  auto d = gate.admit(t0);
++  EXPECT_TRUE(d.log);
++  EXPECT_EQ(d.suppressed, 0u);
++  // the draining client fails every frame of a 10 Hz stream at once: nine more frames inside the period are not written
++  for (int i = 1; i <= 9; ++i) {
++    d = gate.admit(t0 + 100ms * i);
++    EXPECT_FALSE(d.log) << i;
++  }
++  d = gate.admit(t0 + 1000ms);  // a full period after the last written line
++  EXPECT_TRUE(d.log);
++  EXPECT_EQ(d.suppressed, 9u) << "the line says how many failures it stands for";
++  // the count restarts after a written line
++  EXPECT_FALSE(gate.admit(t0 + 1100ms).log);
++  d = gate.admit(t0 + 2000ms);
++  EXPECT_TRUE(d.log);
++  EXPECT_EQ(d.suppressed, 1u);
++  // a quiet time longer than the period: the next failure is written at once and stands for itself only
++  d = gate.admit(t0 + 60s);
++  EXPECT_TRUE(d.log);
++  EXPECT_EQ(d.suppressed, 0u);
++}
++
++TEST(FailureLogGate, ThePeriodIsAParameter)
++{
++  using Clock = FailureLogGate::Clock;
++  FailureLogGate gate(250ms);
++  const Clock::time_point t0 = Clock::time_point(5s);
++  EXPECT_TRUE(gate.admit(t0).log);
++  EXPECT_FALSE(gate.admit(t0 + 249ms).log);
++  EXPECT_TRUE(gate.admit(t0 + 250ms).log);
++}
++
++// the ROS log lines of one test: the output handler of rcutils for the length of the object (the stock handler still gets every line)
++class LogCapture
++{
++public:
++  LogCapture()
++  {
++    instance() = this;
++    previous_ = rcutils_logging_get_output_handler();
++    rcutils_logging_set_output_handler(&LogCapture::handler);
++  }
++  ~LogCapture()
++  {
++    rcutils_logging_set_output_handler(previous_);
++    instance() = nullptr;
++  }
++  LogCapture(const LogCapture &) = delete;
++  LogCapture & operator=(const LogCapture &) = delete;
++
++  // the number of ERROR lines of the logger `name_part` whose text contains `text`
++  std::size_t count_errors(const std::string & name_part, const std::string & text)
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::size_t n = 0;
++    for (const auto & line : lines_) {
++      if (line.severity == RCUTILS_LOG_SEVERITY_ERROR && contains(line.name, name_part) && contains(line.text, text)) {
++        ++n;
++      }
++    }
++    return n;
++  }
++  std::vector<std::string> error_texts(const std::string & name_part, const std::string & text)
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    std::vector<std::string> out;
++    for (const auto & line : lines_) {
++      if (line.severity == RCUTILS_LOG_SEVERITY_ERROR && contains(line.name, name_part) && contains(line.text, text)) {
++        out.push_back(line.text);
++      }
++    }
++    return out;
++  }
++
++private:
++  struct Line
++  {
++    int severity;
++    std::string name;
++    std::string text;
++  };
++  static LogCapture *& instance()
++  {
++    static LogCapture * p = nullptr;
++    return p;
++  }
++  static void handler(
++    const rcutils_log_location_t * location, int severity, const char * name, rcutils_time_point_value_t timestamp, const char * format,
++    va_list * args)
++  {
++    LogCapture * self = instance();
++    if (self != nullptr) {
++      va_list copy;
++      va_copy(copy, *args);
++      char buf[2048];
++      vsnprintf(buf, sizeof buf, format, copy);
++      va_end(copy);
++      std::lock_guard<std::mutex> lock(self->mutex_);
++      self->lines_.push_back(Line{severity, name != nullptr ? name : "", buf});
++    }
++    if (self != nullptr && self->previous_ != nullptr) {
++      self->previous_(location, severity, name, timestamp, format, args);
++    }
++  }
++
++  rcutils_logging_output_handler_t previous_{nullptr};
++  std::mutex mutex_;
++  std::vector<Line> lines_;
++};
++
++// ================================================================================================ the node
++
++// the parameters of config/yolox_s_plus_opt.param.yaml plus the launch's paths, backend tt
++rclcpp::NodeOptions node_options(const std::string & url, const std::map<std::string, rclcpp::ParameterValue> & extra = {})
++{
++  rclcpp::NodeOptions options;
++  options.append_parameter_override("model_path", std::string("/nonexistent/yolox.onnx"));  // never opened under tt
++  options.append_parameter_override("label_path", label_file());
++  options.append_parameter_override("roi_remap_path", config_file("roi_label_remap.csv"));
++  options.append_parameter_override("roi_to_semantic_segmentation_remap_path", config_file("roi_to_semseg_label_remap.csv"));
++  options.append_parameter_override("semantic_segmentation_color_map_path", std::string(""));
++  options.append_parameter_override("precision", std::string("int8"));
++  options.append_parameter_override("is_roi_overlap_segmentation", true);
++  options.append_parameter_override("is_publish_color_mask", false);
++  options.append_parameter_override("overlap_roi_score_threshold", 0.3);
++  options.append_parameter_override("score_threshold", 0.35);
++  options.append_parameter_override("nms_threshold", 0.7);
++  options.append_parameter_override("calibration_algorithm", std::string("Entropy"));
++  options.append_parameter_override("dla_core_id", -1);
++  options.append_parameter_override("quantize_first_layer", false);
++  options.append_parameter_override("quantize_last_layer", false);
++  options.append_parameter_override("profile_per_layer", false);
++  options.append_parameter_override("clip_value", 6.0);
++  options.append_parameter_override("calibration_image_list_path", std::string(""));
++  options.append_parameter_override("gpu_id", 0);
++  options.append_parameter_override("backend", std::string("tt"));
++  options.append_parameter_override("tt.server_url", url);
++  for (const auto & [k, v] : extra) {
++    options.append_parameter_override(k, v);
++  }
++  return options;
++}
++
++class NodeTest : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    if (!rclcpp::ok()) {
++      rclcpp::init(0, nullptr);
++    }
++    ASSERT_TRUE(server_.start());
++    probe_ = std::make_shared<rclcpp::Node>("yolox_tt_probe");
++    executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
++    executor_->add_node(probe_);
++    objects_sub_ = probe_->create_subscription<DetectedObjectsWithFeature>(
++      "/tensorrt_yolox/out/objects", rclcpp::QoS(1), [this](DetectedObjectsWithFeature::ConstSharedPtr m) { objects_.push_back(*m); });
++    mask_sub_ = probe_->create_subscription<sensor_msgs::msg::Image>(
++      "/tensorrt_yolox/out/mask", rclcpp::QoS(10), [this](sensor_msgs::msg::Image::ConstSharedPtr m) { masks_.push_back(*m); });
++    image_sub_ = probe_->create_subscription<sensor_msgs::msg::Image>(
++      "/tensorrt_yolox/out/image", rclcpp::QoS(10), [this](sensor_msgs::msg::Image::ConstSharedPtr m) { images_.push_back(*m); });
++    for (const char * name : {"cyclic_time_ms", "processing_time_ms", "pipeline_latency_ms", "tt/roundtrip_ms", "tt/server_total_ms", "tt/request_bytes"}) {
++      debug_subs_.push_back(probe_->create_subscription<Float64Stamped>(
++        std::string("/tensorrt_yolox/debug/") + name, rclcpp::QoS(100), [this, name](Float64Stamped::ConstSharedPtr m) { debug_[name].push_back(m->data); }));
++    }
++    image_pub_ = probe_->create_publisher<sensor_msgs::msg::Image>("/tensorrt_yolox/in/image", rclcpp::SensorDataQoS());
++  }
++
++  void TearDown() override
++  {
++    executor_.reset();
++    image_pub_.reset();
++    objects_sub_.reset();
++    mask_sub_.reset();
++    image_sub_.reset();
++    debug_subs_.clear();
++    probe_.reset();
++    node_.reset();
++  }
++
++  bool start_node(const rclcpp::NodeOptions & options)
++  {
++    node_ = std::make_shared<TrtYoloXNode>(options);
++    if (!rclcpp::ok()) {
++      return false;
++    }
++    executor_->add_node(node_);
++    return true;
++  }
++
++  void spin_for(std::chrono::milliseconds duration)
++  {
++    const auto end = std::chrono::steady_clock::now() + duration;
++    while (std::chrono::steady_clock::now() < end) {
++      executor_->spin_some(10ms);
++      std::this_thread::sleep_for(2ms);
++    }
++  }
++
++  // Spin until pred() holds or `limit` has passed (true when it held). What must ARRIVE is waited for with a generous deadline instead of a fixed
++  // time, so that a loaded machine slows the tests down instead of failing them; only the checks that something does NOT arrive use spin_for.
++  template <typename Pred>
++  bool spin_until(Pred pred, std::chrono::milliseconds limit = 3000ms)
++  {
++    const auto end = std::chrono::steady_clock::now() + limit;
++    while (!pred()) {
++      if (std::chrono::steady_clock::now() >= end) {
++        return false;
++      }
++      executor_->spin_some(10ms);
++      std::this_thread::sleep_for(2ms);
++    }
++    return true;
++  }
++
++  // wait until the node's image subscription exists (the 100 ms timer creates it once someone listens to an output)
++  bool wait_for_input_subscription()
++  {
++    for (int i = 0; i < 100; ++i) {
++      spin_for(50ms);
++      if (image_pub_->get_subscription_count() > 0) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  FakeServer server_;
++  std::shared_ptr<rclcpp::Node> probe_;
++  std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
++  std::shared_ptr<TrtYoloXNode> node_;
++  rclcpp::Subscription<DetectedObjectsWithFeature>::SharedPtr objects_sub_;
++  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr mask_sub_, image_sub_;
++  std::vector<rclcpp::Subscription<Float64Stamped>::SharedPtr> debug_subs_;
++  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr image_pub_;
++  std::vector<DetectedObjectsWithFeature> objects_;
++  std::vector<sensor_msgs::msg::Image> masks_, images_;
++  std::map<std::string, std::vector<double>> debug_;
++};
++
++TEST_F(NodeTest, FramesInObjectsMaskAndImageOutWithTheInputStamps)
++{
++  // this test is about the content of the messages, not about the deadline: 1000 ms keeps a loaded machine from timing a request out
++  ASSERT_TRUE(start_node(node_options(server_.url(), {{"tt.request_timeout_ms", rclcpp::ParameterValue(1000)}})));
++  ASSERT_TRUE(wait_for_input_subscription());
++  const int n = 6;
++  const cv::Mat image = smooth_bgr(360, 640);
++  for (int i = 0; i < n; ++i) {
++    image_pub_->publish(to_image_msg(image, 1557540817 + i / 10, 250000000u + 100000000u * (i % 10)));
++    const auto want = static_cast<std::size_t>(i + 1);
++    ASSERT_TRUE(spin_until([&] { return objects_.size() >= want && masks_.size() >= want && images_.size() >= want; })) << "frame " << i << " did not come back";
++    spin_for(100ms);  // the pace of the stream; the debug publishers are created by the first frame and need a moment to be matched
++  }
++  spin_for(100ms);
++  ASSERT_EQ(objects_.size(), static_cast<std::size_t>(n));
++  ASSERT_EQ(masks_.size(), static_cast<std::size_t>(n));
++  ASSERT_EQ(images_.size(), static_cast<std::size_t>(n));
++  for (int i = 0; i < n; ++i) {
++    const auto & o = objects_[i];
++    EXPECT_EQ(o.header.stamp.sec, 1557540817 + i / 10) << i;
++    EXPECT_EQ(o.header.stamp.nanosec, 250000000u + 100000000u * (i % 10)) << i;
++    EXPECT_EQ(o.header.frame_id, "CAM_FRONT");
++    ASSERT_EQ(o.feature_objects.size(), 3u);
++    // the fake serves CAR (0.9), BUS (0.7), MOTORBIKE (0.5) at 10 %, 40 % and 70 % of the image; roi_label_remap.csv keeps 1, 3, 5
++    EXPECT_EQ(o.feature_objects[0].object.classification[0].label, 1);
++    EXPECT_EQ(o.feature_objects[1].object.classification[0].label, 3);
++    EXPECT_EQ(o.feature_objects[2].object.classification[0].label, 5);
++    EXPECT_FLOAT_EQ(o.feature_objects[0].object.existence_probability, 0.9f);
++    EXPECT_FLOAT_EQ(o.feature_objects[2].object.existence_probability, 0.5f);
++    EXPECT_EQ(o.feature_objects[0].feature.roi.x_offset, 64u);
++    EXPECT_EQ(o.feature_objects[0].feature.roi.width, 80u);
++    EXPECT_EQ(masks_[i].header.stamp, o.header.stamp);
++    EXPECT_EQ(images_[i].header.stamp, o.header.stamp);
++  }
++  // the mask message: mono8 960 x 540 (640x360 scales by 1.5), RLE payload; the overlay painted the MOTORBIKE (semseg 8, score 0.5 >= 0.3)
++  const auto & m = masks_[0];
++  EXPECT_EQ(m.encoding, "mono8");
++  EXPECT_EQ(m.height, 540u);
++  EXPECT_EQ(m.width, 960u);
++  EXPECT_EQ(m.step, 960u);
++  cv::Mat expected = class_map(540, 960);
++  const auto & roi = objects_[0].feature_objects[2].feature.roi;
++  const float sx = 960.0f / 640.0f, sy = 540.0f / 360.0f;
++  expected(cv::Rect(static_cast<int>(roi.x_offset * sx), static_cast<int>(roi.y_offset * sy), static_cast<int>(roi.width * sx), static_cast<int>(roi.height * sy))).setTo(8);
++  EXPECT_TRUE(equal_mats(decode_rle(m.data, 540, 960), expected));
++  // the debug image is the input with red ROI rectangles
++  const cv::Mat drawn = cv_bridge::toCvCopy(images_[0], "bgr8")->image;
++  EXPECT_EQ(drawn.size(), image.size());
++  const auto & car_roi = objects_[0].feature_objects[0].feature.roi;
++  EXPECT_EQ(drawn.at<cv::Vec3b>(car_roi.y_offset, car_roi.x_offset), cv::Vec3b(0, 0, 255));
++  // the server saw one request per frame, overlay and colour mask switched off, JPEG
++  const json stats = server_.stats();
++  EXPECT_EQ(stats["predict_count"], n);
++  for (const auto & rq : stats["requests"]) {
++    EXPECT_EQ(rq["kind"], "jpeg");
++    EXPECT_EQ(rq["params"]["is_roi_overlap_segmentation"], false);
++    EXPECT_EQ(rq["width"], 640);
++  }
++  // debug topics: the three of the stock node plus the three of the tt backend, one value per frame (the publisher of a debug topic is created
++  // by the first frame, so a subscriber may miss that first sample: the Phase 3a recorder has the same property)
++  for (const char * name : {"cyclic_time_ms", "processing_time_ms", "pipeline_latency_ms", "tt/roundtrip_ms", "tt/server_total_ms", "tt/request_bytes"}) {
++    EXPECT_GE(debug_[name].size(), static_cast<std::size_t>(n - 1)) << name;
++    EXPECT_LE(debug_[name].size(), static_cast<std::size_t>(n)) << name;
++  }
++  ASSERT_FALSE(debug_["tt/request_bytes"].empty());
++  ASSERT_FALSE(debug_["tt/roundtrip_ms"].empty());
++  EXPECT_GT(debug_["tt/request_bytes"].front(), 1000.0);
++  EXPECT_GT(debug_["tt/roundtrip_ms"].front(), 0.0);
++  EXPECT_LT(debug_["tt/roundtrip_ms"].front(), 1000.0) << "inside the deadline of this test";
++}
++
++TEST_F(NodeTest, TheNodesThresholdsAreTheOnesTheServerGetsAndTheRoundTripIsNotTheServerTime)
++{
++  // thresholds that differ from the TtBackendConfig defaults (0.35 / 0.7): a node that forgot to pass its parameters on would send the defaults
++  server_.ctl({{"service_ms", 25}});  // the fake's reply says timing_ms.total >= 25; the round trip includes it and the HTTP exchange on top
++  ASSERT_TRUE(start_node(node_options(
++    server_.url(), {{"tt.request_timeout_ms", rclcpp::ParameterValue(1000)}, {"score_threshold", rclcpp::ParameterValue(0.5)},
++                    {"nms_threshold", rclcpp::ParameterValue(0.6)}})));
++  ASSERT_TRUE(wait_for_input_subscription());
++  const cv::Mat image = smooth_bgr(360, 640);
++  const int n = 4;
++  for (int i = 0; i < n; ++i) {
++    image_pub_->publish(to_image_msg(image, 300, 100000000u * i));
++    const auto want = static_cast<std::size_t>(i + 1);
++    ASSERT_TRUE(spin_until([&] { return objects_.size() >= want; })) << "frame " << i;
++    spin_for(100ms);
++  }
++  ASSERT_TRUE(spin_until([&] { return debug_["tt/roundtrip_ms"].size() >= static_cast<std::size_t>(n - 1) && debug_["tt/server_total_ms"].size() >= static_cast<std::size_t>(n - 1); }));
++  const json stats = server_.stats();
++  ASSERT_EQ(stats["predict_count"], n);
++  for (const auto & rq : stats["requests"]) {
++    EXPECT_FLOAT_EQ(rq["params"]["score_threshold"].get<float>(), 0.5f) << "the node's score_threshold goes into every request";
++    EXPECT_FLOAT_EQ(rq["params"]["nms_threshold"].get<float>(), 0.6f) << "the node's nms_threshold goes into every request";
++  }
++  // the fake serves CAR 0.9, BUS 0.7, MOTORBIKE 0.5 and drops what is not above the threshold: 0.5 drops the MOTORBIKE
++  EXPECT_EQ(objects_.back().feature_objects.size(), 2u);
++  // tt/roundtrip_ms is the wall time of the call, tt/server_total_ms the server's own timing_ms.total: two different numbers, round trip larger
++  const double roundtrip = debug_["tt/roundtrip_ms"].back();
++  const double server_total = debug_["tt/server_total_ms"].back();
++  EXPECT_GE(server_total, 25.0);
++  EXPECT_GT(roundtrip, server_total);
++  EXPECT_NE(roundtrip, server_total);
++}
++
++TEST_F(NodeTest, ADownServerLogsOneFailureLinePerSecondNotOnePerFrame)
++{
++  LogCapture log;
++  ASSERT_TRUE(start_node(node_options(server_.url(), {{"tt.request_timeout_ms", rclcpp::ParameterValue(1000)}})));
++  ASSERT_TRUE(wait_for_input_subscription());
++  const cv::Mat image = smooth_bgr(360, 640);
++  image_pub_->publish(to_image_msg(image, 400, 0));
++  ASSERT_TRUE(spin_until([&] { return objects_.size() >= 1u; }));
++  EXPECT_EQ(log.count_errors("tensorrt_yolox", "detection failed:"), 0u) << "a healthy stream logs no failure";
++  server_.stop();
++  // 25 frames at 10 Hz against a dead server: every one fails (the client answers `backoff` without any I/O while it is Down)
++  const int frames = 25;
++  const auto t0 = std::chrono::steady_clock::now();
++  for (int i = 1; i <= frames; ++i) {
++    image_pub_->publish(to_image_msg(image, 400 + i / 10, 100000000u * (i % 10)));
++    spin_for(100ms);
++  }
++  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++  EXPECT_EQ(objects_.size(), 1u) << "nothing is published for a failed frame";
++  const auto lines = log.error_texts("tensorrt_yolox", "detection failed:");
++  EXPECT_GE(lines.size(), 2u) << "the first failure and, a second later, the next one are written";
++  EXPECT_LE(lines.size(), static_cast<std::size_t>(seconds) + 2) << "at most one line per second (plus the first); " << frames << " frames failed";
++  EXPECT_LT(lines.size(), static_cast<std::size_t>(frames) / 2) << "not one line per frame";
++  // every written line stands for itself and for the failures since the previous line: the sum never exceeds the frames sent, and it covers
++  // the frames up to the last written line (the frames of the last, unwritten period are not in it)
++  std::size_t accounted = lines.size();
++  for (const auto & line : lines) {
++    const auto at = line.find(" failure(s) since the last line not logged");
++    if (at != std::string::npos) {
++      accounted += static_cast<std::size_t>(std::stoul(line.substr(line.rfind('(', at) + 1)));
++    }
++  }
++  EXPECT_LE(accounted, static_cast<std::size_t>(frames));
++  EXPECT_GE(accounted, 10u);
++}
++
++TEST_F(NodeTest, NoRequestWhileNobodyListens)
++{
++  ASSERT_TRUE(start_node(node_options(server_.url())));
++  // the node's own probe subscribers exist (objects_sub_...); drop them so that nobody listens to an output
++  objects_sub_.reset();
++  mask_sub_.reset();
++  image_sub_.reset();
++  spin_for(600ms);
++  EXPECT_EQ(image_pub_->get_subscription_count(), 0u) << "the stock node subscribes to its input only while an output has a subscriber";
++  EXPECT_EQ(server_.stats()["predict_count"], 0) << "the constructor and an idle node never contact the server";
++}
++
++TEST_F(NodeTest, AFailedCyclePublishesNothingAndTheStreamResumes)
++{
++  // a forced 500 answers at once: the deadline only has to be longer than a healthy round trip, also on a loaded machine
++  ASSERT_TRUE(start_node(node_options(server_.url(), {{"tt.request_timeout_ms", rclcpp::ParameterValue(1000)}})));
++  ASSERT_TRUE(wait_for_input_subscription());
++  const cv::Mat image = smooth_bgr(360, 640);
++  image_pub_->publish(to_image_msg(image, 100, 0));
++  ASSERT_TRUE(spin_until([&] { return objects_.size() >= 1u; }));
++  server_.ctl({{"predict_queue", json::array({{{"status", 500}, {"detail", "inference failed: RuntimeError: boom"}}})}});
++  image_pub_->publish(to_image_msg(image, 100, 100000000));
++  ASSERT_TRUE(spin_until([&] { return server_.stats()["predict_count"] >= 2; })) << "the failing request reached the server";
++  spin_for(300ms);  // nothing may arrive
++  EXPECT_EQ(objects_.size(), 1u) << "the failed frame publishes nothing";
++  EXPECT_EQ(masks_.size(), 1u);
++  EXPECT_EQ(images_.size(), 1u);
++  std::this_thread::sleep_for(100ms);
++  for (int i = 2; i < 5; ++i) {
++    image_pub_->publish(to_image_msg(image, 100, 100000000u * i));
++    const auto want = static_cast<std::size_t>(i);  // frame 1 failed: after frame i the node has published i frames
++    ASSERT_TRUE(spin_until([&] { return objects_.size() >= want; })) << "the stream resumes after one failed cycle (frame " << i << ")";
++    spin_for(100ms);
++  }
++  ASSERT_GE(objects_.size(), 4u);
++  EXPECT_EQ(objects_.back().header.stamp.nanosec, 400000000u);
++  EXPECT_LE(debug_["processing_time_ms"].size(), objects_.size()) << "a failed cycle does not publish timing either";
++}
++
++TEST_F(NodeTest, ALateReplyPublishesNothingAndTheDrainGuardEndsBeforeTheNextFrames)
++{
++  // about timing by design, but with room for a busy machine: the deadline is 400 ms (a localhost request takes a few ms), the slow request 1500 ms, and the checks
++  // wait for the server to have answered instead of assuming it (what is tested does not depend on the absolute numbers: a late reply is dropped, and the 200 ms guard
++  // of the client ends before the frames after it)
++  ASSERT_TRUE(start_node(node_options(server_.url(), {{"tt.request_timeout_ms", rclcpp::ParameterValue(400)}})));
++  ASSERT_TRUE(wait_for_input_subscription());
++  const cv::Mat image = smooth_bgr(360, 640);
++  // warm-up: the first request of a fresh client (health probe and request) has to fit the deadline; if a very busy machine misses it the client backs off and
++  // probes again, so the frame is repeated until one is served
++  bool warm = false;
++  for (int attempt = 0; attempt < 15 && !warm; ++attempt) {
++    image_pub_->publish(to_image_msg(image, 200, 0));
++    warm = spin_until([&] { return !objects_.empty(); }, 800ms);
++  }
++  ASSERT_TRUE(warm) << "the server never answered inside the deadline";
++  const std::size_t served = objects_.size();
++  server_.ctl({{"predict_queue", json::array({{{"delay_ms", 1500}}})}});
++  image_pub_->publish(to_image_msg(image, 200, 100000000));
++  spin_for(900ms);  // the 400 ms deadline has passed, the server is still working on the request
++  EXPECT_EQ(objects_.size(), served) << "the slow request is given up on at the deadline: nothing is published for it";
++  spin_for(1000ms);  // about 1.9 s after the request: the server has answered (late) and the 200 ms guard has passed
++  EXPECT_EQ(objects_.size(), served) << "the late reply is dropped, not published";
++  image_pub_->publish(to_image_msg(image, 200, 700000000));
++  EXPECT_TRUE(spin_until([&] { return objects_.size() >= served + 1; })) << "the first frame after the guard is served";
++  EXPECT_EQ(objects_.size(), served + 1);
++}
++
++// The refusal tests build no probe node: the stock node logs the exception, calls rclcpp::shutdown() and returns, and so does the tt branch, so
++// the context must hold no other node when it happens (the stock integration test does the same: a fresh rclcpp::init per test).
++class NodeRefusalTest : public ::testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    if (!rclcpp::ok()) {
++      rclcpp::init(0, nullptr);
++    }
++    ASSERT_TRUE(server_.start());
++  }
++  void TearDown() override
++  {
++    if (!rclcpp::ok()) {
++      rclcpp::init(0, nullptr);  // later tests need a live context
++    }
++  }
++
++  // true when the node refused to start (it shut rclcpp down); the context is initialised again afterwards
++  bool refused(const rclcpp::NodeOptions & options)
++  {
++    {
++      auto node = std::make_shared<TrtYoloXNode>(options);
++    }
++    const bool shut_down = !rclcpp::ok();
++    if (shut_down) {
++      rclcpp::init(0, nullptr);
++    }
++    return shut_down;
++  }
++  FakeServer server_;
++};
++
++TEST_F(NodeRefusalTest, ConfigurationThatCannotBeServedStopsTheNode)
++{
++  const std::vector<std::pair<std::string, std::map<std::string, rclcpp::ParameterValue>>> bad = {
++    {"unknown backend", {{"backend", rclcpp::ParameterValue(std::string("onnx"))}}},
++    {"zero deadline", {{"tt.request_timeout_ms", rclcpp::ParameterValue(0)}}},
++    {"png upload", {{"tt.image_format", rclcpp::ParameterValue(std::string("png"))}}},
++    {"jpeg quality 0", {{"tt.jpeg_quality", rclcpp::ParameterValue(0)}}},
++    {"server url without scheme", {{"tt.server_url", rclcpp::ParameterValue(std::string("tt-model-yolox-p150-clip6:20000"))}}},
++    {"seven classes in label.txt",
++     {{"label_path", rclcpp::ParameterValue(label_file({"UNKNOWN", "CAR", "TRUCK", "BUS", "BICYCLE", "MOTORBIKE", "PEDESTRIAN"}))}}},
++  };
++  for (const auto & [what, params] : bad) {
++    EXPECT_TRUE(refused(node_options(server_.url(), params))) << what;
++  }
++  EXPECT_EQ(server_.stats()["predict_count"], 0);
++  EXPECT_FALSE(refused(node_options(server_.url()))) << "the valid configuration starts";
++}
++
++}  // namespace
++}  // namespace autoware::tensorrt_yolox::test

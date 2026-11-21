@@ -2,12 +2,14 @@
 # overlay_sync.sh - the Phase 1 staging workspace: seed it, apply the tracked overlay, build it, export the planner patch.
 #
 # Phase 1 (docs/phase1/design.md 5.2) changes autoware_diffusion_planner (a patch) and adds autoware_tt_client (a new package); Phase 3 adds a second
-# patch for autoware_lidar_centerpoint (module "centerpoint", docs/phase3/centerpoint-backend.md). None of them may touch
+# patch for autoware_lidar_centerpoint (module "centerpoint", docs/phase3/centerpoint-backend.md) and Phase 3b a third for autoware_tensorrt_yolox
+# (module "yolox", docs/phase3/yolox-backend.md). None of them may touch
 # the TensorRT baseline workspace $TTAW_HOME/aw_ws (Phase 2 compares against it, and build_overlay.sh --promote-to would refuse to promote into
 # it anyway). They live in the staging workspace $TTAW_HOME/aw_ws_tt, which is NEVER promoted. The repository tracks only
 #   overlay/src/<package>/        new packages (autoware_tt_client)            -> copied below universe/autoware_universe/ttaw/ in the staging src
 #   overlay/patches/0001-diffusion-planner-tt-backend.patch   changes to the planner package, `git apply`-able at the pinned commit
 #   overlay/patches/0002-centerpoint-tt-backend.patch         changes to the CenterPoint package (Phase 3), independent of 0001
+#   overlay/patches/0003-yolox-tt-backend.patch               changes to the YOLOX package (Phase 3b), independent of 0001 and 0002
 #
 # USAGE
 #   scripts/autoware/overlay_sync.sh [--ws DIR] [--baseline-ws DIR] [--overlay DIR] COMMAND [args]
@@ -21,10 +23,12 @@
 #               the package is in the staging src] [args]; all three pins are needed once the client exists: build_overlay.sh replaces its default
 #               pin list as a whole and selects the client only when pinned. Typical args: --tests autoware_diffusion_planner, --workers N --jobs N,
 #               --no-rosdep. --ws and --promote-to are refused. Refreshes overlay_patch.sha256 first. Heavy: nice -n 10 inside build_overlay.sh.
-#     export [--module planner|centerpoint] [--out FILE]   write the tracked patch of one module from its worktree (default module planner:
-#               overlay/patches/0001-diffusion-planner-tt-backend.patch; centerpoint: overlay/patches/0002-centerpoint-tt-backend.patch).
-#               Allowed paths: planning/autoware_diffusion_planner/{src,include,test,schema/*.json,CMakeLists.txt,package.xml,README.md} and
-#               perception/autoware_lidar_centerpoint/{src,include,lib,test,schema/*.json,CMakeLists.txt,package.xml,README.md} (production
+#     export [--module planner|centerpoint|yolox] [--out FILE]   write the tracked patch of one module from its worktree (default module planner:
+#               overlay/patches/0001-diffusion-planner-tt-backend.patch; centerpoint: overlay/patches/0002-centerpoint-tt-backend.patch; yolox:
+#               overlay/patches/0003-yolox-tt-backend.patch).
+#               Allowed paths: planning/autoware_diffusion_planner/{src,include,test,schema/*.json,CMakeLists.txt,package.xml,README.md},
+#               perception/autoware_lidar_centerpoint/{src,include,lib,test,schema/*.json,CMakeLists.txt,package.xml,README.md} and
+#               perception/autoware_tensorrt_yolox/{src,include,test,schema/*.json,CMakeLists.txt,package.xml,README.md} (production
 #               code, tests, docs); it FAILS when anything else is modified in the repo (other than the synced packages below ttaw/) or when
 #               a synced package differs from overlay/src. Two routes must agree, else it fails: git diff --numstat against the pin (new files
 #               made visible with git add -N in a throwaway index) and git apply --numstat of the written patch; the -w (ignore whitespace)
@@ -47,7 +51,8 @@
 #           rsync -a --delete <repo>/overlay/src/autoware_tt_client/ .../autoware_universe/ttaw/autoware_tt_client/
 #   build   scripts/autoware/build_overlay.sh --ws $TTAW_HOME/aw_ws_tt --pin autoware_diffusion_planner --pin autoware_lidar_centerpoint --pin autoware_tt_client
 #   export  cd .../autoware_universe && git diff HEAD -- planning/autoware_diffusion_planner > <repo>/overlay/patches/0001-....patch
-#           (new files first made visible with git add -N); the same with perception/autoware_lidar_centerpoint and 0002-... for --module centerpoint
+#           (new files first made visible with git add -N); the same with perception/autoware_lidar_centerpoint and 0002-... for --module centerpoint,
+#           perception/autoware_tensorrt_yolox and 0003-... for --module yolox
 #   revert  git apply -R <patch>; rm -rf .../autoware_universe/ttaw $TTAW_HOME/aw_ws_tt/{install,build}/autoware_tt_client
 set -euo pipefail
 
@@ -62,14 +67,15 @@ UNI_REL=universe/autoware_universe
 SYNC_REL=ttaw                                   # below the universe checkout: keeps OC repo_of() working (design 5.2 item 2)
 # The patched packages. PKG_REL / PATCH_NAME / PATCH always name the SELECTED module (select_module, default planner); the commands that
 # act on every module loop over MODULES (planner first: sim_common.sh reads the first patch line of the stamp).
-MODULES="planner centerpoint"
-module_pkg()     { case "$1" in planner) echo planning/autoware_diffusion_planner ;; centerpoint) echo perception/autoware_lidar_centerpoint ;; *) return 1 ;; esac; }
-module_patch()   { case "$1" in planner) echo 0001-diffusion-planner-tt-backend.patch ;; centerpoint) echo 0002-centerpoint-tt-backend.patch ;; *) return 1 ;; esac; }
+MODULES="planner centerpoint yolox"
+module_pkg()     { case "$1" in planner) echo planning/autoware_diffusion_planner ;; centerpoint) echo perception/autoware_lidar_centerpoint ;; yolox) echo perception/autoware_tensorrt_yolox ;; *) return 1 ;; esac; }
+module_patch()   { case "$1" in planner) echo 0001-diffusion-planner-tt-backend.patch ;; centerpoint) echo 0002-centerpoint-tt-backend.patch ;; yolox) echo 0003-yolox-tt-backend.patch ;; *) return 1 ;; esac; }
 module_allowed() {   # the paths `export` accepts below a module's package (production code, tests, docs); lib/ holds the CenterPoint sources
   local pkg; pkg="$(module_pkg "$1")" || return 1
   case "$1" in
     planner)     echo "^$pkg/(src/|include/|test/|schema/[^/]+[.]json\$|CMakeLists[.]txt\$|package[.]xml\$|README[.]md\$)" ;;
     centerpoint) echo "^$pkg/(src/|include/|lib/|test/|schema/[^/]+[.]json\$|CMakeLists[.]txt\$|package[.]xml\$|README[.]md\$)" ;;
+    yolox)       echo "^$pkg/(src/|include/|test/|schema/[^/]+[.]json\$|CMakeLists[.]txt\$|package[.]xml\$|README[.]md\$)" ;;
   esac
 }
 
@@ -96,7 +102,7 @@ WS="$(abspath "$WS")"; BASE_WS="$(abspath "$BASE_WS")"; OVERLAY="$(abspath "$OVE
 [ "$WS" != "$BASE_WS" ] || die "--ws is the baseline workspace $BASE_WS: refusing (the staging workspace must be a different directory)"
 [ "$WS" != "$(abspath "$TTAW_HOME/aw_ws")" ] || die "--ws is $TTAW_HOME/aw_ws, the TensorRT baseline workspace: refusing"
 UNI="$WS/src/$UNI_REL"
-select_module() { MOD="$1"; PKG_REL="$(module_pkg "$1")" || die "unknown module '$1' (planner, centerpoint)"; PATCH_NAME="$(module_patch "$1")"; PATCH="$OVERLAY/patches/$PATCH_NAME"; }
+select_module() { MOD="$1"; PKG_REL="$(module_pkg "$1")" || die "unknown module '$1' (planner, centerpoint, yolox)"; PATCH_NAME="$(module_patch "$1")"; PATCH="$OVERLAY/patches/$PATCH_NAME"; }
 select_module planner
 ALLOWED_RE="$(for m in $MODULES; do module_allowed "$m"; done | paste -sd'|' -)"
 STAMP="$WS/overlay_patch.sha256"

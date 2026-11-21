@@ -1,0 +1,22 @@
+<launch>
+  <!-- replay_yolox.launch.xml - the standalone YOLOX node of the Phase 3b replay (started by replay_yolox_inside.sh): the STOCK launch file of
+       autoware_tensorrt_yolox (yolox_s_plus_opt.launch.xml: the seg16 model of the pinned weights, roi remap files, node name tensorrt_yolox) with
+       the parameter file and the input topic named in one place, and NO use_sim_time (the replay runs on wall time: docs/phase3/yolox-design.md 6.8).
+       USAGE (inside the Autoware container):
+         ros2 launch /ttaw_scripts/replay_yolox.launch.xml yolox_param_path:=/ttaw_out/yolox_param.yaml
+       Topics (stock): in  /sensing/camera/camera0/image_rect_color (sensor_msgs/Image, BEST_EFFORT sensor-data QoS subscription)
+                       out /perception/object_recognition/detection/rois0 (tier4_perception_msgs/DetectedObjectsWithFeature)
+                           /perception/object_recognition/detection/mask0 (sensor_msgs/Image, mono8, the data is the run-length encoding)
+                       node /tensorrt_yolox  debug <node>/debug/{cyclic_time_ms,processing_time_ms,pipeline_latency_ms[,tt/{roundtrip_ms,server_total_ms,request_bytes}]}
+       The parameters come from the stock config/yolox_s_plus_opt.param.yaml (replay_yolox_inside.sh copies it to yolox_param_path; for the TT backend
+       make_tt_yolox_param.py adds backend: tt and the tt.* keys). use_decompress is false: the node reads the raw image topic (the decompressor node of the
+       stock launch is only started for a compressed input, and would add its own time to the comparison). -->
+  <arg name="yolox_param_path" default="/ttaw_out/yolox_param.yaml" description="yolox_s_plus_opt.param.yaml, stock or the TT variant (written by replay_yolox_inside.sh)"/>
+  <arg name="input_image" default="/sensing/camera/camera0/image_rect_color"/>
+  <arg name="use_decompress" default="false" description="true: also start autoware_image_transport_decompressor_node (input is &lt;input_image&gt;/compressed)"/>
+  <include file="$(find-pkg-share autoware_tensorrt_yolox)/launch/yolox_s_plus_opt.launch.xml">
+    <arg name="yolox_param_path" value="$(var yolox_param_path)"/>
+    <arg name="input/image" value="$(var input_image)"/>
+    <arg name="use_decompress" value="$(var use_decompress)"/>
+  </include>
+</launch>

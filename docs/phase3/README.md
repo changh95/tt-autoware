@@ -3,6 +3,7 @@
 Written 2026-11-22 for `PLAN.md` Phase 3 on Machine 1 (RTX 5090 + one shared p150a), from the RAW artifacts of the chip window `p3_w1`
 (2026-11-21 14:37Z to 15:01Z = 23:37 to 00:01 KST, one session directory, two server sessions). Everything below was observed in that window unless it says
 "not shown", "recon" or "UNVERIFIED". The camera and YOLOX parts (section 14) are reconnaissance: nothing of them ran on the chip.
+**YOLOX (Phase 3b, added 2026-11-22): the `tt` backend, the comparison tools and the chip-window harness exist and were tested without the chip; no TT result exists and the chip window was not run. Section 17 is the current state; where sections 13 to 16 say that YOLOX has no node backend yet, they describe the state of Phase 3a.**
 Revised 2026-11-22 after an independent verification of the numbers (section 1, "Verification review"). The shutdown investigation in sections 8 and 12 was made after the window, chip-free (fake server, the chip was not used) and is marked where it appears.
 
 Notation: `S` = the session directory `$TTAW_HOME/logs/phase3/p3_w1` (`/home/deepgadget/ttaw-phase0/logs/phase3/p3_w1`); "Source:" lines name files relative to `S`.
@@ -16,7 +17,7 @@ For each module the same recorded input goes through the TensorRT node and throu
 messages the same, does the node keep its rate, and does the TT run work with the GPU hidden. The order is CenterPoint (LiDAR 3D detection), then camera / fusion 3D detection
 (BEVFormer on PandaSet bags), then YOLOX. The phase also has to decide two things: how a pose recorded in a bag becomes the ego pose (no localization is run on PandaSet), and
 whether CenterPoint goes to `tiny` or gets host-side optimisation. **In this window CenterPoint was done completely; the camera track and YOLOX were only investigated**
-(what exists, what blocks, what a plan looks like).
+(what exists, what blocks, what a plan looks like). YOLOX was built afterwards, without the chip: section 17.
 
 ## Status
 
@@ -31,7 +32,7 @@ whether CenterPoint goes to `tiny` or gets host-side optimisation. **In this win
 | Checkbox "base or tiny / host optimisation" | decided: base stays the default, tiny stays selectable, no host optimisation now | section 9 |
 | Checkbox "bag pose as ego pose" | decided and verified for the lidar track (TF `map -> base_link` from the bag, no localization) | section 10 |
 | Camera / fusion 3D (BEVFormer) | recon only: package pulled and verified; **no TensorRT baseline obtainable**; no node backend yet | section 14 |
-| YOLOX | recon only: a TT package exists (the plan assumed none); no node backend yet | section 14 |
+| YOLOX | recon in section 14 (a TT package exists; the plan assumed none). **Since then (Phase 3b): `backend: tt` built and tested chip-free, the TT side only against the real server application with a StubModel and a stdlib fake, chip window NOT run, no TT result** | section 17 |
 | Corrections to the chip-window agent's report | 10 (section 1) | section 1 |
 | Statements of `PLAN.md` and `docs/` changed by this work | listed (section 16) | section 16 |
 
@@ -587,3 +588,21 @@ The PLAN's own wording of the exit condition ("a TT-versus-TensorRT comparison t
 - Verification review (2026-11-22): this page and the Phase 3 section of `PLAN.md` revised for the ten findings of section 1; no checkbox changed. No script, patch or test was changed (patch 0002 `06a8a260e31e`, `count_backend_diff_cp.sh` recounted: unchanged), nothing was built or run on the chip.
 - Not edited although mentioned: `docs/phase0/tt.md` (the cold first request of 168 ms is a new data point on a different request, not a contradiction of the 135 to 143 ms recorded there); `docs/phase1/design.md` (a Phase 1 design record).
 - New: `S/writeup/` (`p3_dump_bags.py`, `p3_writeup_recompute.py`, `p3_make_tables.py`, `README_template.md`, `assemble_readme.py`, `dump/`, `recompute_output.txt`, `recompute.json`, `tables.md`; outside git). No script of the repository was edited by this write-up; nothing was committed.
+
+## 17. Phase 3b: YOLOX (added 2026-11-22; sections 1 to 16 above are Phase 3a and unchanged)
+
+**Status in one paragraph.** The YOLOX `tt` backend, the replay and comparison tools and the chip-window harness are **built and tested without the chip**; **no TT result exists** (no server was started, the chip was not used; the owner's Diffusion Planner server and RViz session were not touched). The exit condition of Phase 3 for this module is therefore not met; it needs the chip window. The module-comparison checkbox of `PLAN.md` is not ticked. A second workflow fixed what two independent reviews found (tests, harness, report, documents; `yolox-backend.md` section 11), still without the chip. What was built, with the counts, the commands and the list of what was not run: `docs/phase3/yolox-backend.md` (design: `docs/phase3/yolox-design.md`, section 0 lists the deviations found while building).
+
+| Item | State | Where |
+| --- | --- | --- |
+| YOLOX `tt` backend (patch 0003, five parameters, 32 new gtests) | done, chip-free: 97 tests, 0 failures (17 cppcheck skips); node production code 814 changed lines (664 without blanks and comments), TensorRT code not removed; 30 deliberate defects (18 + 12 of the review-fix pass): all caught except one that no GPU-free test can see (the stock path's failure log) | `yolox-backend.md` sections 1 to 4, 11 |
+| Class layouts of the shared library | `TrtYoloXDetector` / `TrtYoloXDetectorConfig` unchanged on purpose (the prebuilt traffic-light pipeline holds the first by value); checked with the compiler and `nm` against the pristine headers and the prebuilt libraries. The design's rule missed these two classes; found while building | `yolox-backend.md` sections 1, 4; `yolox-design.md` section 0 |
+| TensorRT baseline replay (GPU, no chip) | done on the 80-frame 019 front bag: 80 / 80 / 80, 2,949 ROIs, output period p99 103.6 ms; the PATCHED package with the default backend gives an output identical to the prebuilt one (also the TensorRT repeat) | `yolox-backend.md` section 5 |
+| Real server application with a StubModel (no device) as the TT side | node plumbing 15 of 15 checks: 80 / 80 / 80, format IDENTICAL to the TensorRT node, GPU hidden, negative control; the first run lost 7 of 80 frames to the cold first request and led to a server warm-up step | `yolox-backend.md` section 5 |
+| Camera bags and converter options | six 80-frame 10 Hz single-camera bags (`--track yolox`), pixel-exact against the dataset JPEGs, camera_info before the first image; converter self-test 73 checks (53 before), old bags still pass their checks; the lidar track is identical to the old converter's, the default camera track differs only in the camera_info storage time (1 ms earlier, on purpose), `--camera-info-lead-ms 0` gives the old bag exactly | `yolox-backend.md` section 6 |
+| Comparison tool, fp32 reference, floor | `compare_yolox.py` (41 self-test checks; the matching semantics stated in the docstring and the pre-registration: all ROIs of both lists, same label, IoU >= 0.5, no second score band); floor of fp32 clip6 against TensorRT int8 on 80 frames: recall 0.9586, precision 0.9525, mask 0.9833; relu negative control precision 0.6034 | `yolox-backend.md` section 7 |
+| Pre-registered criteria | `phase3b_report.py` (59 self-test checks), REVISION 1 written before any TT output existed and REVISION 2 (run completeness, degenerate output is a failure; logic only, the numbers of the criteria unchanged, `--crit-hash` checks that), **ours**, with the TensorRT-only data that had been seen disclosed in its header. To be committed by the lead before the chip window | `yolox-backend.md` section 8 |
+| Chip-window harness | `phase3b_matrix.sh` rehearsed end to end with a fake server (the real server app with a StubModel): all runs `ok`, report marked REHEARSAL, c1 to c5 FAIL as they must for a stub; the chip-window control flow was also run against a FAKE `ttserve.sh` (start, contract check, smoke, runs, stop, interrupt); the real `ttserve.sh` was never called | `yolox-backend.md` sections 8, 9 |
+| Chip window | **not run**: needs the DP server and RViz stopped, a cold boot (card 222 s) and about 30 minutes of chip; first client = `yolox_contract_check.sh` | `yolox-backend.md` section 9 |
+| BEVFormer / camera 3D | untouched (no TensorRT baseline; owner decision pending) | section 14 above |
+
