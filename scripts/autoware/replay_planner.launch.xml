@@ -1,0 +1,30 @@
+<launch>
+  <!-- replay_planner.launch.xml - the standalone Diffusion Planner node of the Phase 2 open-loop replay (started by replay_inside.sh).
+       USAGE (inside the Autoware container):
+         ros2 launch /ttaw_scripts/replay_planner.launch.xml param_file:=/ttaw_out/planner_params_replay.yaml
+       Same namespace, node name, remaps and data path as in the planning simulator
+       (autoware_planning_launch/launch/learning_based_planning/diffusion_planner.launch.xml), so the replayed bag topics reach the node unchanged and the
+       node's outputs appear on the topics the reference run recorded. The parameters come from the reference run's own `ros2 param dump`
+       (replay_inside.sh writes param_file: use_sim_time true; for backend tt model.backend and model.tt.server_url changed by make_tt_param.py).
+       use_sim_time is set for every node of this launch: the bag player publishes /clock (ros2 bag play with its clock option). -->
+  <arg name="param_file" default="/ttaw_out/planner_params_replay.yaml" description="parameter file written by replay_inside.sh"/>
+  <arg name="data_path" default="/root/autoware_data/ml_models/diffusion_planner" description="diffusion planner artifacts directory (the container mount of the host autoware_data directory)"/>
+  <set_parameter name="use_sim_time" value="true"/>
+  <group>
+    <push-ros-namespace namespace="/planning/trajectory_generator/neural_network_based_planner"/>
+    <include file="$(find-pkg-share autoware_diffusion_planner)/launch/diffusion_planner.launch.xml">
+      <arg name="data_path" value="$(var data_path)"/>
+      <arg name="diffusion_planner_param_path" value="$(var param_file)"/>
+      <arg name="input_odometry" value="/localization/kinematic_state"/>
+      <arg name="input_acceleration" value="/localization/acceleration"/>
+      <arg name="input_route" value="/planning/mission_planning/route"/>
+      <arg name="input_traffic_signals" value="/perception/traffic_light_recognition/traffic_signals"/>
+      <arg name="input_tracked_objects" value="/perception/object_recognition/tracking/objects"/>
+      <arg name="input_vector_map" value="/map/vector_map"/>
+      <arg name="input_turn_indicators" value="/vehicle/status/turn_indicators_status"/>
+      <arg name="debug/output_traffic_signal" value="/planning/scenario_planning/lane_driving/behavior_planning/debug/traffic_signal"/>
+      <arg name="output_trajectories" value="/planning/generator/diffusion_planner/candidate_trajectories"/>
+      <arg name="output_turn_indicators" value="/planning/turn_indicators_cmd"/>
+    </include>
+  </group>
+</launch>

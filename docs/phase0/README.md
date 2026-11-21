@@ -36,7 +36,7 @@ place and verified. Converting PandaSet to a ROS 2 bag is the Phase 3 converter 
 | CenterPoint base, one frame | node `processing_time_ms` median 3.4 to 3.7 ms | shipped sample: server total 24.0 ms (device 12.0 ms); a 2-sweep PandaSet cloud of 214,301 points: 56.4 ms p50, of which about 32 ms is request decoding |
 | CenterPoint tiny, one frame | 2.6 ms | sample 14.3 ms; 2-sweep cloud 47.0 ms |
 | Boot | engines: DP 34 s, CenterPoint 29 s cold; about 15 min for the whole cold cache | warm 9.3 s (DP) and 12.3 s (CP); cold with an empty JIT cache 120 s (DP), 30 s / 24 s (CP base / tiny) |
-| Diffusion Planner behaviour with a stationary car in the lane | the stock planner stopped 4.9 m short in both runs; the Diffusion Planner overlapped the car in all 3 runs (60 m spawn: stopped 3.5 m and 0.17 m from its centre, i.e. inside its footprint; 40 m spawn: drove past at a closest centre distance of 1.26 m with partial overlap). The simulator has no collision model; run-to-run variable | not compared yet |
+| Diffusion Planner behaviour with a stationary car in the lane | the stock planner stopped 4.9 m short in both runs; the Diffusion Planner overlapped the car in all 3 runs (60 m spawn: stopped 3.5 m and 0.17 m from its centre, i.e. inside its footprint; 40 m spawn: drove past at a closest centre distance of 1.26 m with partial overlap). The simulator has no collision model; run-to-run variable | Phase 2 (2026-11-21): the TT backend overlapped the car too (-1.77 m; TensorRT the same day -1.76 m). After the overlap TT passed through the dummy car and arrived, TensorRT came to rest inside it; one run each, so the outcome is not attributable to the backend (`docs/phase2/README.md`) |
 
 The two sides are not like-for-like: the 5090 numbers are node-internal timings, the p150a numbers are HTTP server timings. The Diffusion Planner and shipped-sample CenterPoint figures are well inside the 100 ms budget of a 10 Hz loop; the realistic 2-sweep CenterPoint
 request needs 56 ms server time and about 75 ms client round trip (decode-bound), which fits with less margin.
@@ -67,7 +67,7 @@ Plan corrections from the earlier read-only recon are in `recon-findings.md` and
 2. **A derived Autoware image** with `ros-humble-demo-nodes-cpp` (a `FROM` line plus one `apt-get`, selected through `TTAW_AW_IMAGE`)
    would remove the network dependency of Diffusion Planner mode. Recommended for Phase 1; not done because it changes the image strategy.
 3. **Diffusion Planner baseline.** Decide whether the stationary-car behaviour above is acceptable as the baseline the TT side must
-   reproduce, or whether Phase 2 and 3 use only the empty-road routes.
+   reproduce, or whether Phase 2 and 3 use only the empty-road routes. (Decided by the owner on 2026-11-21: it is a model property. Phase 2 ran the scene on both backends and TT reproduces it, see the comparison table above.)
 4. **Legal review list** (see `data.md`): the third-party Hugging Face PandaSet mirror, CC BY 4.0 plus the Dataset Terms, the sample
    rosbag, and the PandaSet camera frames, which are not anonymised (a licence plate is legible).
 5. **Host side effects of `tt update`**: `~/.tenstorrent-venv` was rebuilt for Python 3.12 so the old `hf` entry point there is broken;

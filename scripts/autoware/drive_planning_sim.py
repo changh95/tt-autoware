@@ -178,6 +178,7 @@ class Driver(Node):
                 "n": len(ts), "wall_hz": round((len(ts) - 1) / span, 3) if span > 0 else None,
                 "ros_hz": round((len(ts) - 1) / (ros[-1] - ros[0]), 3) if ros[-1] > ros[0] else None,
                 "period_ms_p50": round(1e3 * pctl(dt, 0.5), 2), "period_ms_p95": round(1e3 * pctl(dt, 0.95), 2),
+                "period_ms_p99": round(1e3 * pctl(dt, 0.99), 2), "n_over_110ms": sum(1 for x in dt if x > 0.110),   # Phase 2: p99 and cycles above 110 ms
                 "period_ms_max": round(1e3 * max(dt), 2), "span_s": round(span, 2)}
         return out
 
@@ -186,7 +187,7 @@ class Driver(Node):
         for topic, v in self.timing.items():
             v2 = v[2:] if len(v) > 6 else v
             out[topic] = {"n": len(v), "min": round(min(v2), 3), "median": round(statistics.median(v2), 3),
-                          "mean": round(statistics.mean(v2), 3), "p95": round(pctl(v2, 0.95), 3), "max": round(max(v2), 3)}
+                          "mean": round(statistics.mean(v2), 3), "p95": round(pctl(v2, 0.95), 3), "p99": round(pctl(v2, 0.99), 3), "max": round(max(v2), 3)}
         return out
 
     # ---- dummy object -----------------------------------------------------------------------------------------------
