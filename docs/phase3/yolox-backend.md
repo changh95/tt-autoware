@@ -1,6 +1,8 @@
 # Phase 3b: the `tt` backend of the YOLOX node (`autoware_tensorrt_yolox`, `backend: tt`), the comparison tools and the chip-window harness
 
-Written 2026-11-22 by the Phase 3b build workflow on Machine 1 (RTX 5090 + one shared p150a). Everything here was built and run **without the chip**: no TT server, no `ttserve.sh start`, nothing opened `/dev/tenstorrent*`;
+**Update (chip window `p3b_w1`, 2026-11-22 06:03 to 06:28 KST): sections 1 to 11 describe the state before the window; the TT backend was then measured on the chip and the results are section 12. The pre-registered exit condition is met for YOLOX (12.2); read sentences below that say "no TT result exists", "the chip was not used" or "not met" as the state of the build.**
+
+Written 2026-11-22 by the Phase 3b build workflow on Machine 1 (RTX 5090 + one shared p150a). Everything in sections 1 to 11 was built and run **without the chip**: no TT server, no `ttserve.sh start`, nothing opened `/dev/tenstorrent*`;
 the owner's RViz container `ttaw-aw-viz` and the Diffusion Planner server `tt-model-diffusion-planner-p150-default` were running before and after and were not touched. The GPU (RTX 5090) was used for the TensorRT
 baseline replays (a few runs of about 30 s each; the engine was loaded, never rebuilt). The design is `docs/phase3/yolox-design.md` (its section 0 lists the deviations found while building); Phase 3a is `docs/phase3/centerpoint-backend.md`.
 Pinned universe `9ceaccf026c31ffc5319bc9eeb4bd7bede0af3fd`; the patch is `overlay/patches/0003-yolox-tt-backend.patch` (`0001` and `0002` are untouched: `overlay_sync.sh export` and `export --module centerpoint` print `patch unchanged`,
@@ -9,9 +11,9 @@ Raw outputs (outside git): `B` = `$TTAW_HOME/logs/phase3b/build_session/` (build
 
 **Second pass (same day, a second workflow, after two independent reviews).** The reviews found no defect in the production path (the three patches apply and reverse, the package builds and passes in a fresh scratch workspace, the stock path is byte-identical to the prebuilt node on a real replay) and a list of weaknesses in tests, harness and documentation. Section 11 maps every finding to what was done and how it was checked. The numbers in this document are the ones **after** that pass: patch `0003` is 3,564 lines (sha256 prefix `95cd185c4f40`), the package has 97 tests, `phase3b_report.py` is at REVISION 2 (logic only, the criteria numbers unchanged). Raw outputs of the second pass: `FX` = `$TTAW_HOME/logs/phase3b/fix_session/` (builds, mutation runs, flakiness runs, the converter comparison, the interrupt tests, the report on the rehearsal session). Still **no TT result exists, the chip was not used, no TT server was started** in the second pass either.
 
-**What this is and is not.** The TT side of every run in this document was a server that is not the chip: the real server application of the model image with the package authors' own `StubModel` (three synthetic boxes, a class map made of the image's
+**What this is and is not.** The TT side of every run in sections 1 to 11 of this document was a server that is not the chip (section 12 holds the chip runs): the real server application of the model image with the package authors' own `StubModel` (three synthetic boxes, a class map made of the image's
 green channel), or the standard-library fake of the package tests. They prove the node, the wire contract, the format identity with the TensorRT node and the harness. They say **nothing** about the accuracy, speed or stability of the model on the chip.
-The exit condition of Phase 3 for this module (a TT-versus-TensorRT table, GPU-free) is therefore **not met**; it needs the chip window of section 9.
+The exit condition of Phase 3 for this module (a TT-versus-TensorRT table, GPU-free) was therefore **not met at the end of the build**; it needed the chip window of section 9, which ran afterwards: **met, section 12.2** (with the limits of 12.3, 12.4 and 12.11).
 
 ## 1. Design in ten lines
 
@@ -131,7 +133,7 @@ Bags made (`$TTAW_HOME/data/bags/`, outside git, each 517,273,073 to 520,214,004
 
 ## 9. How to run the chip window
 
-The owner's Diffusion Planner server holds the chip and port 20000 and the RViz session shares the host: the lead stops them (or passes the flags below). One command does everything (the TensorRT and reference parts may be run earlier and independently: `--no-trt` / `--no-ref` skip them in a resumed session):
+The owner's Diffusion Planner server holds the chip and port 20000 and the RViz session shares the host: the lead stops them (or passes the flags below). *(What was run in the window `p3b_w1`: `phase3b_matrix.sh --session p3b_w1 preflight`, then `--resume --restart-dp-server all` and, after a load-gate stop, `--resume --load-wait 600 --restart-dp-server all`; the owner's RViz container had been stopped manually and the planner server was already down, so neither `--stop-viz` nor `--stop-dp-server` was used; section 12.1.)* One command does everything (the TensorRT and reference parts may be run earlier and independently: `--no-trt` / `--no-ref` skip them in a resumed session):
 
 ```
 source scripts/env.sh
@@ -147,7 +149,7 @@ scripts/autoware/phase3b_matrix.sh --session p3b_w1 report                # comp
 
 **A server that is not warm.** The node does not warm the server and its constructor never contacts it: after a start or restart the first request is slow (189 ms on the real app with the StubModel), the client times out at 100 ms, arms its 200 ms guard, goes Down because the failed request was the probation request, and probes again after the backoff: about five frames are lost. This is the stock client contract. The harness handles it with the contract check, the smoke test and a two-request warm-up before every node; a deployment outside the harness has to warm the server itself (a one-shot request on the first image would be a small later change).
 
-Estimated chip hold 25 to 35 minutes plus the cold boot (card 222 s, unmeasured here; the window waits up to 1500 s); the TensorRT work before it needs the GPU but not the chip (about 30 s per run, 8 runs for the two gated cells and 4 for the others, plus about a minute for each of the 8 reference runs).
+(Build-time estimate, superseded by section 12.6: the window held the chip 14 min 57 s and the cold boot took 54.5 s.) Estimated chip hold 25 to 35 minutes plus the cold boot (card 222 s, unmeasured here at the time; the window waits up to 1500 s); the TensorRT work before it needs the GPU but not the chip (about 30 s per run, 8 runs for the two gated cells and 4 for the others, plus about a minute for each of the 8 reference runs).
 
 ## 10. Changed lines, edits to other files, NOT verified
 
@@ -168,7 +170,7 @@ Edits to other existing files: `scripts/autoware/overlay_sync.sh` (module table,
 
 **NOT verified (nothing of this ran):**
 
-* **Anything against the real YOLOX server or the chip.** No `ttserve.sh` call of any kind was made. The request writer and the reply parser are verified against the Python fake, against fixtures made with the real encoders of the model image, and against the real server application with the StubModel (request validation, size limits, error contract, reply shape: all real code, no device). Not run: the real `/info`, `warmup_ms` and `boot_ms`, the real device time and first-request cost, 503 and 500 replies of the real server, the real mask PNG size and encode time, whether the p99 round trip meets the 80 ms rule, the accuracy of the chip (c1 to c5), the first request after a cold boot by the node, the 10 Hz JPEG pass and the 0.2x lossless pass against the real server.
+* **(Status after the chip window: this bullet and the next one are superseded: the real server, `ttserve.sh start`, `smoke` and `stop`, the contract check and both passes ran in session `p3b_w1`, section 12; what is still not verified is listed in 12.11. The remaining bullets still stand, apart from the stub-rehearsal remarks in the last one.)** **Anything against the real YOLOX server or the chip (as of the build).** No `ttserve.sh` call of any kind was made. The request writer and the reply parser are verified against the Python fake, against fixtures made with the real encoders of the model image, and against the real server application with the StubModel (request validation, size limits, error contract, reply shape: all real code, no device). Not run: the real `/info`, `warmup_ms` and `boot_ms`, the real device time and first-request cost, 503 and 500 replies of the real server, the real mask PNG size and encode time, whether the p99 round trip meets the 80 ms rule, the accuracy of the chip (c1 to c5), the first request after a cold boot by the node, the 10 Hz JPEG pass and the 0.2x lossless pass against the real server.
 * **The real `ttserve.sh` behind `phase3b_matrix.sh`**: only a fake was used (section 8); `--stop-viz`; the interrupt path during a REAL server boot (`ttserve.sh stop` waits for a boot to settle: not exercised).
 * **A node run on a bag through `use_decompress:=true`** (the compressed topic exists in the bags and is verified byte for byte, but no node consumed it), a multi-camera setup (one camera at 10 Hz is the design; six cameras need more servers), `yolox_tiny`, the detection-only model and the traffic-light models (the package does not serve them).
 * **The traffic-light packages against the patched library**: only the layouts and exported symbols were checked (`yolox_abi_check.sh`); the packages themselves were not started.
@@ -205,3 +207,289 @@ Two independent reviews of the first pass (A: code, build, tests; B: harness, re
 Corrections of my own found during the second pass: the stale-objects trap of the mutation runner (section 4), a mutant that did not compile (section 4), and a wrong process match in a test command that killed the author's own shell (the SIGTERM was sent to a `pgrep -f` hit of the command itself; no repository or container state was affected, the orchestrator under test was stopped by pid in the next call).
 
 **Final independent verification (2026-11-22, verdict pass).** The final verifier rebuilt the three-patch tree from a fresh archive of the pin (`diff -r` against `aw_ws_tt` empty, 146 tests, 0 failures, 17 skipped), re-ran the self-tests, replayed the real TensorRT path on the GPU (prebuilt vs patched package with `backend:=tensorrt`: identical output) and ran `overlay_sync.sh init`, `apply` (twice), `status`, `export` for all three modules and `revert` on a FRESH scratch workspace: all exit 0, the exported patches are byte-identical to 0001, 0002 and 0003, and after the revert the worktree has no changed paths. Only `overlay_sync.sh build` was not exercised by anyone. Two limits it recorded and that stay as they are: the pre-registered cell verdict gates the JPEG pass only by a1 to a4, b and e (its accuracy against TensorRT and against the lossless pass is reported, not gated; a JPEG pass that returned empty lists would not fail the exit verdict by itself), and the SIGTERM-deferral above.
+
+## 12. Chip window results (session `p3b_w1`)
+
+**Status of this section.** The chip window ran on 2026-11-22 (21:03Z to 21:28Z on 2026-11-21 = 06:03 to 06:28 KST; chip held 21:12:35Z to 21:27:32Z, 14 min 57 s). Sections 1 to 11 are the state before it: where they say that no TT result exists or that the chip window was not run, they describe that state. Section 12 was written by the author of the chip-window write-up from the raw files of the session; a separate verifier reviews it afterwards. Nothing was committed, no server was started and the chip was not touched by the write-up (only files were read; the owner's containers were not touched).
+
+Notation: `S` = `$TTAW_HOME/logs/phase3b/p3b_w1` (`/home/deepgadget/ttaw-phase0/logs/phase3b/p3b_w1`, outside git), `W` = `S/writeup` (the recomputation, outside git), `F` = `$TTAW_HOME/tmp/frozen_p3b_p3b_w1` (the frozen scripts). "TRT" = the stock prebuilt node, int8 engine, GPU; "TT" = the patched node, `backend: tt`, GPU hidden, the real server `tt-model-yolox-p150-clip6` on the p150a. "Lossless pass" = `npy`, `--rate 0.2`, 500 ms deadline; "JPEG pass" = `jpeg` quality 95 (the node default), 10 Hz, 100 ms deadline. "Floor" = the fp32 clip6 reference against TRT r1 (TT-blind); "ref" = the fp32 clip6 reference run itself. A cell is one camera of one PandaSet sequence: `p019_front`, `p090_front` (gated), `p019_front_left`, `p019_front_right`, `p090_front_left`, `p090_front_right` (reported). Every run is 80 frames, 7.9 s.
+
+### 12.1 What ran, and how the numbers below were derived
+
+| Time (Z, 2026-11-21) | What | Source |
+| --- | --- | --- |
+| 21:03:25 | commit `7c912de` (06:03:25 KST): `phase3b_report.py` with the CRIT block, the harness, the tools | `git log` |
+| 21:03:45 | `phase3b_matrix.sh --session p3b_w1 preflight`; scripts frozen to `F` (tree sha256 `be8e4aa1c9e1...`) | `S/commands.txt`, `S/orchestrator.log` |
+| 21:03:59 to 21:05:46 | TensorRT replays p019 r1, r2 and p090 r1 | `S/orchestrator.log` |
+| 21:05:51 | load gate: 1-minute load average **3.61** above 3.0, the invocation stopped (exit 4) before p090 r2 | `S/orchestrator.log` line 11 |
+| 21:06:02 | the next invocation: `preflight FAILED`; the reason is not recorded (`preflight.txt` is overwritten by the next invocation; the load average was 3.61 twelve seconds before and 2.40 in the next preflight, so the load gate is the likely cause: inference) | `S/orchestrator.log` |
+| 21:06:21 | `--resume --load-wait 600 --restart-dp-server all`: preflight pass (load 2.40), the rest of the window ran to the end | `S/commands.txt` |
+| 21:06:22 to 21:09:32 | remaining TensorRT replays (p090 r2, four side cells r1) | |
+| 21:09:37 to 21:12:35 | 7 fp32 reference runs (CPU, no device, about 25 s each) | |
+| 21:12:35 | `ttserve.sh start yolox --wait 1500 --attach-net ttaw` (cold JIT cache), READY 21:13:30 | `S/server/ttserve_start.log` |
+| 21:13:31 to 21:14:13 | contract check: step 1 (wire contract, 24 checks), step 2 (the real node, 13 checks) | `S/contract/check/` |
+| 21:14:13 | `ttserve.sh smoke yolox -n 1` | `S/server/ttserve_smoke.log` |
+| 21:14:14 to 21:27:25 | 14 TT replays (lossless then JPEG per cell, gated cells first, lossless repeated on the gated cells) | `S/runs.jsonl` |
+| 21:27:30 | `ttserve.sh stop yolox`: SIGTERM, "clean shutdown 1.3 s", flock free, `fuser` empty, 0 kernel-log lines | `S/server/ttserve_stop.log` |
+| 21:27:32 to 21:28:02 | comparisons and report | `S/report.md` |
+
+The 29 runs of the manifest (8 TRT: six r1 and two r2; 7 fp32 reference runs: six `clip6`, one `relu`; 14 TT replays: eight lossless, six JPEG) are all `ok` on attempt 1 (`S/runs.jsonl`); the contract check's step 2 is a 15th TT replay (019 front, JPEG) under `S/contract/check/node/tt`. The harness was run without `--stop-viz` and `--stop-dp-server`: the owner's `ttaw-aw-viz` had been stopped by hand by the lead, not by the harness (not recorded in the session; `docker ps` said `Exited (143)` "23 minutes ago" at 06:27 KST, i.e. between about 06:03:31 and 06:03:59 KST, a few seconds after the pre-registration commit and at about the time of the first preflight) (`ttserve_stop.log`: "23 minutes ago" at 06:27 KST) and the first `ttserve.sh` preflight at 06:06:22 KST found no container holding the chip (the planner server was already down before the window; the harness did not stop it); `--restart-dp-server` was passed and the log has no restart line (the harness restarts only what it stopped itself, section 9). `S/deviations.txt` is empty (0 bytes) and the manifest says `deviations: []`, although the load-gate stop, the failed preflight and the three invocations are deviations from "one command": recorded here and in `S/orchestrator.log` only.
+
+**Pre-registration, checked.** The commit `7c912de` is 20 seconds older than the first preflight (its date is local git metadata, with no external timestamp; the evidence that matters is the frozen copy below and that the first TT output, 21:14:14Z, came about 11 minutes after the commit). `diff -rq -x __pycache__ F/scripts/autoware scripts/autoware` prints nothing (the frozen copy equals the repository today), the frozen `phase3b_report.py` has the sha256 `306aeffa5b49ed58ef4fa3957d20b86b68a6d20c3df4a1ca479145becb1fed37` (the file of the commit, `git show 7c912de:scripts/autoware/phase3b_report.py | sha256sum`), and `phase3b_report.py --crit-hash` prints `f1dadc6596bbdd2a` = the pre-registered value, "unchanged". Revision 2 of the file stayed before any TT output. The criteria are still ours, not the PLAN's.
+
+**How every number of this section was re-derived (nothing is copied from `report.md`).** Own code in `W`, which imports no repository code: `p3b_dump.py` (reads the 22 recorded replay bags and the input bags with the `rosbags` 0.11.3 library, message definitions from the Autoware image layer, read-only; masks run-length decoded), `p3b_lib.py` (own IoU, own greedy matcher as stated in section 7, own percentile: the sorted value at index `round(q * (n - 1))`), `p3b_quality.py` (agreement per cell and pair, floor, thresholds, verdicts) -> `quality_output.txt`, `quality.json`; `p3b_timing.py` (periods, rate, latency against the scheduled input time, the node's timing topics) -> `timing_output.txt`, `timing.json`; `p3b_extra.py` (disagreement overlap, label flips, message-level repeat identity, format) -> `extra_output.txt`; `p3b_crosscheck.py` (my numbers against `S/report.json`: **265 numbers compared, 265 equal** within the printed precision, 0 differ) -> `crosscheck_output.txt`; `p3b_tables.py` -> `tables.md` (the tables below are copied from it, no value is typed by hand). Log counts are `grep` / `awk` over `S/replay/*/node.log`, `replay_meta.json`, `S/server/container_yolox.log`, `loadavg.txt`, `S/orchestrator.log` as named in the text. The recomputation uses **all recorded samples** of the node's timing topics; the harness excludes the first recorded sample from its percentiles (and prints n including it): the differences are at most 1 ms (019 front JPEG callback max 44.43 ms with, 43.53 ms without). Where the harness' printed value differs from the re-derived one it is said: only `report.md` prints the p090 floor score p95 as 0.0548 (double rounding of 0.0547499); the re-derived value is 0.0547.
+
+### 12.2 The pre-registered criteria, gated cells
+
+| criterion | p019_front | p090_front | limit | command / source |
+| --- | --- | --- | --- | --- |
+| a1 output period p99 (JPEG pass) | 101.99 ms | 103.58 ms | <= 120 ms | `p3b_timing.py` |
+| a2 client failure lines (both passes) | 0 | 0 | 0 | `replay_meta.json` `node_log_counts` of the 6 TT runs, `grep` of the node logs |
+| a3 TRT-r1 frames TT does not publish | 0 | 0 | 0 | stamps paired in `p3b_lib.compare` (`a_only` = 0) |
+| a4 mean output rate | 10.4134 Hz = 0.9990 x TRT r1 (10.4241) | 10.4175 Hz = 0.9997 x TRT r1 (10.4202) | >= 0.95 x TRT and >= 9.5 Hz | `p3b_timing.py` |
+| b format identity | identical (report: 0 mismatches over 40 fields; own partial check on all six cells: same topics and message types, `frame_id` = the camera's name (`CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`) in TRT and TT, mask 540x960 `mono8` step 960 in every run, one classification per ROI, the same label value sets and the same 14 mask class values, the same offered QoS in the bag metadata (reliable, volatile, keep-last 1 for the objects, 10 for the mask), TT debug topics = TRT's plus the three `tt/*`; the `DIFFERENT` format lines of `compare.md` are the pairs that involve the fp32 reference run, which has no ROS metadata: not gated) | same | equal | `S/compare/*/compare.md`; `p3b_extra.py` |
+| c1 recall, TT lossless vs TRT | 0.9569 | 0.9483 | >= 0.9386 / 0.9283 (floor 0.9586 / 0.9483) | `p3b_quality.py` |
+| c2 precision | 0.9534 | 0.9307 | >= 0.9325 / 0.9076 (floor 0.9525 / 0.9276) | |
+| c3 score difference p95 | 0.0433 | 0.0527 | <= 0.0648 / 0.0747 (floor 0.0448 / 0.0547) | |
+| c4 mask agreement, mean | 0.9833 | 0.9878 | >= 0.9633 / 0.9677 (floor 0.9833 / 0.9877) | |
+| c5 TT lossless vs fp32 ref (recall / precision / score p95 / mask) | 0.9912 / 0.9939 / 0.0064 / 0.9987 | 0.9871 / 0.9903 / 0.0066 / 0.9988 | >= 0.95 / >= 0.95 / <= 0.05 / >= 0.99 | |
+| c6 TRT repeat r2 vs r1 | every ROI, score and mask identical (80 of 80 objects messages and 80 of 80 mask messages byte-identical) | same | identical | `p3b_extra.py` (sqlite blobs) |
+| d GPU hidden | 3 TT runs: no `/dev/nvidia*`, `CUDA_VISIBLE_DEVICES` empty, 0 of 11 / 21 host samples every 3 s with a compute process | same | every TT run | `replay/*/env_check.txt`, `gpu_apps_host.txt` |
+| e completeness | every run `ok`, 80 / 80 / 80, no duplicate stamp, no dead process, all frames paired | same | | `S/report.md` |
+
+All criteria pass on the re-derived numbers in both gated cells, and in the four reported cells (c6 is UNDETERMINED there: no TRT repeat). **Exit condition (pre-registered): PASS. Verdict by the PLAN's wording ("a TT-versus-TensorRT comparison table per module, each module GPU-free"): met for YOLOX.** TT's own lossless repeat (r2 vs r1, both gated cells) is **message-level bit-identical** (80 of 80 objects messages and 80 of 80 masks, byte for byte, including the header stamps); TRT int8's repeat is bit-identical too (noise floor exactly 0), so the floor is the fp32 reference. The JPEG pass has no repeat.
+A flat "recall and precision >= 0.95 against TRT" would have failed on p090_front for TT (0.9483 / 0.9307) **and for the fp32 reference itself** (0.9483 / 0.9276): the floor-relative rule is what lets that cell pass (section 12.3).
+
+### 12.3 Agreement with TensorRT, the floor, and what the comparison shows
+
+**T1 agreement of TT (lossless) with TensorRT int8, and the floor**
+
+| cell | ROIs TRT | ROIs fp32 ref | ROIs TT lossless | ROIs TT JPEG | FLOOR: fp32 ref vs TRT (recall / precision / score p95 / mask) | TT lossless vs TRT (same) | TT minus floor (same) | thresholds c1 / c2 / c3 / c4 | TT margin to thresholds (same) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p019_front (gated) | 2949 | 2968 | 2960 | 2955 | 0.9586 / 0.9525 / 0.0448 / 0.9833 | 0.9569 / 0.9534 / 0.0433 / 0.9833 | -0.0017 / +0.0009 / -0.0015 / +0.0000 | 0.9386 / 0.9325 / 0.0648 / 0.9633 | +0.0183 / +0.0209 / +0.0215 / +0.0200 |
+| p090_front (gated) | 2420 | 2474 | 2466 | 2444 | 0.9483 / 0.9276 / 0.0547 / 0.9877 | 0.9483 / 0.9307 / 0.0527 / 0.9878 | +0.0000 / +0.0030 / -0.0021 / +0.0000 | 0.9283 / 0.9076 / 0.0747 / 0.9677 | +0.0200 / +0.0230 / +0.0221 / +0.0200 |
+| p019_front_left | 894 | 899 | 898 | 886 | 0.9720 / 0.9666 / 0.0560 / 0.9588 | 0.9709 / 0.9666 / 0.0540 / 0.9588 | -0.0011 / -0.0000 / -0.0020 / +0.0000 | 0.9520 / 0.9466 / 0.0760 / 0.9500 | +0.0189 / +0.0200 / +0.0220 / +0.0088 |
+| p019_front_right | 1608 | 1626 | 1624 | 1623 | 0.9726 / 0.9619 / 0.0448 / 0.9555 | 0.9720 / 0.9624 / 0.0455 / 0.9553 | -0.0006 / +0.0006 / +0.0006 / -0.0001 | 0.9526 / 0.9419 / 0.0648 / 0.9500 | +0.0194 / +0.0206 / +0.0194 / +0.0053 |
+| p090_front_left | 725 | 725 | 724 | 736 | 0.9641 / 0.9641 / 0.0563 / 0.9539 | 0.9641 / 0.9655 / 0.0550 / 0.9543 | +0.0000 / +0.0013 / -0.0014 / +0.0004 | 0.9441 / 0.9441 / 0.0763 / 0.9500 | +0.0200 / +0.0213 / +0.0214 / +0.0043 |
+| p090_front_right | 1691 | 1708 | 1703 | 1706 | 0.9657 / 0.9561 / 0.0466 / 0.9724 | 0.9633 / 0.9565 / 0.0456 / 0.9728 | -0.0024 / +0.0005 / -0.0010 / +0.0004 | 0.9457 / 0.9361 / 0.0666 / 0.9524 | +0.0176 / +0.0205 / +0.0210 / +0.0204 |
+
+Reading (re-derived; every cell: 80 frames paired, 0 frames only in one run):
+
+- **TT lossless equals the floor.** TT minus floor: recall -0.0024 to 0.0000, precision -0.0000 to +0.0030, score p95 -0.0021 to +0.0006, mask -0.0001 to +0.0004 (T1). TT sits 0.018 to 0.023 above the c1/c2/c3 lines and 0.0043 to 0.0204 above c4 (the c4 margin is small in three side cells because their floors are 0.954 to 0.959 and the absolute minimum 0.95 binds, not the floor minus 0.02). The rule `floor - 0.02` is a slack of 0.02: a TT that is up to 0.02 worse than an ideal fp32 implementation passes. The result is that TT is *at* the floor, not near the slack.
+- **TT is the fp32 reference to about 0.99** (T2): recall 0.9871 to 0.9945, precision 0.9903 to 0.9957, score p95 0.0064 to 0.0071, mask 0.9964 to 0.9988, at IoU 0.7 within 0.0007 of that. TT is about four times closer to the fp32 reference than TRT int8 is (floor recall 0.948 to 0.973: 3 to 5 TRT ROIs in 100 have no fp32 counterpart, against 0.6 to 1.3 in 100 for TT).
+- **The same ROIs.** Of the 10,287 TRT ROIs of the six cells, the fp32 reference has no same-label IoU >= 0.5 partner for 400 and TT for 411; **377 are the same ROIs** (94 % of the reference's misses are TT's misses; 92 % of TT's misses are the reference's), only-reference 23, only-TT 34 (T4). The disagreement with TRT is the int8 engine's own distance from fp32, not a TT-specific error. It sits at the detection threshold: 78 % of the TRT ROIs that TT does not reproduce have a TRT score below 0.5 (median 0.402; the node's threshold is 0.35) against 21 % of all TRT ROIs; median area 1,056 pixels (about 32 x 32); labels CAR 276, PEDESTRIAN 98, TRUCK 23, BICYCLE 7, BUS 3, HAZARD (4). Label flips (same box, other class): TT 9, reference 11, JPEG 14 over the six cells (T4).
+- **What the comparison does not show.** (1) It does *not* show that TT is close to TRT in absolute terms: TT agrees with TRT int8 as well as an fp32 implementation of the same graph does: TT's own agreement with TRT is 0.948 to 0.972 recall, 0.931 to 0.967 precision, 0.954 to 0.988 mask agreement (the floor, fp32 reference against TRT: 0.948 to 0.973 / 0.928 to 0.967 / 0.954 to 0.988; TT within -0.0024 to +0.0030 of it), **not** "bit-identical". (2) TRT int8 is a weak anchor here: it is the locally built fixed-range (clip 6.0) int8 engine of Phase 0, whose own distance from fp32 was measured there as cosine 0.94 / 0.78 (raw outputs, not ROI agreement) and not separated from an sm_120 int8-kernel problem (`PLAN.md` risk table); if fp32 is the truth, the engine is the outlier and TT is not. (3) The test cannot see a TT that is up to 0.02 worse than the fp32 reference; c5 can (it is the 0.987 to 0.995 above), and the card's own result on its own 265 images is 99.3 % matched detections (card text, not checked). (4) Nothing was compared with PandaSet labels. (5) Two scenes (019, 090) and three cameras of each (the same eight seconds seen from three viewpoints): the 10,375 TT ROIs are 80 correlated frames per cell, not independent samples; no interval is claimed.
+- **Negative control (the test can fail).** The fp32 reference with the `relu` numerics (the ONNX as shipped, not what the chip serves) against TRT on 019 front: recall 0.9200, precision 0.6034, score p95 0.3179, mask 0.7852 against the thresholds 0.9386 / 0.9325 / 0.0648 / 0.9633: **all four of c1 to c4 would fail** (4,496 ROIs against TRT's 2,949). It is a control of the reference's numerics mode, run once on one cell, not an experiment on the chip; it shows that the thresholds reject a gross numerics error and says nothing about errors between "none" and "the wrong activation".
+- **c5 uses the p95, the card's gate is a maximum.** The card's smoke gate is "max score error <= 0.05"; the pre-registration relaxed it to the p95 (stated in the design 7.3 and in the report header). The maxima of the TT-versus-reference score difference are 0.1054, 0.2173, 0.0703, 0.2157, 0.0212, 0.1622 (cells in the order of T2): 14 of 10,309 matched pairs differ by more than 0.05, five of six cells have a maximum above 0.05. These are ROIs with scores between 0.37 and 0.76 (a score moving by 0.05 to 0.22 on an uncertain detection), p99 0.0107 to 0.0128. By the card's literal maximum rule five of the six cells would not pass.
+
+**T2 TT (lossless) against the fp32 clip6 reference (the card's gates: 0.95 / 0.95 / score MAX 0.05 / mask 0.99; the pre-registered c5 uses the p95 of the score difference)**
+
+| cell | recall | precision | score diff p95 | p99 | max | pairs with diff > 0.05 | mask mean | mask min | recall / precision at IoU 0.7 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p019_front | 0.9912 | 0.9939 | 0.0064 | 0.0115 | 0.1054 | 4 of 2942 | 0.9987 | 0.9965 | 0.9909 / 0.9936 |
+| p090_front | 0.9871 | 0.9903 | 0.0066 | 0.0128 | 0.2173 | 6 of 2442 | 0.9988 | 0.9965 | 0.9871 / 0.9903 |
+| p019_front_left | 0.9933 | 0.9944 | 0.0071 | 0.0123 | 0.0703 | 1 of 893 | 0.9974 | 0.9950 | 0.9933 / 0.9944 |
+| p019_front_right | 0.9945 | 0.9957 | 0.0064 | 0.0113 | 0.2157 | 2 of 1617 | 0.9972 | 0.9912 | 0.9938 / 0.9951 |
+| p090_front_left | 0.9931 | 0.9945 | 0.0066 | 0.0107 | 0.0212 | 0 of 720 | 0.9964 | 0.9941 | 0.9931 / 0.9945 |
+| p090_front_right | 0.9924 | 0.9953 | 0.0069 | 0.0118 | 0.1622 | 1 of 1695 | 0.9977 | 0.9962 | 0.9924 / 0.9953 |
+
+**T4 does TT disagree with TensorRT in the same places as the fp32 reference does (TRT ROIs without a same-label IoU >= 0.5 partner)**
+
+| cell | TRT ROIs | missed by fp32 ref | missed by TT lossless | missed by both | only ref | only TT | missed by TT JPEG | of which ref also missed | extra ROIs TT / ref (no TRT partner) | TT extras with a ref partner -> that ref ROI also extra | label flips vs TRT: TT / ref / JPEG |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p019_front | 2949 | 122 | 127 | 114 | 8 | 13 | 165 | 87 | 138 / 141 | 132 -> 126 | 4 / 5 / 10 |
+| p090_front | 2420 | 125 | 125 | 116 | 9 | 9 | 169 | 98 | 171 / 179 | 160 -> 156 | 1 / 2 / 1 |
+| p019_front_left | 894 | 25 | 26 | 23 | 2 | 3 | 44 | 22 | 30 / 30 | 26 -> 26 | 0 / 0 / 0 |
+| p019_front_right | 1608 | 44 | 45 | 43 | 1 | 2 | 53 | 30 | 61 / 62 | 55 -> 55 | 0 / 0 / 0 |
+| p090_front_left | 725 | 26 | 26 | 24 | 2 | 2 | 30 | 18 | 25 / 26 | 23 -> 23 | 1 / 1 / 0 |
+| p090_front_right | 1691 | 58 | 62 | 57 | 1 | 5 | 70 | 43 | 74 / 75 | 68 -> 67 | 3 / 3 / 3 |
+| all six cells | 10287 | 400 | 411 | 377 | 23 | 34 | 531 | 298 |  |  |  |
+
+### 12.4 The JPEG pass: the path that holds 10 Hz loses accuracy
+
+The lossless pass cannot hold 10 Hz (callback p50 112.5 to 113.8 ms, 8,294,750 bytes per request, section 12.6), so the JPEG pass is the one that runs at the rate: q95 JPEG, about 0.6 to 0.7 MB per request. Its agreement is **reported, not gated** (the pre-registered verdict gates the JPEG pass by a1 to a4, b and e only: a JPEG pass that returned empty lists would not fail it by accuracy; section 11, final verification).
+
+**T3 the JPEG pass (deployment candidate), reported not gated**
+
+| cell | JPEG vs TRT (recall / precision / score p95 / mask) | minus the lossless pass (same) | margin to the floor-relative thresholds c1 / c2 / c3 / c4 (HYPOTHETICAL, not gated) | would fail | JPEG vs lossless (same) | JPEG vs fp32 ref (recall / precision / mask) |
+| --- | --- | --- | --- | --- | --- | --- |
+| p019_front | 0.9440 / 0.9421 / 0.0567 / 0.9796 | -0.0129 / -0.0112 / +0.0134 / -0.0037 | +0.0054 / +0.0096 / +0.0081 / +0.0163 | none | 0.9595 / 0.9611 / 0.0381 / 0.9891 | 0.9565 / 0.9607 / 0.9891 |
+| p090_front | 0.9302 / 0.9210 / 0.0674 / 0.9872 | -0.0182 / -0.0096 / +0.0148 / -0.0006 | +0.0018 / +0.0134 / +0.0073 / +0.0195 | none | 0.9408 / 0.9493 / 0.0411 / 0.9939 | 0.9410 / 0.9525 / 0.9938 |
+| p019_front_left | 0.9508 / 0.9594 / 0.0712 / 0.9509 | -0.0201 / -0.0072 / +0.0172 / -0.0079 | -0.0013 / +0.0127 / +0.0048 / +0.0009 | c1 | 0.9588 / 0.9718 / 0.0456 / 0.9817 | 0.9588 / 0.9729 / 0.9814 |
+| p019_front_right | 0.9670 / 0.9581 / 0.0503 / 0.9512 | -0.0050 / -0.0043 / +0.0048 / -0.0042 | +0.0144 / +0.0162 / +0.0146 / +0.0012 | none | 0.9723 / 0.9729 / 0.0324 / 0.9852 | 0.9717 / 0.9735 / 0.9851 |
+| p090_front_left | 0.9586 / 0.9443 / 0.0784 / 0.9509 | -0.0055 / -0.0212 / +0.0234 / -0.0034 | +0.0145 / +0.0002 / -0.0020 / +0.0009 | c3 | 0.9710 / 0.9552 / 0.0503 / 0.9844 | 0.9683 / 0.9538 / 0.9841 |
+| p090_front_right | 0.9586 / 0.9502 / 0.0598 / 0.9720 | -0.0047 / -0.0064 / +0.0143 / -0.0008 | +0.0129 / +0.0141 / +0.0067 / +0.0195 | none | 0.9689 / 0.9672 / 0.0393 / 0.9910 | 0.9678 / 0.9689 / 0.9907 |
+
+- **JPEG against the lossless pass** (as the baseline): recall 0.9408 to 0.9723 (2.8 to 5.9 points of the ROIs differ), precision 0.9493 to 0.9729, mask 0.9817 to 0.9939 (0.6 to 1.8 points of the pixels). **Against TRT** the JPEG pass loses, relative to the lossless pass: recall 0.5 to 2.0 points, precision 0.4 to 2.1 points, mask 0.06 to 0.79 points.
+- **Is any JPEG-versus-TRT number below the floor-relative thresholds?** Yes, in two of the four reported cells: `p019_front_left` recall 0.9508 against 0.9520 (c1, -0.0013) and `p090_front_left` score p95 0.0784 against 0.0763 (c3, -0.0020). The gated cells stay above the lines with thin margins: recall +0.0054 (019) and **+0.0018** (090: 0.9302 against 0.9283), the other margins +0.0073 to +0.0195. Every JPEG-versus-TRT recall is below the floor (by 0.0055 to 0.0213): the JPEG pass spends most of the 0.02 slack. (Hypothetical: the thresholds were not applied to the JPEG pass by the pre-registration.)
+- **Against the card's own gates** (JPEG vs the fp32 reference, T3 last column; the gates 0.95 / 0.95 / score p95 0.05 / mask 0.99 applied the way c5 applies them): the JPEG pass would fail in **five of six cells, including both gated ones**: `p090_front` recall 0.9410 (< 0.95), and mask below 0.99 in `p019_front` (0.9891), `p019_front_left` (0.9814), `p019_front_right` (0.9851), `p090_front_left` (0.9841); only `p090_front_right` passes (0.9678 / 0.9689 / 0.0388 / 0.9907); the score p95 against the reference is 0.0319 to 0.0495 in all six cells (within 0.05).
+- **What that means if the JPEG path is the deployment path:** the deployed accuracy is the JPEG row, not the lossless row. The re-encoding of an already decoded frame is the cause (the dataset frames are JPEGs: the bags hold the decoded pixels; section 6); the design measured the same effect on three frames and said that it is of the size of the floor (design 6.4). Candidate remedies, **none run**: (a) pass the camera's original JPEG bytes through (the node subscribing to the compressed topic: lossless relative to the decoded image if the server's decoder equals the node's, which design C5 checked on the converter side; changes the node's input topology; cheap); (b) q100 (3-frame data in design 6.4: still not lossless); (c) accept the JPEG numbers. PNG (node encode 77 to 84 ms) and `npy` (callback 113.8 ms) do not fit the 100 ms period.
+
+### 12.5 Output period, rate and latency
+
+**T5 output period and rate (receive times at the recorder, wall clock, 10 Hz pass)**
+
+| cell | run | period p50 [ms] | p95 | p99 | max | min | mean rate [Hz] (all 79 periods) | rate from frame 8 [Hz] | p99 from frame 8 | max from frame 8 | periods > 120 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p019_front | TRT r1 | 99.9 | 103.1 | 104.1 | 105.0 | 5.6 | 10.424 | 10.005 | 104.0 | 104.1 | 0 |
+| p019_front | TRT r2 | 100.0 | 104.2 | 104.7 | 105.4 | 6.2 | 10.418 | 9.998 | 104.7 | 105.4 | 0 |
+| p019_front | TT JPEG | 99.9 | 101.4 | 102.0 | 102.8 | 44.8 | 10.413 | 10.001 | 102.0 | 102.8 | 0 |
+| p090_front | TRT r1 | 100.0 | 103.5 | 104.1 | 104.3 | 3.8 | 10.420 | 9.998 | 104.1 | 104.3 | 0 |
+| p090_front | TRT r2 | 100.0 | 105.0 | 106.3 | 107.2 | 4.1 | 10.418 | 9.998 | 105.4 | 106.3 | 0 |
+| p090_front | TT JPEG | 99.9 | 102.4 | 103.6 | 103.7 | 44.0 | 10.418 | 10.002 | 103.6 | 103.7 | 0 |
+| p019_front_left | TRT r1 | 100.0 | 103.6 | 105.2 | 110.4 | 7.0 | 10.415 | 9.994 | 105.2 | 110.4 | 0 |
+| p019_front_left | TT JPEG | 99.6 | 101.8 | 105.1 | 106.3 | 43.6 | 10.417 | 10.000 | 105.1 | 106.3 | 0 |
+| p019_front_right | TRT r1 | 100.0 | 103.7 | 104.8 | 106.1 | 9.4 | 10.426 | 9.996 | 104.0 | 106.1 | 0 |
+| p019_front_right | TT JPEG | 100.0 | 101.4 | 101.9 | 102.8 | 43.0 | 10.412 | 9.998 | 101.9 | 102.8 | 0 |
+| p090_front_left | TRT r1 | 100.0 | 103.5 | 105.5 | 105.9 | 6.5 | 10.420 | 10.000 | 105.5 | 105.9 | 0 |
+| p090_front_left | TT JPEG | 100.0 | 101.8 | 102.8 | 103.2 | 45.2 | 10.412 | 9.998 | 102.8 | 103.2 | 0 |
+| p090_front_right | TRT r1 | 100.0 | 103.9 | 107.1 | 107.2 | 5.6 | 10.427 | 10.002 | 107.1 | 107.2 | 0 |
+| p090_front_right | TT JPEG | 100.0 | 101.4 | 101.6 | 102.0 | 46.4 | 10.415 | 10.003 | 101.6 | 102.0 | 0 |
+
+- **The 10.41 Hz is an artefact of the start, the input is 10.0 Hz.** The input camera stamps are 99.98 to 100.01 ms apart (p50 of the two gated bags; section 6), so a node that publishes when an image arrives cannot exceed 10.0 Hz in steady state. From frame 8 on, TT JPEG and TRT both run at 9.994 to 10.005 Hz. The mean over all 79 periods is 10.41 to 10.43 Hz for **both** (TRT r1 10.415 to 10.427, TRT r2 10.418 / 10.418, TT 10.412 to 10.418) because the first outputs come out in a burst: TRT 019 front gaps 10.4, 5.6, 6.5, 56.6 ms, TT 51.8, 46.8, 46.3, 44.8, 45.0, 54.0 ms. a4 therefore passes by construction (ratio 0.999 to 1.000); a1's 120 ms limit is 20 % above the period.
+- **Period p99:** TT JPEG 101.6 to 105.1 ms (gated 101.99, 103.58), TRT r1 104.1 to 107.1 ms (TRT r2 104.7 and 106.3 ms): TT is not worse than TRT in any cell. These are the properties of the 10 Hz input bag (stamp period p99 100.06 to 100.08 ms) plus the recorder's wall clock, not of the backend. No period above 120 ms in any 10 Hz run.
+- **The start-up stall is shared.** Frame 0 comes out 333.3 to 342.7 ms (TRT) and 361.8 to 363.4 ms (TT JPEG) after its scheduled input time; for TRT 019 front frames 0 to 4 have latencies 337, 247, 153, 59, 16 ms, which is what four frames delivered together at about +340 ms look like (inference; the cause was not traced; the node's subscription had existed before the player started, the player's publisher had not). TT drains the backlog at its callback time (44 to 56 ms between outputs) and is in steady state at frame 6 (TRT at frame 4). **The three to five first debug samples of every run are missing from the timing topics** (the recorder discovers the lazily created debug topics late: TRT 75 to 77, TT JPEG 77, TT lossless 79 of 80), so the timing statistics below describe frames 3 (or 5, or 1) to 79; the outputs of frames 0 to 3 of 019 front come 51.8, 46.8 and 46.3 ms apart, which bounds the callbacks of frames 1 and 2 (missing samples) by about 52 and 47 ms if the node worked through a backlog back to back (inference); the callback of frame 0 is not observable.
+- **Latency** (scheduled input publish time, from the player log and the input bag's storage times, to the output receive time at the recorder; the absolute value carries an offset of a few ms: the median of latency minus the node's callback is 6.6 to 8.1 ms in every run, TRT and TT alike; the TT-minus-TRT difference does not depend on it):
+
+**T6 latency, scheduled input publish time to output receive time**
+
+| cell | TRT first frame [ms] | TT JPEG first frame | TRT from frame 8: p50 / p95 / max | TT JPEG from frame 8: p50 / p95 / max | TT minus TRT p50 | TRT frames 0..7 | TT frames 0..7 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| p019_front | 336.7 | 362.1 | 16.9 / 19.9 / 20.5 | 48.0 / 49.3 / 50.4 | +31.1 | 337 247 153 59 16 14 19 19 | 362 314 261 207 152 97 51 48 |
+| p090_front | 335.5 | 362.3 | 17.2 / 19.3 / 24.9 | 47.3 / 49.2 / 51.0 | +30.0 | 336 245 149 56 17 19 17 16 | 362 311 255 202 148 95 51 46 |
+| p019_front_left | 333.7 | 363.4 | 17.2 / 19.5 / 25.8 | 49.6 / 52.3 / 56.7 | +32.4 | 334 244 156 63 12 14 15 14 | 363 312 257 201 146 91 53 50 |
+| p019_front_right | 342.7 | 361.8 | 18.6 / 20.3 / 23.5 | 48.4 / 50.0 / 51.8 | +29.8 | 343 259 168 81 21 20 14 19 | 362 311 255 199 145 88 50 47 |
+| p090_front_left | 333.3 | 362.2 | 16.5 / 20.8 / 21.9 | 48.6 / 50.1 / 52.1 | +32.1 | 333 245 153 59 16 16 17 17 | 362 311 256 203 151 97 51 51 |
+| p090_front_right | 341.1 | 363.3 | 18.1 / 22.8 / 24.7 | 49.3 / 50.9 / 52.2 | +31.1 | 341 251 157 65 12 15 16 19 | 363 314 263 212 163 110 56 52 |
+
+  In steady state the TT output is **30 ms later than the TRT output** (+29.8 to +32.4 ms at p50, TT 47.3 to 49.6 ms, TRT 16.5 to 18.6 ms), which equals the callback difference (TT 40.6 to 42.7 ms against TRT 8.1 to 11.2 ms). That is for the node alone; YOLOX is not on the logging-simulator path, so there is no integrated-stack latency (3a: +88 to +94 ms for CenterPoint). The lossless pass runs at 0.2x: its periods (p50 500 ms, mean rate 2.015 Hz) say nothing about the rate; its first frame is 427 to 429 ms late, steady 112 to 122 ms.
+
+### 12.6 Node and server timing, bytes, deadline rule
+
+**T7 the node's own timing topics, range over the six cells**
+
+| pass | series (all recorded samples) | p50 range over the 6 cells | p95 | p99 | max |
+| --- | --- | --- | --- | --- | --- |
+| TT JPEG, 10 Hz | processing_time_ms | 40.6 to 42.7 | 42.5 to 45.4 | 43.5 to 48.8 | 44.4 to 49.4 |
+| TT JPEG, 10 Hz | tt/roundtrip_ms | 28.4 to 29.7 | 29.7 to 31.5 | 30.3 to 34.3 | 30.4 to 35.5 |
+| TT JPEG, 10 Hz | tt/server_total_ms | 25.8 to 26.8 | 27.2 to 28.9 | 27.9 to 31.0 | 28.0 to 32.0 |
+| TT JPEG, 10 Hz | tt/request_bytes | 587447.0 to 709123.0 | 638659.0 to 754327.0 | 660899.0 to 762375.0 | 661995.0 to 763235.0 |
+| TT lossless npy, 0.2x | processing_time_ms | 112.5 to 113.8 | 114.9 to 116.8 | 115.6 to 118.5 | 115.8 to 315.8 |
+| TT lossless npy, 0.2x | tt/roundtrip_ms | 90.6 to 91.6 | 92.4 to 94.4 | 93.3 to 95.9 | 94.0 to 293.0 |
+| TT lossless npy, 0.2x | tt/server_total_ms | 78.4 to 79.0 | 79.9 to 81.0 | 81.1 to 83.0 | 81.4 to 85.1 |
+| TT lossless npy, 0.2x | tt/request_bytes | 8294750.0 to 8294750.0 | 8294750.0 to 8294750.0 | 8294750.0 to 8294750.0 | 8294750.0 to 8294750.0 |
+| TRT int8 r1, 10 Hz | processing_time_ms | 8.1 to 11.2 | 12.1 to 14.7 | 13.4 to 17.0 | 13.4 to 18.3 |
+
+**T7a the node's timing topics, the two gated cells (all recorded samples; `p3b_timing.py`, `timing_output.txt`)**
+
+| cell | run | series [ms; bytes] | n | p50 | p95 | p99 | max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| p019_front | TT JPEG | callback | 77 | 41.1 | 42.5 | 43.5 | 44.4 |
+| p019_front | TT JPEG | round trip | 77 | 29.2 | 30.8 | 31.1 | 31.3 |
+| p019_front | TT JPEG | server total | 77 | 26.7 | 27.5 | 28.9 | 29.1 |
+| p019_front | TT JPEG | request bytes | 77 | 626891 | 653811 | 660899 | 661995 |
+| p019_front | TT lossless | callback | 79 | 113.8 | 116.8 | 118.5 | 315.8 |
+| p019_front | TT lossless | round trip | 79 | 91.6 | 94.4 | 95.9 | 293.0 |
+| p019_front | TT lossless | server total | 79 | 79.0 | 80.3 | 82.7 | 83.5 |
+| p019_front | TT lossless | request bytes | 79 | 8294750 | 8294750 | 8294750 | 8294750 |
+| p019_front | TRT r1 | callback | 75 | 9.5 | 13.2 | 13.4 | 13.4 |
+| p090_front | TT JPEG | callback | 77 | 40.6 | 44.0 | 45.2 | 46.1 |
+| p090_front | TT JPEG | round trip | 77 | 29.0 | 31.5 | 32.6 | 33.6 |
+| p090_front | TT JPEG | server total | 77 | 26.1 | 28.9 | 30.3 | 30.5 |
+| p090_front | TT JPEG | request bytes | 77 | 651207 | 681107 | 689199 | 689679 |
+| p090_front | TT lossless | callback | 79 | 113.8 | 115.6 | 116.8 | 117.0 |
+| p090_front | TT lossless | round trip | 79 | 91.0 | 92.4 | 93.7 | 94.2 |
+| p090_front | TT lossless | server total | 79 | 78.6 | 79.9 | 81.3 | 81.4 |
+| p090_front | TT lossless | request bytes | 79 | 8294750 | 8294750 | 8294750 | 8294750 |
+| p090_front | TRT r1 | callback | 75 | 10.4 | 12.1 | 14.5 | 18.3 |
+
+Per-frame composition of the callback (paired per frame; `p3b_tables.py`):
+
+**T7b where the callback goes (paired per frame)**
+
+| cell | pass | callback p50 | round trip p50 | server total p50 | node side p50 (callback - round trip) | HTTP layer p50 (round trip - server total) | node side share of callback | server host-side share (server total minus 8.2 ms device, ASSUMED from the sample image) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| p019_front | tt_jpeg_1 | 41.1 | 29.2 | 26.7 | 11.8 | 2.7 | 29 % | 45 % |
+| p019_front | tt_lossless_1 | 113.8 | 91.6 | 79.0 | 22.3 | 12.5 | 20 % | 62 % |
+| p090_front | tt_jpeg_1 | 40.6 | 29.0 | 26.1 | 11.5 | 2.8 | 28 % | 44 % |
+| p090_front | tt_lossless_1 | 113.8 | 91.0 | 78.6 | 22.7 | 12.4 | 20 % | 62 % |
+| p019_front_left | tt_jpeg_1 | 42.6 | 28.9 | 26.3 | 13.7 | 2.5 | 32 % | 42 % |
+| p019_front_left | tt_lossless_1 | 112.6 | 90.9 | 78.5 | 21.9 | 12.3 | 19 % | 62 % |
+| p019_front_right | tt_jpeg_1 | 41.8 | 29.7 | 26.8 | 12.2 | 2.8 | 29 % | 45 % |
+| p019_front_right | tt_lossless_1 | 113.2 | 91.1 | 78.5 | 22.0 | 12.5 | 19 % | 62 % |
+| p090_front_left | tt_jpeg_1 | 41.9 | 28.4 | 25.8 | 13.6 | 2.5 | 32 % | 42 % |
+| p090_front_left | tt_lossless_1 | 113.8 | 91.2 | 78.5 | 22.5 | 12.5 | 20 % | 62 % |
+| p090_front_right | tt_jpeg_1 | 42.7 | 28.9 | 26.2 | 13.7 | 2.6 | 32 % | 42 % |
+| p090_front_right | tt_lossless_1 | 112.5 | 90.6 | 78.4 | 21.9 | 12.1 | 19 % | 62 % |
+
+- **Where the time goes (JPEG pass, p50 callback 40.6 to 42.7 ms):** the node's own share (callback minus round trip: `toCvCopy` of a 6.2 MB frame, JPEG encode, base64, reply parsing, PNG mask decode, class remap, ROI overlay, run-length encoding, debug image, publish) is 11.5 to 13.7 ms (28 to 32 %); the HTTP layer (round trip minus server total) 2.5 to 2.8 ms; the server total 25.8 to 26.8 ms. The server's stage breakdown was recorded only for the card's sample image (1280x827, idle): decode 7.8 ms, preprocess 3.1, device 8.2, postprocess 0.7, `model_call` 12.0 (= the last three), total 23.8, plus ~4 ms (reply encoding: inference); the device times of the four sample-image requests with a recorded breakdown are 8.0 to 8.4 ms (`contract.json`: 8.405 first request, 8.213; the smoke test 8.236; the smoke's timed request 8.026). If the device time of a 1080p frame is the same (the model always gets 960x960; **not recorded for these frames: inference**), the chip is about 8.2 of 41 ms = **20 % of the callback, 80 % is host work** (node 29 %, HTTP 7 %, server host side 45 %). 3a had 75 % host-side for CenterPoint. The card's own figures for the same sample image (8-vCPU host): device 6.49, `model()` 30.1, served total 48.9, client round trip 55.0 ms; here the same sample gives device 8.0 to 8.4, `model_call` 11.5 to 13.0, served total 23.0 to 25.0 and client round trip 26.5 to 28.8 ms (idle round-trip p50 27.6; this host has 32 CPUs; the device time is about 25 % above the card's, the served total and round trip are about half).
+- **Bytes per request.** The recon figures "npy 6.2 MB, JPEG 0.48 MB" are the raw payloads of one PandaSet frame (`contract.txt` C5: `.npy` 6,220,929 bytes, JPEG q95 475,710 bytes); what the node sends is base64 in JSON: **lossless 8,294,750 bytes per request** (`tt/request_bytes`, constant), **JPEG p50 587,447 to 709,123 bytes** (range 465,583 to 763,235 over the six runs).
+- **Deadline-rule decision (design 6.6, applied by the orchestrator before any replay): keep `tt.request_timeout_ms` 100.** Condition 1: idle round trip p99 30.63 ms <= 80 (`contract/check/contract.json`, n = 110: p50 27.6, p95 29.07, p99 30.63, **max 167.18**; server total p50 25.66, max 28.23). Condition 2: the largest round trip of the six 10 Hz passes is 35.473 ms (`p019_front_left`; all recorded samples; the harness reports the same) < 100. Condition 3: 0 timeout lines. Re-derived. The decision is right by its own rule; the rule looks at the p99 and at recorded samples only (next section).
+- **Capacity (inference, not measured under load):** one camera at 10 Hz keeps the server busy 26.7 ms x 10 = 27 % of the time; the server serialises device calls on one lock (design F11); six cameras at 10 Hz (`multiple_yolox`) would need about 1.6 s of server time per second and do not fit one server. Only one client was ever connected.
+
+- **The earlier documents' estimates against the measurement** (design 6.4 / 6.6 / F13, `yolox-backend.md` section 9, `PLAN.md`; all the estimates were pessimistic):
+
+| quantity | estimate (document) | measured here |
+| --- | --- | --- |
+| client round trip, JPEG 1080p | about 35 to 55 ms (design 6.6; the card 55.0 ms on its host) | p50 28.4 to 29.7 ms, max 35.5 ms |
+| node callback | about 50 to 70 ms (design 6.6) | p50 40.6 to 42.7 ms, max 49.4 ms |
+| server capacity | roughly 18 to 29 requests per second (design 6.6) | 26 ms per request, at most about 38 per second serially (one client only) |
+| cold boot | 222 s (card, 8-vCPU host) | 54.5 s (32 CPUs) |
+| first request after the start | slow: 189 ms on the real app with the StubModel, "the client times out at 100 ms ... about five frames are lost" (section 9); 168.1 ms for CenterPoint in 3a | 50.4 ms, inside the 100 ms deadline |
+| chip hold of the window | 25 to 35 minutes plus the cold boot (section 9) | 14 min 57 s including the cold boot |
+| JPEG effect on the output | "about the size of the floor" (design 6.4, 3 frames) | confirmed on 80 frames: JPEG vs lossless recall 0.941 to 0.972 against floor recall 0.948 to 0.973 |
+| floor (fp32 reference vs TRT) | recall 0.954, precision 0.949 on 16 frames (design B5) | 0.9586 / 0.9525 (019 front, 80 frames), 0.9483 / 0.9276 (090 front) |
+| device time of the sample image | 6.49 ms (card), 8.9 ms (card, another statement) | 8.0 to 8.4 ms |
+
+### 12.7 The server: cold boot, first request, warm-up, stalls, log
+
+- **Cold boot (JIT cache empty, 0.0 B at the start, 631.5 MB at READY):** `ttserve.sh start yolox` at 21:12:35Z, **READY 54.5 s after the start call** (`grep READY S/server/ttserve_start.log`; the orchestrator's own `boot.txt` says 55.0 s); the server's own `boot_ms` 49,706 ms (weights 206 ms, build 1,988 ms, warm-up 42,945 ms = kernel compile and trace capture); container started to "startup complete" 50.4 s. **The card says 222 s cold** (8-vCPU host; this host has 32 CPUs; why it is about 4 times faster was not investigated). A **warm** boot was not measured (one start in the window; the card's "about 11 s" is a card claim). The host's 1-minute load average at the start call was 5.98: that is the decaying average of the seven fp32 reference runs which had ended seconds before (the harness is sequential); nothing else of the harness ran during the boot (it is sequential); other host activity was not recorded and no CPU record of the boot exists.
+- **First request after the start: 50.4 ms** client-measured, 46.9 ms server total (decode 28.9 ms against 7.8 ms later: the lazy first image decode, design F14 measured the PIL import at 19 ms; inference; device 8.4 ms), HTTP 200, 5 s after "startup complete", the first client of the fresh server, with the card's sample image. Well inside the 100 ms deadline: unlike CenterPoint (3a: 168.1 ms), the first request of a YOLOX server would not have timed out the node. The first 1080p JPEG request (C5) was 30.0 ms, `npy` 93.4 ms. The two warm-up requests before every replay were 27.7 to 33.5 ms (`warmup.txt`), no cold effect after the contract check. A warm-up step in the launch recipe stays advisable and cheap, but it is not needed to keep the first frame.
+- **`ttserve.sh smoke`:** PASS, 9 of 9 detections, recall 1.000, precision 1.000, score difference 0.0024, mask agreement 0.9985, device 8.236 ms, total 24.964 ms, round trip 28.8 ms.
+- **Two stalls outside the server (the headline does not show them).** (1) In the contract check's idle series the maximum round trip is 167.18 ms while the server's own maximum is 28.23 ms: about 140 ms were spent outside the server's timing; the server log shows one 168 ms gap between consecutive `POST` lines inside the series of 30 sample-image requests (otherwise 25 to 26 ms apart), not at the switch to the 1080p frames. (2) In the `p019_front` lossless run 1, frame 76: round trip 293.0 ms against a server total of 79.1 ms (about 214 ms outside), callback 315.8 ms, the output period 700.8 ms; the deadline was 500 ms, so nothing failed; the server log shows 701 ms between the responses of frames 75 and 76 and 298 ms between 76 and 77. The first happened while the 1-minute load average was decaying from 5.98 (start call) to 2.51 (21:14:14), the second at 1.16 (`loadavg.txt`, 21:15:12); neither happened in any of the six 10 Hz JPEG passes (480 frames, 0 stalls: the server-side POST gaps of the JPEG passes are 44 to 106 ms). Two events in about 1,350 requests; cause not found (client side, network or the server's event loop are all possible: inference). **With a 100 ms deadline one such event is a timeout and the client's 200 ms drain guard then costs two more frames** (the client goes `Down` only after three failures in a row): at the observed rate that is one event in about 680 requests, one per 70 s at 10 Hz (an estimate from two events: not a measurement; 480 JPEG frames without an event is what the same rate gives about half of the time).
+- **Server log** (`S/server/container_yolox.log`, 1,473 lines): 1,348 `POST /predict` 200 (every TT replay window holds exactly 82 = 2 warm-up + 80 frames; the first window 85 because the smoke requests fall into the same second), 8 non-200 (3 x 422, 4 x 400 = the contract check's C6 negative probes; 1 x 400 at 21:14:14.45 inside the `smoke` run: the package smoke test's own probe, inferred from the time), 0 x 5xx, 0 tracebacks. Warnings: the hwloc / hugepage NUMA warnings and "Unknown motherboard 'ProArt X870E-CREATOR WIFI'" as in 3a. **New: two `critical`-level lines `TT_THROW` during the cold warm-up** (21:12:47: "Statically allocated circular buffers on core range [0-0 - 11-9] grow to 1614912 B which is beyond max L1 size of 1572864 B"; 21:13:26: "... clash with L1 buffers ..."), the second followed at the same second by the package's INFO line `decorder/Conv3x3_1_2: no L1 room for the double-buffered activations; flag dropped`: the package's placement search trying options and falling back (inference from the next line; the first has no such line next to it). The server then reported ready and served 1,348 requests without an error; not investigated; they may appear again on a warm boot.
+
+### 12.8 Host load and CPU sharing
+
+- The 1-minute load average (`loadavg.txt` of every run, sampled every 2 s) during the runs, by kind (T9c; per-run rows in `W/tables.md` T9):
+
+**T9c host load average (1 minute) during the runs, by kind**
+
+| kind of run | runs | load1 min | load1 max | per-run mean, range | max runnable tasks |
+| --- | --- | --- | --- | --- | --- |
+| TRT int8 (r1, r2) | 8 | 0.62 | 4.26 | 0.80 to 2.78 | 5 |
+| TT JPEG pass | 6 | 0.48 | 2.02 | 0.53 to 1.61 | 4 |
+| TT lossless pass | 8 | 0.49 | 2.51 | 0.67 to 1.70 | 6 |
+
+- The owner's RViz stack was stopped (see 12.1) and the harness ran its runs strictly one after the other, so during the TT window only the harness' own containers ran (the server, and per replay one container with node, recorder and player); the 32-CPU host had at most 6 runnable tasks at any 2-second sample of any run. **The TRT baseline replays ran under higher and more variable load than the TT replays** (TRT up to 4.26, the 3.61 of the load gate belongs to them), not lower, so the TT-versus-TRT period and latency comparisons are not biased in TT's disfavour by load; the TT callback is 80 % host work and its timing was measured on an otherwise idle host: **under the busy host of QB2 (four servers and the Autoware stack on one CPU set) it is not known** (the recon's "8 busy host cores" part of the deadline rule was not run). CPU governor `powersave` as in 3a (`/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor` read after the window; this session's preflight does not record it).
+- The fp32 reference runs (`ref_yolox_cpu.py`, 7 runs, about 25 s each) used the CPU right before the chip window; they ended before it started (sequential), they do not overlap any measured replay.
+
+### 12.9 Client failures, shutdown, GPU hidden, provenance
+
+- **Client failures:** over the 14 TT replays `node_log_counts` sum to `error` 0, `warn` 0, `detection_failed` 0, `inference_failed` 0, `no_reply` 0, `timeout_lines` 0, `up_to_down` 0, `to_down` 0, `probation_failed` 0, `process_died` 0, `cuda_error` 0, `gpu_not_found` 0, and `unknown_to_up` 14 (one `Unknown -> Up: first request succeeded` per run); the 8 TRT runs sum to all 0. (`python3` over `S/replay/*/replay_meta.json`.)
+- **Shutdown:** in all 22 replays (8 TRT, 14 TT) the node log ends with `process has finished cleanly`; there is no `process has died`, no `-11`, no `segfault` line (`grep` over `S/replay/*/node.log`; the 22 `[WARNING]` lines are all the launch's own `user interrupted with ctrl-c (SIGINT)` that stops each replay). The stock rmw / Cyclone DDS shutdown race of 3a (`docs/phase3/README.md` section 8: exposed in the integrated stack 5 of 20 times, in a standalone node 0 of 60) did not appear: 0 of 22 standalone YOLOX nodes. That is what 3a would predict for a standalone node and says nothing about a YOLOX node inside a full stack, which was never run. The server stopped on SIGTERM in 1.3 s ("clean shutdown", no kill, no chip reset), the chip was released (flock free, `fuser` empty, no kernel-log line).
+- **GPU hidden:** all 14 TT replays and the contract check's node replay: container without `/dev/nvidia*`, `CUDA_VISIBLE_DEVICES` empty, no CUDA error line; the host sampled the GPU's compute apps every 3 s during the TT runs: 234 samples (66 in the JPEG passes, 168 in the lossless passes), none with a compute process of the container. The negative control of section 5 (default backend in a GPU-less container refuses) was not repeated in this window.
+- **Provenance:** every TT run used the patched library `libautoware_tensorrt_yolox.so` sha256 `672b2fcbc611...` from `aw_ws_tt` (patch 0003 sha256 `95cd185c4f40...`, worktree equal to the tracked patch) with the server image `tt-model/yolox-p150:a4a43cce1dfa`, weights `AutowareFoundation/tensorrt_yolox@424d6b9c`, `dispatch=eth`, grid 12x10, 120 cores, `/info` runtime parameters equal to the node's stock values; every TRT run the prebuilt library `ddd4a115e4f4...` from the private empty workspace `tmp/ws_yolox_prebuilt` with the int8 engine of 2026-11-20 (loaded, not rebuilt). Input bag sha256 of 019 front `0c73af8e...` (`provenance.txt`). `S/compare/p019_front.old.1795296452` is the TensorRT-only comparison of the first invocation, renamed by the later one.
+
+### 12.10 What the headline hides (summary of 12.2 to 12.9)
+
+1. **The pre-registered PASS is floor-relative.** TT agrees with the fp32 reference to 0.987 to 0.995 (recall) and differs from the int8 engine by the same 3 to 5 % that the reference does; it is "as good as an fp32 implementation against TRT", not "equal to TRT" (12.3). A flat 0.95 would have failed the fp32 reference on `p090_front`.
+2. **The deployment path (JPEG) is not gated on accuracy and is worse:** below the floor-relative lines in 2 of 4 reported cells, +0.0018 above the recall line in `p090_front`, and below the card's own gates in 5 of 6 cells (12.4). The path that is accurate (npy) cannot hold 10 Hz.
+3. **The rate numbers (10.41 Hz, period p99 102 to 105 ms) are properties of the input and of a start-up burst; TRT has the same** (10.415 to 10.427 Hz, p99 104.1 to 107.1 ms). Steady state is 10.00 Hz for both (12.5).
+4. **TT output is 30 ms later than TRT's** (47 to 50 ms against 17 to 19 ms from the scheduled input time), which no criterion gates; 80 % of the TT callback is host work (12.5, 12.6).
+5. **The c5 gate is a p95, the card's is a maximum:** 14 of 10,309 pairs differ by more than 0.05, maximum 0.217 (12.3).
+6. **Two transient stalls of 140 to 214 ms outside the server** in about 1,350 requests (none in a JPEG pass) are invisible to a p99 rule and would each be a timeout at 100 ms (12.7).
+7. **The first-request fear of 3a did not materialise** (50.4 ms), and the **cold boot is 54.5 s, not the card's 222 s**; a warm boot was never measured (12.7).
+8. The report's percentiles skip the first recorded sample and the timing topics miss the first 1 to 5 frames of each run, which are the backlog frames of a shared start-up stall (12.5).
+9. The harness recorded no deviation (`deviations.txt` empty) although a load-gate stop and a failed preflight happened (12.1); the preflight failure's reason is lost.
+10. Two `critical` `TT_THROW` lines in the server's cold warm-up are unexplained (12.7).
+11. Two small corrections to the inputs of this write-up: "JPEG 0.48 MB" is the raw payload (the node sends 0.59 to 0.71 MB, base64 in JSON), and the p090 floor score p95 is 0.0547, not the 0.0548 that `report.md` prints.
+
+### 12.11 Limits and what was not verified
+
+- **Statistics.** One window, one machine, 24 minutes of which the chip was held 15; one 80-frame run (7.9 s) per cell and pass; repeats only for TRT (all gated and none other) and TT lossless on the gated cells; **no JPEG repeat**; two PandaSet sequences (019, 090) and three cameras of each; correlated frames; no interval is claimed.
+- **Accuracy:** nothing against labels; the anchor TRT is a locally built fixed-range int8 engine; the fp32 reference is the package's own pipeline.
+- **Timing:** one client; the host idle; CPU governor `powersave`; no load injection; no multi-camera run; the node alone, never inside a stack; the lossless pass at 0.2x says nothing about rate; device time of 1080p frames not recorded; the three to five first samples per run are not in the timing topics.
+- **Not run:** a warm boot of the server; the cold-first-request by the node itself (the contract check absorbed it); server outage drills and 503 / 500 replies against the real server (only the 400 / 422 / 405 answers); `use_decompress:=true` / compressed passthrough; q100; YOLOX in the logging simulator or any stack; the traffic-light packages against the patched library; `yolox_tiny`; QB2 or a second chip; the shutdown race inside a full stack.
+- **The criteria are ours**, written before the data (commit `7c912de`, 20 s before the first preflight); the margins were chosen with TensorRT-only data in sight (design 7.5).
+- **Artefacts (outside git):** `S` (session: `report.md`, `report.json`, `manifest.json`, `runs.jsonl`, `commands.txt`, `orchestrator.log`, `console/`, `contract/`, `replay/`, `ref/`, `compare/`, `server/`), `W` (the recomputation and its outputs, section 12.1), `F` (frozen scripts), `$TTAW_HOME/logs/ttserve_tt-model-yolox-p150-clip6_20261121T211236Z.log` (start), `..._20261121T212730Z.container.log` (container log), `..._smoke_20261121T211414Z.*` (smoke), `$TTAW_HOME/logs/phase3b/p3b_rehearsal1` (the stub rehearsal).
