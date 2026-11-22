@@ -53,7 +53,7 @@ class TestFrozen(unittest.TestCase):
         r = run([sys.executable, "-I", REPORT, "--crit-hash"])
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("unchanged", r.stdout)
-        self.assertEqual(len(re.findall(r"[0-9a-f]{16}", r.stdout)), 4)
+        self.assertEqual(len(re.findall(r"[0-9a-f]{16}", r.stdout)), 6)      # revision 3: CRIT, FROZEN LOGIC, runtime digest, each with its pre-registered value
 
     def _tampered(self, old, new):
         with open(REPORT, encoding="utf-8") as fh:
@@ -81,8 +81,29 @@ class TestFrozen(unittest.TestCase):
         path = self._tampered('GATED_CELLS = ("p019", "p090")', 'GATED_CELLS = ("p019",)')
         self.assertEqual(run([sys.executable, "-I", path, "--crit-hash"]).returncode, 3)
 
+    def test_runtime_override_after_the_frozen_block_is_seen(self):
+        """S2-F1 (revision 3): the two block hashes read TEXT, so `CRIT[...] = x` after the END marker leaves them unchanged; the runtime digest of the criteria in force does not."""
+        path = self._tampered("# ==== FROZEN LOGIC END\n", '# ==== FROZEN LOGIC END\nCRIT["c4_centre_margin_m"] = 0.5\n')
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        mod = load_report()
+        self.assertEqual(mod.crit_block_hash(src), mod.PREREGISTERED_CRIT_SHA16, "the override sits outside the CRIT text")
+        self.assertEqual(mod.logic_block_hash(src), mod.PREREGISTERED_LOGIC_SHA16, "the override sits outside the FROZEN LOGIC text")
+        r = run([sys.executable, "-I", path, "--crit-hash"])
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("CHANGED", r.stdout)
+
+    def test_crit_keys_equal_the_comparison_profile(self):
+        """S2-F13: CRIT['band_lo'] and CRIT['radius_m'] are printed by the report and select the card-rule key; the real band and radius live in compare_detections.py: they must be the same numbers."""
+        spec = importlib.util.spec_from_file_location("cmpdet_under_test", os.path.join(HERE, "compare_detections.py"))
+        cd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cd)
+        rep_ = load_report()
+        self.assertEqual(rep_.CRIT["band_lo"], cd.PROFILES["bevdet"]["crit_lo"])
+        self.assertEqual(rep_.CRIT["radius_m"], cd.PROFILES["bevdet"]["primary_dist"])
+
     def test_outside_the_blocks_is_free(self):
-        path = self._tampered("\nREVISIONS = 2\n", "\nREVISIONS = 3\n")
+        path = self._tampered("\nREVISIONS = 3\n", "\nREVISIONS = 4\n")
         self.assertEqual(run([sys.executable, "-I", path, "--crit-hash"]).returncode, 0)
 
 
@@ -129,7 +150,7 @@ class TestPairsAndMatrix(unittest.TestCase):
     def test_print_pins_is_a_valid_pins_file(self):
         r = run(["bash", MATRIX, "--print-pins"])
         self.assertEqual(r.returncode, 0, r.stderr[-600:])
-        for key in ("PIN_AW_IMAGE_ID=", "PIN_TT_IMAGE_ID=", "PIN_PATCH_SHA=", "PIN_LIB_SHA=", "PIN_ONNX_SHA=", "PIN_ENGINE_FP16_MD5=", "PIN_ENGINE_FP32_MD5=", "declare -A PIN_BAG_DB3", "declare -A PIN_BASELINE", "[019:b32]=", "[090:b16_r2]="):
+        for key in ("PIN_AW_IMAGE_ID=", "PIN_TT_IMAGE_ID=", "PIN_PATCH_SHA=", "PIN_LIB_SHA=", "PIN_ONNX_SHA=", "PIN_ENGINE_FP16_MD5=", "PIN_ENGINE_FP32_MD5=", "declare -A PIN_BAG_DB3", "declare -A PIN_BASELINE=", "declare -A PIN_BASELINE_DB3=", "[019:b32]=", "[090:b16_r2]="):
             self.assertIn(key, r.stdout)
         tmp = tempfile.mkdtemp(prefix="p3c_pins_")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -185,6 +206,14 @@ class TestPairsAndMatrix(unittest.TestCase):
             with open(os.path.join(root, f), "rb") as fh:
                 self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), pins[f], "%s changed since the pins were generated" % f)
 
+    def test_baseline_db3_pins_are_complete(self):
+        """S2-F10 (revision 3): the gated numbers are read from the baselines' replay_bag db3, so the pins file holds a sha256 for each of the 12 (and the preflight compares it)."""
+        r = run(["bash", "-c", 'source "$1"; for k in "${!PIN_BASELINE_DB3[@]}"; do echo "$k ${PIN_BASELINE_DB3[$k]}"; done', "x", os.path.join(HERE, "phase3c_pins.sh")])
+        pins = dict(line.split() for line in r.stdout.splitlines())
+        self.assertEqual(len(pins), 12, pins)
+        for k, v in pins.items():
+            self.assertRegex(v, r"^[0-9a-f]{64}$", k)
+
     def test_manifest_first_completed_attempt_wins(self):
         """M6, through the real `report` subcommand: runs.jsonl with an infrastructure failure followed by a success, a later extra attempt, a bad_result and an interrupted run."""
         sess = "p3c_unit_manifest"
@@ -217,6 +246,318 @@ class TestPairsAndMatrix(unittest.TestCase):
         self.assertIn("Discarded attempts", md)
         self.assertIn("NOT UNDER PRE-REGISTERED CONDITIONS", md)
         self.assertIn("p019.tt_lossless_1 attempt 3", md)
+
+
+FAKE_TTSERVE = r'''#!/usr/bin/env bash
+# a FAKE ttserve.sh for testing the control flow of the chip window (TTAW_P3C_TTSERVE): it logs every call to $FAKE_LOG and touches NOTHING (no chip, no container, no docker call at all).
+# It refuses every model but bevdet and diffusion-planner. Behaviour by environment: FAKE_START_BEVDET_SLEEP / _RC, FAKE_STOP_BEVDET_RC, FAKE_PLANNER_START_SLEEP / _RC.
+# Optional (third reading): FAKE_START_CREATE=<name> starts a DUMMY container of that name at `start bevdet` (the server container that the real start creates), FAKE_PLANNER_STOP_DOCKER=<name> stops the DUMMY planner,
+# FAKE_PLANNER_STOP_RC / FAKE_PLANNER_STOP_OUT / FAKE_STOP_BEVDET_OUT (a line printed into the stop log, e.g. "  [FAIL] fuser ..."), FAKE_IGNORE_TERM=1 (the start ignores TERM). Only dummy containers named by the test.
+echo "$(date +%s.%N) CALL $*" >>"$FAKE_LOG"
+sub="${1:-}"; model="${2:-}"
+case "$model" in bevdet|diffusion-planner) ;; *) echo "fake ttserve: refuses model '$model'" >&2; exit 9 ;; esac
+case "$sub:$model" in
+  start:bevdet)
+    [ "${FAKE_IGNORE_TERM:-0}" != 1 ] || trap '' TERM
+    [ -z "${FAKE_START_CREATE:-}" ] || { source "$FAKE_ENV_SH" >/dev/null 2>&1; docker run -d --name "$FAKE_START_CREATE" ubuntu:22.04 sleep 600 >/dev/null 2>&1; }
+    sleep "${FAKE_START_BEVDET_SLEEP:-0}"; exit "${FAKE_START_BEVDET_RC:-0}" ;;
+  stop:bevdet) [ -z "${FAKE_STOP_BEVDET_OUT:-}" ] || echo "$FAKE_STOP_BEVDET_OUT"; exit "${FAKE_STOP_BEVDET_RC:-0}" ;;
+  stop:diffusion-planner)
+    [ -z "${FAKE_PLANNER_STOP_DOCKER:-}" ] || { source "$FAKE_ENV_SH" >/dev/null 2>&1; docker stop -t 1 "$FAKE_PLANNER_STOP_DOCKER" >/dev/null 2>&1; }
+    [ -z "${FAKE_PLANNER_STOP_OUT:-}" ] || echo "$FAKE_PLANNER_STOP_OUT"; exit "${FAKE_PLANNER_STOP_RC:-0}" ;;
+  start:diffusion-planner) echo "$(date +%s.%N) BEGIN start diffusion-planner" >>"$FAKE_LOG"; sleep "${FAKE_PLANNER_START_SLEEP:-0}"; echo "$(date +%s.%N) END start diffusion-planner" >>"$FAKE_LOG"; exit "${FAKE_PLANNER_START_RC:-0}" ;;
+  *) exit 0 ;;
+esac
+'''
+
+
+def have_docker():
+    try:
+        r = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; docker --version', "x", os.path.join(HERE, "..", "env.sh")], capture_output=True, text=True, timeout=60)
+        return r.returncode == 0 and "odman" not in r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@unittest.skipUnless(have_docker(), "real Docker is not available")
+class TestWindowControlFlow(unittest.TestCase):
+    """The chip window's control flow (S1-B1, B2, B3, F4, F7) with a FAKE ttserve.sh and DUMMY containers standing in for the planner server and the bevdet server container (ubuntu:22.04 `sleep`, names without
+    the ttaw- prefix): no chip, no TT server, never the owner's containers (the hooks are honoured only together with the fake ttserve.sh). A unique --name-prefix: the cleanup of a matrix run removes the
+    containers of its prefix."""
+    PFX = "ttaw-p3cfix"
+    PLANNER = "p3cfix-dummy-planner"
+    SERVER = "p3cfix-dummy-server"
+    OTHER = "p3cfix-dummy-other"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="p3c_flow_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fake = os.path.join(self.tmp, "fake_ttserve.sh")
+        with open(self.fake, "w") as fh:
+            fh.write(FAKE_TTSERVE)
+        os.chmod(self.fake, 0o755)
+        self.log = os.path.join(self.tmp, "calls.log")
+        open(self.log, "w").close()
+        self.sessions = []
+        self.addCleanup(self._cleanup)
+        self._rm_dummies()
+
+    def _docker(self, *args):
+        return subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; shift; docker "$@"', "x", os.path.join(HERE, "..", "env.sh")] + list(args), capture_output=True, text=True, timeout=120)
+
+    def _rm_dummies(self):
+        for n in (self.PLANNER, self.SERVER, self.OTHER, self.PFX + "-replay"):
+            self._docker("rm", "-f", n)
+
+    def _dummy(self, name):
+        r = self._docker("run", "-d", "--name", name, "ubuntu:22.04", "sleep", "600")
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+
+    def _cleanup(self):
+        self._rm_dummies()
+        for sess in self.sessions:
+            shutil.rmtree(os.path.join(TTAW_HOME, "logs", "phase3c", sess), True)
+            shutil.rmtree(os.path.join(TTAW_HOME, "tmp", "frozen_p3c_" + sess), True)
+
+    def calls(self):
+        with open(self.log) as fh:
+            return fh.read()
+
+    def env(self, **kw):
+        e = dict(os.environ, TTAW_P3C_TTSERVE=self.fake, TTAW_P3C_PLANNER_CTR=self.PLANNER, TTAW_P3C_SERVER_CTR=self.SERVER, FAKE_LOG=self.log, FAKE_ENV_SH=os.path.join(HERE, "..", "env.sh"))
+        e.pop("TTAW_P3C_VIZ_CTR", None)      # hermetic: a variable of the caller's shell must not change a test (a matrix `preflight` inside a test would run these tests again)
+        e.pop("TTAW_P3C_HOLDER_RE", None)
+        e.update({k: str(v) for k, v in kw.items()})
+        return e
+
+    def matrix_args(self, sess, *extra):
+        self.sessions.append(sess)
+        return ["bash", MATRIX, "--session", sess, "--name-prefix", self.PFX, "--no-preflight", "--no-ref", "--load-wait", "0", "--accept-load", "--allow-other-stacks", "--cells", "p019", "--stop-dp-server", "--restart-dp-server", *extra, "replay"]
+
+    def session_log(self, sess):
+        try:
+            with open(os.path.join(TTAW_HOME, "logs", "phase3c", sess, "orchestrator.log")) as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def wait_for(self, text, timeout=120):
+        import time
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if text in self.calls():
+                return True
+            time.sleep(0.2)
+        return False
+
+    def test_restart_without_stop_is_refused(self):
+        """S1-B2: --restart-dp-server alone would restart nothing and say nothing (the Phase 3b defect): refused at parse time."""
+        r = run(["bash", MATRIX, "--dry-run", "--restart-dp-server", "all"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--stop-dp-server", r.stderr)
+
+    def test_failed_stop_keeps_the_planner_down_and_says_so(self):
+        """S1-B3: `ttserve.sh stop bevdet` fails and the server container still exists: the chip may be held, so the planner is NOT restarted, the exit code is 8 and the log says what to do."""
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_stopfail"
+        r = run(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_RC=4, FAKE_STOP_BEVDET_RC=1, FAKE_START_CREATE=self.SERVER), timeout=300)
+        self.assertEqual(r.returncode, 8, r.stderr[-1500:])
+        c = self.calls()
+        self.assertIn("CALL stop diffusion-planner", c)
+        self.assertGreaterEqual(c.count("CALL stop bevdet"), 2, "a failed stop is tried once more")
+        self.assertNotIn("CALL start diffusion-planner", c, "the planner must not be restarted while the bevdet server may hold the chip")
+        log = self.session_log(sess)
+        self.assertIn("THE CHIP MAY STILL BE HELD", log)
+        self.assertIn("NOT restarted", log)
+
+    def test_stop_that_fails_cosmetically_with_the_server_gone_still_restarts_the_planner(self):
+        """S1-B3, the other side: ttserve.sh stop exits 1 on a post-stop check but the container is gone: the chip is released, the planner comes back."""
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_stopcosmetic"
+        run(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_RC=4, FAKE_STOP_BEVDET_RC=1), timeout=300)
+        c = self.calls()
+        self.assertIn("CALL start diffusion-planner", c)
+        self.assertIn("END start diffusion-planner", c)
+
+    def test_second_interrupt_does_not_abandon_the_planner_restart(self):
+        """S1-B1: INT while the bevdet server boots, then a SECOND INT while the planner restarts: the restart runs to its end (it used to be killed with the process group, leaving the planner down)."""
+        import signal
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_twoints"
+        proc = subprocess.Popen(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_SLEEP=120, FAKE_PLANNER_START_SLEEP=8), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            self.assertTrue(self.wait_for("CALL start bevdet"), "the bevdet start was never called\n" + self.session_log(sess)[-800:])
+            os.killpg(proc.pid, signal.SIGINT)
+            self.assertTrue(self.wait_for("BEGIN start diffusion-planner"), "the planner restart never began\n" + self.session_log(sess)[-800:])
+            os.killpg(proc.pid, signal.SIGINT)
+            rc = proc.wait(timeout=120)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+        c = self.calls()
+        self.assertIn("CALL stop bevdet", c)
+        self.assertIn("END start diffusion-planner", c, "the second interrupt abandoned the planner restart")
+        self.assertEqual(rc, 130)
+        self.assertIn("signal ignored", self.session_log(sess))
+
+    def test_planner_that_was_down_is_reported_not_started(self):
+        """S1-B2: --stop-dp-server with a planner container that is not running: a loud WARNING, no stop, and no restart of something this session never stopped."""
+        sess = "p3c_unit_plannerdown"
+        run(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_RC=4), timeout=300)
+        c = self.calls()
+        self.assertNotIn("diffusion-planner", c)
+        self.assertIn("WARNING: --stop-dp-server: the planner server container is NOT running", self.session_log(sess))
+
+    def test_a_replay_container_in_the_way_stops_before_anything_is_touched(self):
+        """S1-F4: replay_bevdet.sh refuses while a replay container exists (a stale one of this prefix here): the window must not open, the planner must not be stopped."""
+        self._dummy(self.PLANNER)
+        r = self._docker("run", "-d", "--name", self.PFX + "-replay", "ubuntu:22.04", "sleep", "600")
+        self.assertEqual(r.returncode, 0, r.stderr[-300:])
+        sess = "p3c_unit_replayblock"
+        r = run(self.matrix_args(sess), env=self.env(), timeout=300)
+        self.assertEqual(r.returncode, 4, r.stderr[-1500:])
+        self.assertEqual(self.calls().strip(), "", "nothing may be called on ttserve.sh")
+        self.assertIn("would refuse every run", self.session_log(sess))
+
+    def test_a_server_that_exists_already_is_refused_and_never_stopped(self):
+        """R3-2: a bevdet server container that exists before the window is not this session's: the window is refused BEFORE the planner is stopped and `ttserve.sh stop bevdet` is never called for it."""
+        self._dummy(self.PLANNER)
+        self._dummy(self.SERVER)
+        sess = "p3c_unit_serverexists"
+        r = run(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_RC=4), timeout=300)
+        self.assertEqual(r.returncode, 4, r.stderr[-1500:])
+        self.assertEqual(self.calls().strip(), "", "nothing may be called on ttserve.sh (no stop of the planner, no stop of the existing server)")
+        self.assertIn("GATE: a bevdet server container", self.session_log(sess))
+
+    def test_another_chip_holder_is_not_explained_away_as_the_planner(self):
+        """R3-4: a running TT holder other than the planner (another lane's server, a leftover) refuses the window before the planner is stopped."""
+        self._dummy(self.PLANNER)
+        self._dummy(self.OTHER)
+        sess = "p3c_unit_otherholder"
+        r = run(self.matrix_args(sess), env=self.env(TTAW_P3C_HOLDER_RE="^" + self.OTHER + "$"), timeout=300)
+        self.assertEqual(r.returncode, 4, r.stderr[-1500:])
+        self.assertEqual(self.calls().strip(), "")
+        self.assertIn("another container holds or may hold the chip: " + self.OTHER, self.session_log(sess))
+
+    def test_a_failed_planner_restart_is_reported_last(self):
+        """R3-3: the planner restart fails: the LAST lines of the log say what the owner has to do (here the window failed first, so its exit code 4 is kept; the exit code 9 for a window that otherwise went well
+        needs the whole window with stubs and was checked in the fix pass's scratch run)."""
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_pstartfail"
+        r = run(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_RC=4, FAKE_PLANNER_START_RC=1), timeout=300)
+        self.assertEqual(r.returncode, 4, r.stderr[-1500:])
+        lines = [l for l in self.session_log(sess).splitlines() if l.strip()]
+        self.assertIn("OWNER ACTION NEEDED: the Diffusion Planner server was NOT restored", "\n".join(lines[-3:]))
+
+    def test_a_cosmetic_planner_stop_failure_does_not_lose_the_window(self):
+        """R3-5: `ttserve.sh stop diffusion-planner` exits 1 but the planner container is stopped and no fuser / flock check failed: the window goes on (the bevdet start is called)."""
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_pstopcosmetic"
+        run(self.matrix_args(sess), env=self.env(FAKE_PLANNER_STOP_RC=1, FAKE_PLANNER_STOP_DOCKER=self.PLANNER, FAKE_START_BEVDET_RC=4), timeout=300)
+        c = self.calls()
+        self.assertIn("CALL start bevdet", c)
+        self.assertIn("END start diffusion-planner", c)
+        self.assertIn("the window goes on", self.session_log(sess))
+
+    def test_a_planner_stop_that_leaves_the_chip_in_use_refuses_the_window(self):
+        """R3-5, the other side: the stop log says fuser / flock FAILED: the window is not opened and the planner is restarted."""
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_pstopfuser"
+        r = run(self.matrix_args(sess), env=self.env(FAKE_PLANNER_STOP_RC=1, FAKE_PLANNER_STOP_DOCKER=self.PLANNER, FAKE_PLANNER_STOP_OUT="  [FAIL] fuser        in use: x"), timeout=300)
+        self.assertEqual(r.returncode, 4, r.stderr[-1500:])
+        c = self.calls()
+        self.assertNotIn("CALL start bevdet", c)
+        self.assertIn("END start diffusion-planner", c)
+
+    def test_closing_the_console_does_not_abandon_the_chip_release(self):
+        """R3-1 (the blocker of the third reading): the console reader goes away (`... 2>&1 | tee` and the tee dies): the first write to stderr in the cleanup used to kill the script with SIGPIPE, so the
+        bevdet server was never stopped and the planner never restarted. Now the stop and the planner start run (exit 130)."""
+        import signal
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_pipeclosed"
+        proc = subprocess.Popen(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_SLEEP=120, FAKE_START_CREATE=self.SERVER), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        try:
+            self.assertTrue(self.wait_for("CALL start bevdet"), "the bevdet start was never called\n" + self.session_log(sess)[-800:])
+            proc.stdout.close()          # the reader is gone
+            import time
+            time.sleep(1)
+            os.killpg(proc.pid, signal.SIGINT)
+            rc = proc.wait(timeout=120)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        c = self.calls()
+        self.assertEqual(rc, 130, "the script must end by its own exit, not by SIGPIPE (-13)")
+        self.assertIn("CALL stop bevdet", c)
+        self.assertIn("END start diffusion-planner", c, "the planner server was not restarted after the console went away")
+
+    def test_a_child_that_ignores_term_does_not_hold_the_chip_release_back(self):
+        """R3-8: the running child (here the waiting `ttserve.sh start`) ignores TERM: after 10 s it is killed (it is a client, never a TT holder) and the release goes on."""
+        import signal
+        import time
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_stubborn"
+        proc = subprocess.Popen(self.matrix_args(sess), env=self.env(FAKE_START_BEVDET_SLEEP=90, FAKE_IGNORE_TERM=1, FAKE_START_CREATE=self.SERVER), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            self.assertTrue(self.wait_for("CALL start bevdet"), "the bevdet start was never called\n" + self.session_log(sess)[-800:])
+            time.sleep(1)
+            t0 = time.time()
+            os.killpg(proc.pid, signal.SIGINT)
+            rc = proc.wait(timeout=120)
+            took = time.time() - t0
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertEqual(rc, 130)
+        self.assertLess(took, 60, "the cleanup waited for the stubborn child (the fake sleeps 90 s)")
+        self.assertIn("ignored TERM for 10 s: KILL", self.session_log(sess))
+        self.assertIn("END start diffusion-planner", self.calls())
+
+    def test_stop_viz_in_a_rehearsal_needs_a_dummy_viz_container(self):
+        """R3-14: with a fake ttserve.sh, --stop-viz without TTAW_P3C_VIZ_CTR would `docker stop` the owner's REAL RViz container: refused at parse time (nothing is created)."""
+        sess = "p3c_unit_vizrefuse"
+        self.sessions.append(sess)      # (removed with the others at the end; a stale one of an earlier run is removed first)
+        shutil.rmtree(os.path.join(TTAW_HOME, "logs", "phase3c", sess), True)
+        r = run(["bash", MATRIX, "--session", sess, "--stop-viz", "--stop-dp-server", "--restart-dp-server", "--dry-run", "all"], env=self.env())      # (--dry-run: even a failed refusal would start nothing)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("TTAW_P3C_VIZ_CTR", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(TTAW_HOME, "logs", "phase3c", sess)), "refused at parse time: no session directory is made")
+
+    def test_another_ttaw_aw_stack_stops_the_window_like_replay_bevdet_does(self):
+        """R3-9: replay_bevdet.sh refuses every run while another ttaw-aw-* stack runs; the window must not open (planner stopped, server booted) to find out. Needs a running ttaw-aw-* container (the owner's RViz on
+        this machine); it creates none."""
+        names = self._docker("ps", "--format", "{{.Names}}").stdout.split()
+        if not any(n.startswith("ttaw-aw-") for n in names):
+            self.skipTest("no ttaw-aw-* container is running")
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_otherstack"
+        self.sessions.append(sess)
+        args = [a for a in self.matrix_args(sess) if a != "--allow-other-stacks"]
+        r = run(args, env=self.env(), timeout=300)
+        self.assertEqual(r.returncode, 4, r.stderr[-1500:])
+        self.assertEqual(self.calls().strip(), "")
+        self.assertIn("would refuse every run", self.session_log(sess))
+
+    def test_failed_reference_stops_before_the_window(self):
+        """S1-F7: a CPU reference that cannot be produced (two attempts) stops the stage with exit 6; the window is not opened and ttserve.sh is not called."""
+        self._dummy(self.PLANNER)
+        sess = "p3c_unit_reffail"
+        bags = os.path.join(self.tmp, "no_bags")
+        args = ["bash", MATRIX, "--session", sess, "--name-prefix", self.PFX, "--no-preflight", "--load-wait", "0", "--accept-load", "--allow-other-stacks", "--cells", "p019", "--stop-dp-server", "--restart-dp-server", "--bags-dir", bags, "replay"]
+        self.sessions.append(sess)
+        r = run(args, env=self.env(), timeout=600)
+        self.assertEqual(r.returncode, 6, r.stderr[-1500:])
+        self.assertEqual(self.calls().strip(), "")
+        log = self.session_log(sess)
+        self.assertIn("NOT opened without its floors", log)
+        self.assertEqual(log.count("(attempt "), 2, "one retry of the failed reference")
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(FLOOR_DIR, "p019", "compare.json")) and os.path.isfile(os.path.join(FLOOR_DIR, "p090", "compare.json")), "the real floor comparison is not on this machine")

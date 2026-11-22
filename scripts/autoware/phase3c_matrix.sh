@@ -19,7 +19,7 @@
 #   THE CHIP IS TOUCHED ONLY IN STEP 3 and only by ttserve.sh; --fake-server never touches it (a fake server container instead), --dry-run starts nothing and writes nothing.
 #
 # SUBCOMMANDS   preflight | replay | report | all (= preflight, replay, report)
-#   preflight  checks only (replay / all run it first unless --no-preflight): the PINS (image ids, patch sha256, ONNX and engine hashes, bag db3 hashes, the baselines' bboxes.jsonl hashes), that the criteria
+#   preflight  checks only (replay / all run it first unless --no-preflight; revision 3: `replay` alone runs it too): the PINS (image ids, patch sha256, ONNX and engine hashes, bag db3 hashes, the baselines' bboxes.jsonl hashes), that the criteria
 #              files are COMMITTED (a real window is refused while phase3c_report.py, phase3c_matrix.sh, ref_bevdet_bf16.py, test_phase3c_report.py or the two docs are dirty or untracked;
 #              --allow-uncommitted turns that into a recorded deviation, for rehearsals), the selftests, the load, the disk, the other stacks. Never starts a container, never touches the chip except
 #              `ttserve.sh preflight bevdet` (read-only) for a real window
@@ -58,7 +58,8 @@
 #   --server-wait S (1500) ttserve.sh start --wait        --use-running-server  do not start/stop the TT server: one is running (checked, never stopped)
 #   --stop-viz             docker stop -t 30 ttaw-aw-viz (the owner's RViz stack) before the chip window: recorded, never done without the flag
 #   --stop-dp-server       ttserve.sh stop diffusion-planner before the chip window (the planner server holds the chip): recorded, never done without the flag
-#   --restart-dp-server    after the chip window: ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw
+#   --restart-dp-server    after the chip window: ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw (needs --stop-dp-server: only a planner THIS session stopped is restarted; a planner that was already
+#                          down at the start is reported loudly and NOT started. Do not stop the planner by hand before a window.)
 #   --allow-other-stacks   start next to other ttaw-aw-* containers (the owner's RViz): a recorded deviation; the host CPU is shared and the rate figures are then not a benchmark
 #   --allow-uncommitted    do not refuse uncommitted criteria files: a recorded deviation (rehearsals only)
 #   --name-prefix P        container prefix (default ttaw-p3cm): <P>-replay, <P>-compare, <P>-ref, <P>-fake
@@ -69,17 +70,23 @@
 # TEST HOOKS (environment, for testing the control flow of the chip window WITHOUT the chip; never needed in a real window)
 #   TTAW_P3C_TTSERVE=<a fake ttserve.sh>   used instead of scripts/tt/ttserve.sh (it must refuse every model but bevdet, so that a bug cannot stop the owner's planner server)
 #   TTAW_P3C_HOST_URL=http://127.0.0.1:<port>   where the HOST sees the server (default http://127.0.0.1:20000)      TTAW_P3C_CONTRACT_KIND=reference|stub   what the contract check treats the server as
+#   TTAW_P3C_PLANNER_CTR / TTAW_P3C_SERVER_CTR / TTAW_P3C_VIZ_CTR=<name>   (honoured ONLY together with TTAW_P3C_TTSERVE) dummy containers that stand in for the owner's planner server container, for the bevdet server container and for the owner's RViz container
+#   TTAW_P3C_HOLDER_RE=<regex>   (same rule) a further name pattern that counts as a TT holder (the tt-model-* containers of the owner are never judged in a rehearsal)
 #   The path of the ttserve.sh in use is the second line of orchestrator.log.
 # EXAMPLES  (the chip window: the owner's stacks stopped by the lead, or pass --stop-viz --stop-dp-server --restart-dp-server)
 #   scripts/autoware/phase3c_matrix.sh --dry-run all
-#   scripts/autoware/phase3c_matrix.sh --session p3c_w1 preflight
+#   scripts/autoware/phase3c_matrix.sh --session p3c_pf1 --stop-viz --stop-dp-server --restart-dp-server preflight      (a throwaway session: a reused one keeps its old frozen copy)
 #   scripts/autoware/phase3c_matrix.sh --session p3c_w1 --stop-viz --stop-dp-server --restart-dp-server all
 #   scripts/autoware/phase3c_matrix.sh --session p3c_w1 --resume all          (continue: items with a result are skipped)
 #   scripts/autoware/phase3c_matrix.sh --session p3c_w1 report                (comparisons and report only)
 #   scripts/autoware/phase3c_matrix.sh --session p3c_rehearsal --fake-server reference --allow-other-stacks --allow-uncommitted --cells "p019" all     (the chip-free rehearsal)
-# EXIT  0 every planned item has a result; 1 usage; 2 some planned item has no completed result at the end (infrastructure; listed in the log); 4 a gate refused (load, server, other stack); 5 preflight failed; 6 stage stopped after
-#   repeated infrastructure failures; 7 the contract check failed (chip window stopped, server stopped); 130/143 interrupted (our containers removed, a TT server we started is stopped, then
+# EXIT  0 every planned item has a result; 1 usage; 2 some planned item has no completed result at the end (infrastructure; listed in the log); 4 a gate refused (load, server, other stack, a replay container in the way,
+#   the owner's RViz still running after --stop-viz); 5 preflight failed; 6 stage stopped after repeated infrastructure failures (or a CPU reference that could not be produced: the window is not opened without its floors);
+#   7 the contract check failed (chip window stopped, server stopped); 8 `ttserve.sh stop bevdet` failed (also at the second try) and the server container still exists: THE CHIP MAY STILL BE HELD, the planner server was NOT restarted (the log says what to do);
+#   9 everything else went well but the restart of the Diffusion Planner server FAILED or was cut: THE OWNER'S PLANNER IS DOWN (the last lines of the log and owner_stopped.txt give the command; any other failure keeps its own exit code and the same last lines);
+#   129/130/143 interrupted (our containers removed, a TT server we started is stopped, then
 #   the Diffusion Planner server is restarted if --stop-dp-server and --restart-dp-server were given, and the NOTE lines for what is not restarted are printed: the same as on a normal end).
+#   The console may be a pipe (`| tee`): a reader that goes away no longer kills the script (SIGPIPE is ignored, the cleanup runs; orchestrator.log has every line). A SIGKILL of this script still cannot be cleaned up: owner_stopped.txt has the commands.
 set -uo pipefail
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../env.sh
@@ -93,6 +100,7 @@ die() { echo "phase3c_matrix.sh: $*" >&2; exit 1; }
 #     scripts/autoware/phase3c_matrix.sh --print-pins > scripts/autoware/phase3c_pins.sh
 # Preflight refuses a real window when anything observed differs from the pins file.
 declare -A PIN_FILE_SHA=()      # (an older pins file has none: preflight then FAILs file_pins; declared BEFORE the pins file is sourced)
+declare -A PIN_BASELINE_DB3=()  # (revision 3, S2-F10: an older pins file has none: preflight then FAILs baseline_db3)
 PIN_TT_IMAGE="tt-model/bevdet-p150:ab6668853281"          # the image TAG is a constant of the harness (its id is a pin)
 if [ -f "$SELF/phase3c_pins.sh" ]; then
   # shellcheck source=phase3c_pins.sh
@@ -167,6 +175,12 @@ done
 for c in $CELLS; do [[ "$c" =~ ^p(019|090)$ ]] || die "cell '$c' must be p019 or p090 (a PandaSet sequence with a bevdet bag)"; done
 [[ "$PFX" =~ ^ttaw-[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] && [[ ! "$PFX" =~ ^ttaw-aw ]] || die "--name-prefix must match ^ttaw-... and must not start with ttaw-aw"
 case "$FAKE" in ""|stub|reference) ;; *) die "--fake-server stub|reference" ;; esac
+# S1-B2 (the Phase 3b defect): the planner server is restarted ONLY when THIS session stopped it, so --restart-dp-server alone would restart nothing and say nothing
+[ "$RESTART_DP" = 0 ] || [ "$STOP_DP" = 1 ] || die "--restart-dp-server restarts only a planner server that THIS session stops: it needs --stop-dp-server (alone it would restart nothing)"
+# R3-14: with a fake ttserve.sh (a rehearsal) --stop-viz would still `docker stop` the REAL RViz container: it needs a dummy one named by TTAW_P3C_VIZ_CTR
+if [ -n "${TTAW_P3C_TTSERVE:-}" ] && [ "$STOP_VIZ" = 1 ]; then case "${TTAW_P3C_VIZ_CTR:-ttaw-aw-viz}" in ttaw-aw-*) die "TTAW_P3C_TTSERVE (a rehearsal) with --stop-viz needs TTAW_P3C_VIZ_CTR=<a dummy container name outside ttaw-aw-*>: --stop-viz would stop the owner's real RViz container" ;; esac; fi
+env --default-signal=PIPE true >/dev/null 2>&1 || die "GNU env with --default-signal (coreutils 8.31 or newer) is needed: the children of this script must get SIGPIPE back at its default"
+command -v setsid >/dev/null 2>&1 || die "setsid (util-linux) is needed: the chip release and the planner restart run in their own session so that a terminal Ctrl-C cannot cut them in half"
 [ -z "$FAKE" ] || [ "$USE_RUNNING" = 0 ] || die "--fake-server and --use-running-server exclude each other"
 for n in "$RUN_TIMEOUT" "$SETTLE" "$LOSSLESS_TIMEOUT" "$LOSSLESS_SETTLE" "$JPEG_TIMEOUT" "$JPEG_SETTLE" "$REF_THREADS"; do [[ "$n" =~ ^[0-9]+$ ]] || die "numbers (timeouts, settle, threads) must be non-negative integers"; done
 for n in "$LOSSLESS_RATE" "$JPEG_RATE"; do [[ "$n" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "rates must be positive numbers"; done
@@ -189,7 +203,8 @@ baseline_dir() {   # CELL ROLE -> the pre-chip run directory
   esac
 }
 now() { date +%s.%N; }
-log() { echo "[p3c $(date -u +%H:%M:%S)] $*" | tee -a "${SDIR:-/dev/null}/orchestrator.log" >&2; }
+exec 3>&2      # the console: log() writes to it even when it runs in a trap handler that fires while a command's `>file 2>&1` is still in force (a signal that arrives during `ttserve.sh stop` left the cleanup's lines in the stop log, not on the console)
+log() { echo "[p3c $(date -u +%H:%M:%S)] $*" | tee -a "${SDIR:-/dev/null}/orchestrator.log" >&3; }
 REPO_ROOT="${TTAW_P3C_REPO:-$(cd "$SELF/../.." && pwd)}"
 TT_IMAGE="$PIN_TT_IMAGE"
 PARAM_SRC="$TTAW_HOME/aw_ws_tt/src/universe/autoware_universe/perception/autoware_tensorrt_bevdet/config/bevdet.param.yaml"
@@ -203,7 +218,7 @@ plan() {
   echo "# plan (nothing is started and nothing is written by --dry-run)"
   echo "session: ${SESSION:-p3c_<UTC>}   cells: $CELLS (both GATED)   fake server: ${FAKE:-no (the real chip window)}   TT url: $TTURL   frozen copy: \$TTAW_HOME/tmp/frozen_p3c_<session>"
   echo "criteria: docs/phase3/bevdet-criteria.md; report: phase3c_report.py (hashes: phase3c_report.py --crit-hash); pair list: phase3c_report.py --pairs; numbers (deadlines, rates, threads): phase3c_report.py --print-crit"
-  echo "0. PREFLIGHT (read-only; also in 'all'): pins of the images, patch, library, ONNX, engines, bags, 12 baselines AND of $(echo "$CRITERIA_FILES" | wc -w) criteria / measurement-chain files (frozen copy against the pins), the commit check, the hash prefixes in the docs, the tag p3c-freeze diff, the selftests, the load, the disk, the other stacks"
+  echo "0. PREFLIGHT (read-only; also in 'all'): pins of the images, patch, library, ONNX, engines, bags, 12 baselines AND of $(echo "$CRITERIA_FILES" | wc -w) criteria / measurement-chain files (frozen copy against the pins), the commit check, the hash prefixes in the docs, the tag p3c-freeze diff, the selftests, the load, the disk, the other stacks, no replay container in the way, the bevdet weights in the Hugging Face cache, the planner server state"
   echo "   load gate: 1-minute load average <= $LOAD_LIMIT, waits up to $LOAD_WAIT s, before the chip is taken and before every run (the load is logged at every gate); $([ "$ACCEPT_LOAD" = 1 ] && echo "--accept-load given: a load above the limit is accepted and recorded as a numeric deviation" || echo "a load above the limit after the wait refuses (exit 4)")"
   for c in $CELLS; do seq="$(seq_of "$c")"
     echo "1. ADOPT $c: b32=$TRT_PREP/p${seq}_fp32_t0.1_r1  b32_r2..r4=$TRT_B32/p${seq}_fp32_t0.1_r{2,3,4}  b16=$TRT_PREP/p${seq}_fp16_t0.1_r1  b16_r2=...r2   (symlinks under <session>/baselines/$c/, bboxes.jsonl sha256 checked against the pins)"
@@ -223,7 +238,7 @@ plan() {
     echo "   $c jpeg_1, jpeg_2:         make_tt_bevdet_param.py --backend tt --server-url $TTURL --timeout-ms <rule: $JPEG_TIMEOUT or $D_DEADLINE_CAP> --image-format jpeg --jpeg-quality 95 --score-threshold 0.1 ; replay_bevdet.sh $(bag_of "$c") --backend tt --param-file <that> --tt-url $TTURL --rate $JPEG_RATE --settle $JPEG_SETTLE --out <session>/replay/${c}__tt_jpeg_{1,2}"
   done
   [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ] && echo "   ttserve.sh stop bevdet"
-  [ -z "$FAKE" ] && [ "$STOP_DP" = 1 ] && echo "   after the window, on every exit path: $([ "$RESTART_DP" = 1 ] && echo "ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw (only if THIS session stopped a running planner)" || echo "NOTE lines: the planner stopped by this session is NOT restarted (no --restart-dp-server)")"
+  [ -z "$FAKE" ] && [ "$STOP_DP" = 1 ] && echo "   after the window, on every exit path: $([ "$RESTART_DP" = 1 ] && echo "ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw (only if THIS session stopped a running planner; the manual command is logged BEFORE the attempt; the stop and the restart run in their own session so a second Ctrl-C cannot cut them)" || echo "NOTE lines: the planner stopped by this session is NOT restarted (no --restart-dp-server)")"
   [ -z "$FAKE" ] && [ "$STOP_VIZ" = 1 ] && echo "   RViz (ttaw-aw-viz) is never restarted by this script"
   echo "4. report: bevdet_compare.sh per cell with $(python3 -I "$SELF/phase3c_report.py" --pairs | wc -l) pairs, bevdet_trt_guard.py compare (tt_lossless_2:tt_lossless_1, tt_jpeg_2:tt_jpeg_1), phase3c_report.py"
   echo "   exit 2 when a planned item (6 baselines, 4 references, 4 TT runs per cell) has no completed result at the end"
@@ -246,6 +261,9 @@ if [ "$PRINT_PINS" = 1 ]; then      # read-only: docker inspect and file hashes;
   printf 'declare -A PIN_BAG_DB3=('; for q in 019 090; do printf ' [%s]="%s"' "$q" "$(sha256sum "$BAGS_DIR/pandaset_${q}_bevdet/pandaset_${q}_bevdet.db3" 2>/dev/null | cut -d' ' -f1)"; done; echo ' )'
   echo "declare -A PIN_BASELINE=(      # <seq>:<role> -> sha256 of bboxes.jsonl of the accepted TensorRT run (b32 = the gating baseline)"
   for q in 019 090; do for r in $BASELINE_ROLES; do echo "  [$q:$r]=\"$(sha256sum "$(baseline_dir "p$q" "$r")/bboxes.jsonl" 2>/dev/null | cut -d' ' -f1)\""; done; done
+  echo ")"
+  echo "declare -A PIN_BASELINE_DB3=(  # <seq>:<role> -> sha256 of replay_bag/replay_bag_0.db3 of the same run (the gated numbers are read from the db3 by compare_detections.py, not from bboxes.jsonl: revision 3, S2-F10)"
+  for q in 019 090; do for r in $BASELINE_ROLES; do echo "  [$q:$r]=\"$(sha256sum "$(baseline_dir "p$q" "$r")/replay_bag/replay_bag_0.db3" 2>/dev/null | cut -d' ' -f1)\""; done; done
   echo ")"
   echo "declare -A PIN_FILE_SHA=(      # B1: sha256 of every file of the measurement chain and the criteria (phase3c_report.py --print-files; this pins file itself and the docs excluded): preflight compares the FROZEN copy against these"
   for f in $CRITERIA_FILES; do
@@ -287,6 +305,7 @@ devn() { devi "[numeric] $1"; }      # a departure that changes a number, a dead
 FAKE_LABEL="$FAKE"; [ -n "$FAKE_LABEL" ] || [ -z "${TTAW_P3C_TTSERVE:-}" ] || FAKE_LABEL="ttserve-test-hook"      # the manifest (and so the report) says it when a fake ttserve.sh stood in for the chip
 [ -z "$FAKE" ] || devn "REHEARSAL: the TT server is a fake ($FAKE), no chip was used; the TT side of this session is NOT a TT result"
 [ -z "${TTAW_P3C_TTSERVE:-}" ] || devn "TEST HOOK: TTAW_P3C_TTSERVE=$TTAW_P3C_TTSERVE stood in for scripts/tt/ttserve.sh: the chip was not used; the TT side of this session is NOT a TT result"
+[ -z "${TTAW_P3C_CONTRACT_KIND:-}" ] || devn "TEST HOOK: TTAW_P3C_CONTRACT_KIND=$TTAW_P3C_CONTRACT_KIND labels the contract check's server kind: criterion k is not the chip's"
 [ "$ALLOW_OTHER" = 0 ] || devi "started next to other ttaw-aw-* containers ($(docker ps --format '{{.Names}}' | { grep -E '^ttaw-aw-' || true; } | paste -sd' ' -)): the host CPU is shared, the rate and latency figures are not a benchmark"
 [ "$FAKE" != reference ] || [ "$JPEG_RATE" = 1.0 ] || devi "REHEARSAL option: the JPEG pass runs at --rate $JPEG_RATE with a $JPEG_TIMEOUT ms deadline because the fake server (the fp32 CPU reference behind the real app) needs about 1 s per request"
 [ -n "$FAKE" ] || same_num "$JPEG_RATE" "$D_JPEG_RATE" || devn "JPEG pass at --rate $JPEG_RATE instead of $D_JPEG_RATE (option)"
@@ -393,40 +412,97 @@ else:
     print("infra_failed")' "$1" "$2"
 }
 CUR_ID=""; CUR_CELL=""; CUR_ROLE=""; CUR_KIND=""; CUR_ATT=0; CUR_OUT=""
-SERVER_UP=0; DP_STOPPED=0; VIZ_STOPPED=0; FAKE_OWNED=0; STOPPING=0; CHILD=""; INFRA_STREAK=0; HAS_RUNS=0; OWNER_RESTORED=0
+SERVER_UP=0; DP_STOPPED=0; VIZ_STOPPED=0; FAKE_OWNED=0; STOPPING=0; CHILD=""; INFRA_STREAK=0; HAS_RUNS=0; OWNER_RESTORED=0; PLANNER_FAILED=0; PLANNER_DOWN_AT_START=0; NOTES_DONE=0
+run_detached() {   # CMD... : run in its OWN SESSION (setsid -w), stdin closed. A terminal Ctrl-C goes to the foreground process group; a ttserve.sh stop / start that must run to the end (the chip release, the planner restart) is
+  env --default-signal=PIPE setsid -w "$@" </dev/null 3>&-      # not in it, so it cannot be cut in half (S1-B1). Not `trap ''` for INT: an ignored signal would be inherited and ttserve's holder could no longer trap INT.
+}      # R3-1: this script ignores SIGPIPE (below); the children get the default back (`env --default-signal=PIPE`, which leaves every other signal as it was: an ASYNCHRONOUS child still ignores INT and QUIT as before, a subshell + exec would not), so `yes | head` style pipelines of the tools behave as they always did
+PLANNER_CTR="tt-model-diffusion-planner-p150-default"
+[ -z "${TTAW_P3C_TTSERVE:-}" ] || PLANNER_CTR="${TTAW_P3C_PLANNER_CTR:-$PLANNER_CTR}"      # TEST HOOK, honoured only together with TTAW_P3C_TTSERVE (a fake ttserve.sh): a dummy container stands in for the owner's planner, so that a test can never touch the real one
+VIZ_CTR="ttaw-aw-viz"
+[ -z "${TTAW_P3C_TTSERVE:-}" ] || VIZ_CTR="${TTAW_P3C_VIZ_CTR:-$VIZ_CTR}"      # TEST HOOK (R3-14), same rule: a dummy container stands in for the owner's RViz container, so that a rehearsal with --stop-viz can never stop the real one
+TTSERVE_ABS="$REPO_ROOT/scripts/tt/ttserve.sh"      # for the commands printed for a human (R3-13a: absolute, so that they can be pasted from any directory)
+PLANNER_START="$TTSERVE_ABS start diffusion-planner --wait 1500 --attach-net ttaw"
+note_owner() { echo "$(date -u +%FT%TZ) $*" >>"$SDIR/owner_stopped.txt" 2>/dev/null; return 0; }
+planner_restart() {   # the planner server back, on every exit path; the manual command is logged BEFORE the attempt, so an aborted attempt still leaves the instruction (S1-B1)
+  local rc=0 h
+  log "NOTE (in case this restart is interrupted or fails): to bring the planner server back by hand: $PLANNER_START"
+  note_owner "restart of the planner server STARTED (session $SESSION); if it did not finish: $PLANNER_START"
+  mkdir -p "$SDIR/server" 2>/dev/null
+  run_detached "$TTSERVE" start diffusion-planner --wait 1500 --attach-net ttaw >"$SDIR/server/ttserve_start_diffusion_planner.log" 2>&1 || rc=$?
+  if [ "$rc" = 0 ] || [ "$rc" = 4 ]; then      # 4 = READY but the network attach failed (run_rviz_sim.sh does the same): attach again by hand, harmless when attached already (S1-m12)
+    [ "$rc" = 0 ] || log "the planner server is READY but ttserve.sh could not attach it to the docker network ttaw (exit 4): attaching it by hand"
+    [ -n "${TTAW_P3C_TTSERVE:-}" ] || docker network connect ttaw "$PLANNER_CTR" >/dev/null 2>&1 || true
+    h="$(curl -fsS -m 5 "$HOST_URL/health" 2>/dev/null)"      # captured first: no `curl | grep -q` under pipefail
+    log "the Diffusion Planner server was restarted (ttserve.sh exit $rc); /health on $HOST_URL: ${h:-no answer}"
+    note_owner "restart of the planner server FINISHED: ttserve.sh exit $rc, /health: ${h:-no answer}"
+  else
+    PLANNER_FAILED=1      # R3-3: the exit code says so (9 when nothing else failed) and the last lines of the log repeat the command
+    log "WARNING: the planner server did not come back (ttserve.sh exit $rc, $SDIR/server/ttserve_start_diffusion_planner.log); start it by hand: $PLANNER_START"
+    note_owner "restart of the planner server FAILED (exit $rc): $PLANNER_START"
+  fi
+}
 # What this session stopped for the chip window goes back, ON EVERY EXIT PATH (the normal end, a failed stage, an interrupt): after the bevdet server has released the chip, the Diffusion Planner server is
-# restarted when --restart-dp-server was given, and the NOTE lines say what the owner has to do for whatever is not restarted (RViz never is). Idempotent.
+# restarted when --restart-dp-server was given, and the NOTE lines say what the owner has to do for whatever is not restarted (RViz never is). Idempotent, EXCEPT that a refusal because the bevdet server may still hold the chip
+# is not final: the cleanup tries to stop the server once more and calls this again (S1-B3).
 restore_owner() {
   [ "$OWNER_RESTORED" = 0 ] || return 0
   OWNER_RESTORED=1
   if [ "$DP_STOPPED" = 1 ]; then
     if [ "$RESTART_DP" = 1 ] && [ "$SERVER_UP" = 1 ]; then
-      log "WARNING: the bevdet server is still marked up (the chip may be held): the Diffusion Planner server is NOT restarted; scripts/tt/ttserve.sh stop bevdet, then start diffusion-planner --wait 1500 --attach-net ttaw"
+      OWNER_RESTORED=0
+      log "WARNING: the bevdet server is still marked up (THE CHIP MAY BE HELD): the Diffusion Planner server is NOT restarted; by hand: $TTSERVE_ABS stop bevdet, then $PLANNER_START"
+      note_owner "the planner server was NOT restarted because the bevdet server may still hold the chip: $TTSERVE_ABS stop bevdet, then $PLANNER_START"
     elif [ "$RESTART_DP" = 1 ]; then
-      log "--restart-dp-server: ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw"
-      mkdir -p "$SDIR/server" 2>/dev/null
-      "$TTSERVE" start diffusion-planner --wait 1500 --attach-net ttaw >"$SDIR/server/ttserve_start_diffusion_planner.log" 2>&1 || log "WARNING: the planner server did not come back; start it by hand: scripts/tt/ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw"
+      log "--restart-dp-server: $PLANNER_START"
+      planner_restart
     else
-      log "NOTE: the Diffusion Planner server was stopped by this session and is NOT restarted: scripts/tt/ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw"
+      log "NOTE: the Diffusion Planner server was stopped by this session and is NOT restarted: $PLANNER_START"
     fi
   fi
-  if [ "$VIZ_STOPPED" = 1 ]; then log "NOTE: the owner's RViz container ttaw-aw-viz was stopped by --stop-viz and is NOT restarted by this script"; fi
+  if [ "$VIZ_STOPPED" = 1 ]; then log "NOTE: the owner's RViz container $VIZ_CTR was stopped by --stop-viz and is NOT restarted by this script (what it was running: $SDIR/owner_stopped.txt; usually scripts/autoware/run_rviz_sim.sh --backend tt, with the flags the owner used)"; fi
+}
+final_notes() {   # R3-3, R3-13b: the LAST lines of every run that stopped something of the owner's: what is still to be done by hand (once; the normal end calls it, an interrupted run gets it from cleanup)
+  [ "$NOTES_DONE" = 0 ] || return 0
+  NOTES_DONE=1
+  if [ "$PLANNER_FAILED" = 1 ]; then log "OWNER ACTION NEEDED: the Diffusion Planner server was NOT restored (the restart failed or was cut: $SDIR/server/ttserve_start_diffusion_planner.log). After 'source $REPO_ROOT/scripts/env.sh': $PLANNER_START"
+  elif [ "$DP_STOPPED" = 1 ] && [ "$SERVER_UP" = 1 ]; then log "OWNER ACTION NEEDED: the Diffusion Planner server is DOWN and the bevdet server may still hold the chip. After 'source $REPO_ROOT/scripts/env.sh': $TTSERVE_ABS stop bevdet ; then $PLANNER_START"
+  elif [ "$DP_STOPPED" = 1 ] && [ "$RESTART_DP" = 0 ]; then log "OWNER ACTION NEEDED: the Diffusion Planner server was stopped by this session and is not restarted (no --restart-dp-server). After 'source $REPO_ROOT/scripts/env.sh': $PLANNER_START"
+  elif [ "$DP_STOPPED" = 1 ]; then log "the Diffusion Planner server was stopped by this session and restarted (details above)"
+  elif [ "$PLANNER_DOWN_AT_START" = 1 ]; then log "NOTE: the Diffusion Planner server was already DOWN when the window opened and this session did not start it. After 'source $REPO_ROOT/scripts/env.sh': $PLANNER_START"; fi
+  if [ "$VIZ_STOPPED" = 1 ]; then log "OWNER ACTION NEEDED: the RViz container $VIZ_CTR was stopped by --stop-viz and is not restarted by this script: what it was running is in $SDIR/owner_stopped.txt (usually scripts/autoware/run_rviz_sim.sh --backend tt)"; fi
+  return 0
 }
 cleanup() {
+  trap '' PIPE      # R3-1 (again, for the case that the trap above was reset): nothing below may die of SIGPIPE
+  # a second Ctrl-C / TERM / HUP must not abort the release and the restart half-way (S1-B1): log it and carry on. The two children that matter run in their own session (run_detached).
+  trap 'log "signal ignored: the cleanup (chip release, planner restart) is in progress and runs to the end"' INT TERM HUP
   STOPPING=1
-  if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then kill -TERM "$CHILD" 2>/dev/null; wait "$CHILD" 2>/dev/null; fi
+  if [ -n "$CHILD" ] && kill -0 "$CHILD" 2>/dev/null; then
+    kill -TERM "$CHILD" 2>/dev/null
+    local w; for w in $(seq 1 100); do kill -0 "$CHILD" 2>/dev/null || break; sleep 0.1; done      # R3-8: POLL (bash reaps its own children as they end); `wait` would block for as long as a stubborn child lives
+    # a child that ignores TERM (a client of the server or a replay script, never a TT lock-holder: ttserve.sh detaches that one itself) must not hold the chip release back for ever
+    if kill -0 "$CHILD" 2>/dev/null; then log "the running child (pid $CHILD) ignored TERM for 10 s: KILL (it is a client, not a server holder)"; kill -KILL "$CHILD" 2>/dev/null; fi
+  fi
   local c
-  for c in "$PFX-replay" "$PFX-compare" "$PFX-ref"; do docker inspect "$c" >/dev/null 2>&1 && { docker stop -t 30 "$c" >/dev/null 2>&1; docker rm "$c" >/dev/null 2>&1; }; done
+  for c in "$PFX-replay" "$PFX-compare" "$PFX-ref"; do docker inspect "$c" >/dev/null 2>&1 && { run_detached docker stop -t 30 "$c" >/dev/null 2>&1; run_detached docker rm "$c" >/dev/null 2>&1; }; done
   [ -z "$CUR_ID" ] || { record "$CUR_ID" "$CUR_CELL" "$CUR_ROLE" "$CUR_KIND" interrupted "$CUR_ATT" 143 "${CUR_OUT#"$SDIR"/}" "orchestrator stopped while the run was in flight"; CUR_ID=""; }
   server_sampler_stop
-  if [ "$SERVER_UP" = 1 ]; then echo "[p3c] cleanup: releasing the chip: stopping the TT server we started" >&2; server_stop interrupted; fi
-  if [ "$FAKE_OWNED" = 1 ]; then docker rm -f "$PFX-fake" >/dev/null 2>&1 || true; fi
+  if [ "$SERVER_UP" = 2 ]; then      # R3-7: a signal arrived while the detached `ttserve.sh stop bevdet` ran: it has ended now; stop a second time only when the container is still there
+    if [ "$(ctr_state "$SERVER_CTR")" = gone ]; then SERVER_UP=0; log "== CHIP RELEASED: the bevdet server is gone (the stop that was in progress when the signal arrived did it)"; else SERVER_UP=1; fi
+  fi
+  if [ "$SERVER_UP" = 1 ] || [ "$OWNER_RESTORED" = 0 ]; then NOTES_DONE=0; fi      # the cleanup is about to log something again (a stop that is tried once more): the notes must be the LAST lines
+  if [ "$SERVER_UP" = 1 ]; then log "cleanup: releasing the chip: stopping the TT server we started"; server_stop interrupted; fi
+  if [ "$FAKE_OWNED" = 1 ]; then run_detached docker rm -f "$PFX-fake" >/dev/null 2>&1 || true; fi
   restore_owner      # after the chip is released: restart the planner server (--restart-dp-server) and print the NOTE lines, also when we were interrupted
+  final_notes
 }
-trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+# R3-1 (BLOCKER of the third reading): when the console reader is gone (`matrix ... 2>&1 | tee con.log` and the tee dies, `| head`, a closed terminal pipe) the FIRST write to stderr killed this script with SIGPIPE; an EXIT trap
+# does not run on death by a signal, so the bevdet server was never stopped and the planner never restarted. SIGPIPE is ignored from here on (a failed write is only an error return; log() still reaches orchestrator.log).
+trap '' PIPE
 run_child() {   # LOGFILE CMD...   background + wait so a trapped signal acts at once; sets RC
   local lf="$1"; shift
-  "$@" >"$lf" 2>&1 </dev/null &
+  env --default-signal=PIPE "$@" >"$lf" 2>&1 </dev/null 3>&- &
   CHILD=$!
   wait "$CHILD"; RC=$?
   CHILD=""
@@ -492,18 +568,21 @@ server_start() {
   log "== CHIP WINDOW OPENS: ttserve.sh start bevdet --wait $SERVER_WAIT --attach-net ttaw"
   SERVER_UP=1     # from here on the cleanup stops it, also when this script is interrupted DURING the boot (ttserve.sh stop waits for a boot to settle)
   local t0 t1 rc w="$(date -u +%Y%m%dT%H%M%SZ)"; t0="$(now)"
-  "$TTSERVE" start bevdet --wait "$SERVER_WAIT" --attach-net ttaw >"$SDIR/server/ttserve_start.$w.log" 2>&1; rc=$?      # M7: one log per window, a resumed window does not overwrite the first boot
+  # M7: one log per window, a resumed window does not overwrite the first boot. run_child (a background child + wait): a TERM / INT acts AT ONCE (S1: as a foreground command the trap waited for the end of the boot, up to
+  # 1500 s); the cleanup then kills only this waiting `ttserve.sh start` (the lock-holder it spawned is detached and goes on) and `ttserve.sh stop bevdet` waits for the boot to settle and stops the server.
+  run_child "$SDIR/server/ttserve_start.$w.log" "$TTSERVE" start bevdet --wait "$SERVER_WAIT" --attach-net ttaw; rc=$RC
   t1="$(now)"
   echo "start rc=$rc boot_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f", b-a}') started_utc=$(date -u +%FT%TZ) log=ttserve_start.$w.log" >>"$SDIR/server/boot.txt"
-  "$TTSERVE" status bevdet >"$SDIR/server/ttserve_status_after_start.$w.txt" 2>&1
+  env --default-signal=PIPE "$TTSERVE" status bevdet </dev/null 3>&- >"$SDIR/server/ttserve_status_after_start.$w.txt" 2>&1
   [ "$rc" = 0 ] || { log "FAIL: ttserve.sh start exited $rc (see $SDIR/server/ttserve_start.$w.log)"; return 1; }
   log "server ready after $(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f", b-a}') s"
 }
 SERVER_CTR="tt-model-bevdet-p150-default"; SERVER_SAMPLER_PID=""
+[ -z "${TTAW_P3C_TTSERVE:-}" ] || SERVER_CTR="${TTAW_P3C_SERVER_CTR:-$SERVER_CTR}"      # TEST HOOK, same rule: a dummy container stands in for the bevdet server container (the gone-check of server_stop)
 server_sampler_start() {   # m1: the TT SERVER container is part of criterion d: its docker inspect (devices) and a host sample every 3 s of its pids against the compute apps nvidia-smi sees
   [ -z "$FAKE" ] || return 0
   docker inspect "$SERVER_CTR" -f '{"Devices": {{json .HostConfig.Devices}}, "DeviceRequests": {{json .HostConfig.DeviceRequests}}}' >"$SDIR/server/container_devices.json" 2>"$SDIR/server/container_devices.err" || rm -f "$SDIR/server/container_devices.json"
-  ( while :; do
+  ( while kill -0 "$$" 2>/dev/null; do      # S1-n18: ends with the matrix (a SIGKILL of it must not leave a sampler writing every 3 s for ever)
       apps="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>&1 | tr '\n' ';')"
       pids="$(docker top "$SERVER_CTR" -eo pid 2>/dev/null | tail -n +2 | tr -d ' ' | tr '\n' ' ')"
       echo "$(date +%s) apps: ${apps:-none} | container_pids: ${pids:-none}"
@@ -512,49 +591,155 @@ server_sampler_start() {   # m1: the TT SERVER container is part of criterion d:
   SERVER_SAMPLER_PID=$!
 }
 server_sampler_stop() { if [ -n "$SERVER_SAMPLER_PID" ]; then kill "$SERVER_SAMPLER_PID" 2>/dev/null; wait "$SERVER_SAMPLER_PID" 2>/dev/null; SERVER_SAMPLER_PID=""; fi; return 0; }
-server_stop() {   # [reason]
+ctr_state() {   # NAME -> running | exited | created | ... | gone (docker says there is no such container) | unknown (docker does not answer: treated as "may exist" by every caller)
+  local o; o="$(docker inspect -f '{{.State.Status}}' "$1" 2>&1)"
+  case "$o" in
+    *"No such object"*|*"No such container"*) echo gone ;;
+    ""|*[[:space:]]*|*Error*|*Cannot*) echo unknown ;;
+    *) echo "$o" ;;
+  esac
+}
+stop_log_clean() {   # LOG -> 0 when a failed `ttserve.sh stop` log shows NO check that says the chip may still be in use (R3-5, R3-10: a cosmetic failure is verified, not assumed): flock held, fuser, a holder still alive
+  ! grep -qE '^ +\[FAIL\] +(fuser|flock)|still alive after' "$1" 2>/dev/null
+}
+stop_log_fails() { { grep -E '\[FAIL\]|still alive after' "$1" 2>/dev/null || true; } | cut -c1-160 | paste -sd';' - ; }
+server_stop() {   # [reason]   rc 0 = the chip is released; rc != 0 and SERVER_UP stays 1 = the bevdet server container STILL EXISTS (the chip may be held): nothing may restart the planner (S1-B3)
   server_sampler_stop
   if [ -n "$FAKE" ] || [ "$USE_RUNNING" = 1 ] || [ "$SERVER_UP" != 1 ]; then return 0; fi
   docker logs --timestamps "$SERVER_CTR" >"$SDIR/server/container_bevdet.$(date -u +%Y%m%dT%H%M%SZ).log" 2>&1
-  "$TTSERVE" stop bevdet >"$SDIR/server/ttserve_stop.log" 2>&1; local rc=$?
-  SERVER_UP=0
+  SERVER_UP=2      # R3-7: "being stopped": a signal that arrives while the detached stop runs is handled after it returns, and the cleanup then must not stop the (already gone) server a second time
+  run_detached "$TTSERVE" stop bevdet >"$SDIR/server/ttserve_stop.log" 2>&1; local rc=$? st ok=0
   echo "stop rc=$rc reason=${1:-done} utc=$(date -u +%FT%TZ)" >>"$SDIR/server/boot.txt"
+  if [ "$rc" != 0 ]; then
+    # ttserve.sh stop also fails on a cosmetic post-stop check with the chip free: judge by the container AND by the checks that mean "the chip is in use" (R3-10). The chip is released when the container is CONFIRMED gone, or exists
+    # but is not running (created / exited / dead) and the stop log shows no fuser / flock FAIL and no holder that stayed alive; any other answer (running, or docker does not answer) keeps it marked up.
+    st="$(ctr_state "$SERVER_CTR")"
+    case "$st" in
+      gone) ok=1 ;;
+      created|exited|dead) stop_log_clean "$SDIR/server/ttserve_stop.log" && ok=1 ;;
+    esac
+    if [ "$ok" = 1 ]; then log "WARNING: ttserve.sh stop bevdet exited $rc but the container $SERVER_CTR is $st and no check says the chip is in use: the chip is released ($SDIR/server/ttserve_stop.log; failed lines: $(stop_log_fails "$SDIR/server/ttserve_stop.log"))"
+    else
+      SERVER_UP=1
+      log "FAIL: ttserve.sh stop bevdet exited $rc and the container $SERVER_CTR is '${st:0:80}' (failed lines: $(stop_log_fails "$SDIR/server/ttserve_stop.log")): THE CHIP MAY STILL BE HELD by the bevdet server ($SDIR/server/ttserve_stop.log); the planner server is NOT restarted; stop it with $TTSERVE_ABS stop bevdet"
+      echo "stop FAILED rc=$rc container='${st:0:80}' utc=$(date -u +%FT%TZ): chip may be held" >>"$SDIR/server/boot.txt"
+      return "$rc"
+    fi
+  fi
+  SERVER_UP=0
   log "== CHIP RELEASED: ttserve.sh stop exited $rc ($SDIR/server/ttserve_stop.log)"
-  return "$rc"
+  return 0
 }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }      # m5: only a RUNNING container is stopped, and only what this session stopped is restarted
 release_owner() {
   [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ] || return 0
   if [ "$STOP_VIZ" = 1 ]; then
-    if running ttaw-aw-viz; then
-      log "--stop-viz: docker stop -t 30 ttaw-aw-viz"; devi "stopped the owner's RViz container ttaw-aw-viz at $(date -u +%FT%TZ) on request (--stop-viz)"
-      echo "$(date -u +%FT%TZ) RViz container ttaw-aw-viz is being stopped by this session; it is NOT restarted by the script (start it as it was started before)" >>"$SDIR/owner_stopped.txt"
+    if running $VIZ_CTR; then
+      log "--stop-viz: docker stop -t 30 $VIZ_CTR"; devi "stopped the owner's RViz container $VIZ_CTR at $(date -u +%FT%TZ) on request (--stop-viz)"
+      # S1-F8: the container is `sleep infinity`; the planning simulator, the helpers and a host-side rviz_mouse watcher were started by docker exec / run_rviz_sim.sh and `docker start` would bring back only the sleep.
+      # What it was running is recorded BEFORE the stop (read-only docker and ps commands), so that the owner's stack can be started again as it was.
+      {
+        echo "$(date -u +%FT%TZ) RViz container $VIZ_CTR is being stopped by this session; it is NOT restarted by the script. Restart: scripts/autoware/run_rviz_sim.sh --backend tt (with the flags the owner used; they are not stored anywhere), NOT docker start (the container is 'sleep infinity')."
+        echo "== docker inspect (Config.Cmd, Env, Mounts, Networks, Devices)"
+        docker inspect $VIZ_CTR -f 'Cmd={{json .Config.Cmd}} Entrypoint={{json .Config.Entrypoint}}{{"\n"}}Env={{json .Config.Env}}{{"\n"}}Mounts={{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}{{"\n"}}Networks={{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}{{"\n"}}Devices={{json .HostConfig.Devices}} DeviceRequests={{json .HostConfig.DeviceRequests}}' 2>&1 | cut -c1-1500
+        echo "== docker top $VIZ_CTR"; docker top $VIZ_CTR -eo pid,args 2>&1 | cut -c1-400
+        echo "== host processes of the RViz helpers"; ps -eo pid,args | awk '/rviz_mouse|run_rviz_sim/ && !/awk/' | cut -c1-300
+      } >>"$SDIR/owner_stopped.txt" 2>&1
       VIZ_STOPPED=1      # set BEFORE the stop: an interrupt in the middle of it still gets its NOTE
-      docker stop -t 30 ttaw-aw-viz >/dev/null 2>&1
-    else log "--stop-viz: ttaw-aw-viz is not running: nothing to stop"; fi
+      run_detached docker stop -t 30 $VIZ_CTR >/dev/null 2>&1
+      if running $VIZ_CTR; then log "FAIL: $VIZ_CTR is still running after docker stop: nothing else is touched (the planner server is not stopped)"; VIZ_STOPPED=0; return 1; fi
+    else log "--stop-viz: $VIZ_CTR is not running: nothing to stop"; fi
   fi
   if [ "$STOP_DP" = 1 ]; then
-    if running tt-model-diffusion-planner-p150-default; then
+    if running "$PLANNER_CTR"; then
       log "--stop-dp-server: ttserve.sh stop diffusion-planner"; devi "stopped the Diffusion Planner server at $(date -u +%FT%TZ) on request (--stop-dp-server)"
       # written BEFORE the stop, so that a SIGKILL or an OOM kill of this script still leaves the exact command that gives the owner's server back
-      echo "$(date -u +%FT%TZ) the Diffusion Planner server is being stopped by this session (session $SESSION); to restart it: scripts/tt/ttserve.sh start diffusion-planner --wait 1500 --attach-net ttaw" >>"$SDIR/owner_stopped.txt"
+      note_owner "the Diffusion Planner server is being stopped by this session (session $SESSION); to restart it: $PLANNER_START"
       DP_STOPPED=1       # set BEFORE the stop: an interrupt in the middle of it still gets its restart / NOTE
-      if ! "$TTSERVE" stop diffusion-planner >"$SDIR/server/ttserve_stop_diffusion_planner.log" 2>&1; then
-        log "FAIL: could not stop the planner server"
-        running tt-model-diffusion-planner-p150-default && DP_STOPPED=0
-        return 1
+      if ! run_detached "$TTSERVE" stop diffusion-planner >"$SDIR/server/ttserve_stop_diffusion_planner.log" 2>&1; then
+        # R3-5: judged like the bevdet stop (server_stop): ttserve.sh stop also fails on a cosmetic post-stop check with the chip free. The window goes on only when the container is gone / not running AND the stop log shows no
+        # check that says the chip is in use (fuser, flock, a holder that stayed alive); a planner that is still running was not stopped (nothing to restart), anything else is restarted by the exit path.
+        local pst; pst="$(ctr_state "$PLANNER_CTR")"
+        case "$pst" in
+          gone|created|exited|dead)
+            if stop_log_clean "$SDIR/server/ttserve_stop_diffusion_planner.log"; then
+              log "WARNING: ttserve.sh stop diffusion-planner exited non-zero but the planner container is $pst and no check says the chip is in use (failed lines: $(stop_log_fails "$SDIR/server/ttserve_stop_diffusion_planner.log")): the window goes on"
+              devi "ttserve.sh stop diffusion-planner exited non-zero (post-stop check) with the container $pst and no fuser / flock failure: the window went on at $(date -u +%FT%TZ)"
+            else
+              log "FAIL: could not stop the planner server cleanly: the container is $pst but the stop log says the chip may be in use ($(stop_log_fails "$SDIR/server/ttserve_stop_diffusion_planner.log")): the window is NOT opened; the planner is restarted"
+              return 1
+            fi ;;
+          *)
+            log "FAIL: could not stop the planner server (its container is '$pst')"
+            [ "$pst" != running ] || DP_STOPPED=0
+            return 1 ;;
+        esac
       fi
-    else log "--stop-dp-server: the planner server container is not running: nothing is stopped and nothing will be restarted by this session"; fi
+    else
+      # S1-B2: a planner that is not running was stopped by someone else; this session cannot know why and does NOT start it: say so loudly, in the log, the deviations and owner_stopped.txt
+      log "WARNING: --stop-dp-server: the planner server container is NOT running at the start of the window (stopped by hand?): nothing is stopped and this session will NOT start it afterwards (--restart-dp-server only restarts what it stopped)"
+      PLANNER_DOWN_AT_START=1
+      devi "WARNING --stop-dp-server: the planner server container was not running at the start of the window: it is not restarted by this session"
+      note_owner "WARNING: the planner server was already down when the window opened; it is NOT restarted by this session: $PLANNER_START"
+    fi
   fi
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------------------- preflight
+HOLDER_RE='^tt-model-'
+[ -z "${TTAW_P3C_TTSERVE:-}" ] || HOLDER_RE="^(${PLANNER_CTR}|${SERVER_CTR})\$|${TTAW_P3C_HOLDER_RE:-^\$}"      # TEST HOOK: with a fake ttserve.sh only the dummy planner / server containers (and an optional dummy pattern) count as TT holders, never the owner's real ones
+other_chip_holders() {   # R3-2 / R3-4: the running containers that hold or may hold the chip and that this session may NOT stop: every tt-model-* container (the planner server is excluded only when --stop-dp-server says it is this session's to stop),
+  local n d out="" dev     # and any other container that maps a /dev/tenstorrent* device. A second holder is not "the planner": the window would stop the owner's planner for nothing and the bevdet start would be refused.
+  while read -r n; do
+    [ -n "$n" ] || continue
+    { [ "$STOP_DP" = 1 ] && [ "$n" = "$PLANNER_CTR" ]; } && continue
+    [[ "$n" =~ $HOLDER_RE ]] && out="$out $n"
+  done < <(docker ps --format '{{.Names}}' 2>/dev/null)
+  local ids; ids="$(docker ps -q 2>/dev/null | paste -sd' ' -)"
+  if [ -n "$ids" ]; then
+    while read -r n d; do
+      n="${n#/}"; [ -n "$n" ] || continue
+      case "$d" in *tenstorrent*) ;; *) continue ;; esac
+      { [ "$STOP_DP" = 1 ] && [ "$n" = "$PLANNER_CTR" ]; } && continue
+      { [ -n "${TTAW_P3C_TTSERVE:-}" ] && [[ "$n" == tt-model-* ]]; } && continue      # (test hook: the owner's real containers are never judged by a rehearsal)
+      case " $out " in *" $n "*) ;; *) out="$out $n" ;; esac
+    done < <(docker inspect -f '{{.Name}} {{range .HostConfig.Devices}}{{.PathOnHost}}={{.PathInContainer}} {{end}}' $ids 2>/dev/null)
+  fi
+  echo "${out# }"
+}
+chip_gate() {   # 0 = the chip is free to take, 1 = refused (logged): BEFORE anything of the owner's is touched
+  local sst other; sst="$(ctr_state "$SERVER_CTR")"
+  if [ "$sst" != gone ]; then
+    log "GATE: a bevdet server container $SERVER_CTR exists (state $sst): it is not this session's and it is not touched; the window is NOT opened and the owner's stacks are untouched. Stop it yourself ($TTSERVE_ABS stop bevdet) or use --use-running-server"
+    return 1
+  fi
+  other="$(other_chip_holders)"
+  if [ -n "$other" ]; then
+    log "GATE: another container holds or may hold the chip: $other: the window is NOT opened and the owner's stacks are untouched (the planner server is the only holder --stop-dp-server stops)"
+    return 1
+  fi
+  return 0
+}
+replay_blockers() {   # S1-F4: what makes replay_bevdet.sh REFUSE (exit 3, which the matrix would record as an infrastructure failure after the planner is stopped and the server booted): any RUNNING container with 'replay' in its name,
+  local st nm out=""      # any other running ttaw-aw-* container (R3-9), and any container (running or not) of this session's prefix (a stale $PFX-replay of a killed run)
+  while read -r st nm; do
+    [ -n "$nm" ] || continue
+    case "$nm" in
+      "$PFX"-*) out="$out $nm($st)" ;;
+      *replay*) [ "$st" != running ] || out="$out $nm($st)" ;;
+      ttaw-aw-*)      # R3-9: replay_bevdet.sh also refuses while ANY other ttaw-aw-* stack runs (unless TTAW_SIM_ALLOW_OTHER_STACKS=1, which --allow-other-stacks sets); the RViz container is no obstacle when --stop-viz stops it first
+        [ "$st" = running ] && [ "$ALLOW_OTHER" = 0 ] && ! { [ "$STOP_VIZ" = 1 ] && [ "$nm" = "$VIZ_CTR" ]; } && out="$out $nm($st)" ;;
+    esac
+  done < <(docker ps -a --format '{{.State}} {{.Names}}' 2>/dev/null)
+  echo "${out# }"
+}
+HF_WEIGHTS="${HF_HOME:-$HOME/.cache/huggingface}/hub/models--AutowareFoundation--tensorrt_bevdet/snapshots/391466349a1b39c93b9865364a8088110ca8d97b/bevdet_one_lt_d.onnx"      # the weights `tt-model serve` loads (manifest: repo AutowareFoundation/tensorrt_bevdet, that revision, allow_patterns bevdet_one_lt_d.onnx)
 PF_FAIL=0
 pf() { echo "$2 $1: $3" | tee -a "$SDIR/preflight.txt" >&2; [ "$2" != FAIL ] || PF_FAIL=1; }
 pins_line() { echo "$1" >>"$SDIR/pins.txt"; }
 preflight() {
   : >"$SDIR/preflight.txt"; : >"$SDIR/pins.txt"
-  local c seq role d got want dv
+  local c seq role d got want dv gdb
   dv="$(docker --version 2>&1)"; case "$dv" in *[Pp]odman*) pf docker FAIL "the podman shim: source scripts/env.sh" ;; *) pf docker PASS "$dv" ;; esac
   got="$(docker image inspect "$AW_IMAGE" -f '{{.Id}}' 2>/dev/null)"; pins_line "autoware image id: ${got:-missing}"
   [ "$got" = "$PIN_AW_IMAGE_ID" ] && pf image_autoware PASS "$got" || pf image_autoware FAIL "image id ${got:-missing}, pinned $PIN_AW_IMAGE_ID"
@@ -580,9 +765,11 @@ preflight() {
     for role in $BASELINE_ROLES; do
       d="$(baseline_dir "$c" "$role")"; want="${PIN_BASELINE[$seq:$role]}"
       got="$(sha256sum "$d/bboxes.jsonl" 2>/dev/null | cut -d' ' -f1)"; pins_line "baseline $c $role bboxes.jsonl sha256: ${got:-missing}  ($d)"
+      gdb="$(sha256sum "$d/replay_bag/replay_bag_0.db3" 2>/dev/null | cut -d' ' -f1)"; pins_line "baseline $c $role replay_bag_0.db3 sha256: ${gdb:-missing}"      # S2-F10: the gated numbers are read from the db3, not from bboxes.jsonl
       if [ -z "$got" ]; then pf "baseline_${c}_$role" FAIL "no bboxes.jsonl in $d"
-      elif [ "$got" = "$want" ] && [ -f "$d/replay_bag/metadata.yaml" ] && [ -f "$d/replay_meta.json" ]; then pf "baseline_${c}_$role" PASS "$d (bboxes.jsonl sha256 ${got:0:16}...)"
-      else pf "baseline_${c}_$role" FAIL "$d: bboxes.jsonl sha256 $got, pinned $want (or replay_bag / replay_meta.json missing)"; fi
+      elif [ "${#PIN_BASELINE_DB3[@]}" = 0 ]; then pf "baseline_${c}_$role" FAIL "phase3c_pins.sh has no PIN_BASELINE_DB3 (regenerate: phase3c_matrix.sh --print-pins > scripts/autoware/phase3c_pins.sh)"
+      elif [ "$got" = "$want" ] && [ -n "$gdb" ] && [ "$gdb" = "${PIN_BASELINE_DB3[$seq:$role]:-}" ] && [ -f "$d/replay_bag/metadata.yaml" ] && [ -f "$d/replay_meta.json" ]; then pf "baseline_${c}_$role" PASS "$d (bboxes.jsonl sha256 ${got:0:16}..., replay_bag_0.db3 ${gdb:0:16}...)"
+      else pf "baseline_${c}_$role" FAIL "$d: bboxes.jsonl sha256 $got, pinned $want; replay_bag_0.db3 sha256 ${gdb:-missing}, pinned ${PIN_BASELINE_DB3[$seq:$role]:-none} (or replay_bag / replay_meta.json missing)"; fi
     done
   done
   # the criteria files are COMMITTED: a real window is refused while they are not
@@ -616,8 +803,29 @@ preflight() {
   local l; l="$(cut -d' ' -f1 /proc/loadavg)"; python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' "$l" "$LOAD_LIMIT" && pf load PASS "1-minute load average $l <= $LOAD_LIMIT" || pf load "$([ "$ACCEPT_LOAD" = 1 ] && echo WARN || echo FAIL)" "1-minute load average $l above $LOAD_LIMIT"
   local free; free="$(df -BG --output=avail "$TTAW_HOME" | tail -1 | tr -dc 0-9)"; [ "${free:-0}" -ge "$MIN_DISK_GB" ] && pf disk PASS "${free} GB free" || pf disk FAIL "${free:-?} GB free, need $MIN_DISK_GB"
   local stacks; stacks="$(docker ps --format '{{.Names}}' | { grep -E '^ttaw-aw-' || true; } | paste -sd' ' -)"
-  if [ -z "$stacks" ]; then pf other_stacks PASS none; elif [ "$ALLOW_OTHER" = 1 ] || [ "$STOP_VIZ" = 1 ]; then pf other_stacks WARN "running: $stacks (allowed: recorded as a deviation)"; else pf other_stacks FAIL "running: $stacks (the host CPU is shared; --allow-other-stacks or --stop-viz)"; fi
-  docker network inspect ttaw >/dev/null 2>&1 && pf network_ttaw PASS "docker network ttaw exists" || pf network_ttaw WARN "docker network ttaw does not exist yet (run.sh creates it; ttserve.sh start refuses without it)"
+  local other_st=""; for c in $stacks; do [ "$STOP_VIZ" = 1 ] && [ "$c" = "$VIZ_CTR" ] || other_st="$other_st $c"; done
+  if [ -z "$stacks" ]; then pf other_stacks PASS none
+  elif [ "$ALLOW_OTHER" = 1 ]; then pf other_stacks WARN "running: $stacks (allowed: recorded as a deviation)"
+  elif [ "$STOP_VIZ" = 1 ] && [ -z "$other_st" ]; then pf other_stacks WARN "running: $stacks (--stop-viz stops it first)"
+  elif [ "$STOP_VIZ" = 1 ]; then pf other_stacks FAIL "running:$other_st besides the RViz container that --stop-viz stops: replay_bevdet.sh refuses every run while another ttaw-aw-* stack runs (stop it, or --allow-other-stacks: the host CPU is shared and the rate figures are then not a benchmark)"
+  else pf other_stacks FAIL "running: $stacks (the host CPU is shared; --allow-other-stacks or --stop-viz)"; fi
+  if docker network inspect ttaw >/dev/null 2>&1; then pf network_ttaw PASS "docker network ttaw exists"
+  elif [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ]; then pf network_ttaw FAIL "docker network ttaw does not exist: ttserve.sh start --attach-net ttaw refuses without it (after the planner is stopped); scripts/autoware/run.sh creates it"
+  else pf network_ttaw WARN "docker network ttaw does not exist yet (run.sh creates it; the rehearsal creates it)"; fi
+  if true; then      # S1-F4 (also for a bare `preflight` and for a rehearsal: replay_bevdet.sh refuses in both)
+    local blk; blk="$(replay_blockers)"
+    [ -z "$blk" ] && pf replay_clear PASS "no replay container is running and no container of the prefix $PFX- exists" || pf replay_clear FAIL "replay_bevdet.sh would REFUSE every run (exit 3): $blk -- let the other lane finish / remove the stale container, or use --name-prefix"
+  fi
+  if [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ]; then
+    # S1-F5: `tt-model serve` downloads the weights (about 305 MB) on first use, INSIDE the window with the chip lock held and the planner stopped
+    if [ -f "$HF_WEIGHTS" ] && [ "$(basename "$(readlink -f "$HF_WEIGHTS")")" = "$PIN_ONNX_SHA" ]; then pf weights_cached PASS "$HF_WEIGHTS (the cache blob is named by its sha256: the pinned ONNX of the TensorRT baselines)"
+    elif [ -f "$HF_WEIGHTS" ]; then pf weights_cached FAIL "$HF_WEIGHTS is cached but its blob is $(basename "$(readlink -f "$HF_WEIGHTS")"), not the pinned ONNX $PIN_ONNX_SHA: the TT and the TensorRT runs would not share their weights"
+    else pf weights_cached FAIL "the bevdet weights are not in the Hugging Face cache ($HF_WEIGHTS): the server start would download them inside the window. Prefetch (chip-free): $TTAW_HOME/venv/tt-model/bin/python -I -c \"from huggingface_hub import snapshot_download as s; print(s('AutowareFoundation/tensorrt_bevdet', revision='391466349a1b39c93b9865364a8088110ca8d97b', allow_patterns=['bevdet_one_lt_d.onnx']))\""; fi
+    if [ "$STOP_DP" = 1 ]; then
+      if running "$PLANNER_CTR"; then pf planner_server PASS "the planner server $PLANNER_CTR is running: --stop-dp-server stops it$([ "$RESTART_DP" = 1 ] && echo " and --restart-dp-server restarts it")"
+      else pf planner_server WARN "the planner server $PLANNER_CTR is NOT running (stopped by hand?): nothing will be stopped and it will NOT be restarted by this session"; fi
+    fi
+  fi
   local cf="$TTAW_HOME/tmp/p3c/contract_frames" first="${CELLS%% *}"
   [ -f "$cf/$(basename "$(bag_of "$first")")/npy/frames.json" ] && [ -f "$cf/$(basename "$(bag_of "$first")")/jpeg95/frames.json" ] && pf contract_frames PASS "request material of $first is cached" || pf contract_frames WARN "request material of $first is not cached: step 2 exports it (before the chip window), else the contract check exports it with the chip held"
   (cd /tmp && python3 "$SD/compare_detections.py" --selftest --no-ros >"$SDIR/console/selftest_compare.txt" 2>&1 && python3 -I "$SD/phase3c_report.py" --selftest >"$SDIR/console/selftest_report.txt" 2>&1 \
@@ -631,14 +839,19 @@ preflight() {
     for h in "$ch" "$lh"; do [ -n "$h" ] && grep -qF -- "$h" "$REPO_ROOT/$f" 2>/dev/null || dmiss="$dmiss $f:${h:-none}"; done
   done
   [ -z "$dmiss" ] && pf doc_hashes PASS "CRIT $ch and FROZEN LOGIC $lh are recorded in bevdet-criteria.md and bevdet-backend.md" || pf doc_hashes FAIL "the pre-registered hash prefixes of the report are not written in:$dmiss"
-  if [ -z "$FAKE" ] && has_cmd replay; then
+  if [ -z "$FAKE" ] && { has_cmd replay || has_cmd preflight; }; then      # R3-11: a bare `preflight` runs it too (it is read-only)
     if [ "$USE_RUNNING" = 1 ]; then pf chip SKIP "--use-running-server: the running server is used and never stopped"
     else
-      local holders; holders="$(docker ps --format '{{.Names}}' | { grep -E '^tt-model-' || true; } | paste -sd' ' -)"
-      if [ -n "$holders" ] && [ "$STOP_DP" = 0 ]; then pf chip FAIL "a tt-model container holds the chip: $holders (stop it with scripts/tt/ttserve.sh stop <model>, or pass --stop-dp-server for the planner server)"
+      # R3-4: a holder that is not the planner this session stops (a leftover bevdet server, another lane's server, any other tt-model-* or a container with the device mapped) is NOT explained away as "the planner"
+      local holders="" other; other="$(other_chip_holders)"
+      [ "$STOP_DP" = 1 ] && running "$PLANNER_CTR" && holders="$PLANNER_CTR"
+      if [ -n "$other" ]; then pf chip FAIL "a container other than the planner server holds or may hold the chip: $other (stop it with $TTSERVE_ABS stop <model>$([ "$STOP_DP" = 0 ] && echo ", or pass --stop-dp-server for the planner server")); the window would be refused before anything is stopped"
       else
-        "$TTSERVE" preflight bevdet >"$SDIR/server/ttserve_preflight.txt" 2>&1; local rc=$?
-        if [ "$rc" = 0 ] || [ -n "$holders" ]; then pf chip PASS "ttserve.sh preflight bevdet rc=$rc (read-only; $([ -n "$holders" ] && echo "the planner server is stopped by --stop-dp-server first, so its refusal is expected"))"; else pf chip FAIL "ttserve.sh preflight bevdet rc=$rc: $(tail -n 3 "$SDIR/server/ttserve_preflight.txt" | tr '\n' ' ' | cut -c1-240)"; fi
+        env --default-signal=PIPE "$TTSERVE" preflight bevdet </dev/null 3>&- >"$SDIR/server/ttserve_preflight.txt" 2>&1; local rc=$?
+        # S1-m11: while the planner runs, ttserve's refusal is EXPECTED but only for the checks the planner causes (a container holds the chip, the device is in use, the port is taken); any other [FAIL] (kernel module, hugepages, docker, device node, network) is a real problem
+        local unexpected; unexpected="$(awk '/^  \[FAIL\]/ { print $2 }' "$SDIR/server/ttserve_preflight.txt" | { grep -vxE 'containers|fuser|port' || true; } | paste -sd' ' -)"
+        if [ "$rc" = 0 ] || { [ -n "$holders" ] && [ -z "$unexpected" ] && grep -q '^  \[FAIL\]' "$SDIR/server/ttserve_preflight.txt"; }; then pf chip PASS "ttserve.sh preflight bevdet rc=$rc (read-only; $([ -n "$holders" ] && echo "the planner server is stopped by --stop-dp-server first, so its refusal (containers, fuser, port) is expected" || echo "no other holder"))"
+        else pf chip FAIL "ttserve.sh preflight bevdet rc=$rc, failing checks that the planner does not explain: ${unexpected:-none (no [FAIL] line)}: $(tail -n 3 "$SDIR/server/ttserve_preflight.txt" | tr '\n' ' ' | cut -c1-240)"; fi
       fi
     fi
   elif [ -n "$FAKE" ]; then pf chip SKIP "--fake-server: the chip is not touched"; fi
@@ -669,28 +882,33 @@ export_frames_prep() {   # the contract check's request material, exported BEFOR
     /ttaw_scripts/ref_bevdet_cpu.py --bag /ttaw_in --out /ttaw_out --transport "$transport" --export-frames ${max:+--max-frames "$max"} >"$SDIR/console/export_${name}_$(basename "$bag").txt" 2>&1
 }
 stage_ref() {
-  local c spec name script transport rc=0 id out
+  local c spec name script transport rc=0 id out att
   for c in $CELLS; do
     for spec in "ref:ref_bevdet_cpu.py:lossless" "ref_j95:ref_bevdet_cpu.py:jpeg:95" "bf16:ref_bevdet_bf16.py:lossless" "bf16_j95:ref_bevdet_bf16.py:jpeg:95"; do
       name="${spec%%:*}"; script="${spec#*:}"; transport="${script#*:}"; script="${script%%:*}"
       id="${c}.$name"
       if skip_item "$id"; then log "skip $id (has a result)"; continue; fi
-      out="$(out_for "$id" "$SDIR/ref/$c/$name")"
       HAS_RUNS=1
-      [ ! -e "$out" ] || mv "$out" "$out.old.$(date -u +%s)"
-      mkdir -p "$out"
-      log "RUN $id: $script --transport $transport in the TT image (no device)"
-      run_child "$SDIR/console/$id.txt" docker run --rm --name "$PFX-ref" --user 0:0 --entrypoint python3 -e PYTHONPATH=/opt/tt-metal -e OMP_NUM_THREADS="$REF_THREADS" -e TTAW_IMAGE_TAG="$TT_IMAGE" \
-        -v "$SD:/ttaw_scripts:ro" -v "$(bag_of "$c"):/ttaw_in:ro" -v "$AUTOWARE_DATA/ml_models/tensorrt_bevdet:/ttaw_models:ro" -v "$out:/ttaw_out" "$TT_IMAGE" \
-        "/ttaw_scripts/$script" --bag /ttaw_in --out /ttaw_out --transport "$transport" --threads "$REF_THREADS" --label "$name"
-      if [ "$RC" = 0 ] && [ -f "$out/detections_run.json" ]; then record "$id" "$c" "$name" ref ok 1 0 "${out#"$SDIR"/}" "ok"; else record "$id" "$c" "$name" ref infra_failed 1 "$RC" "${out#"$SDIR"/}" "exit code $RC"; fi
+      for att in 1 2; do      # S1-F7: a failed reference is retried once (the window must not open without its floors)
+        out="$(out_for "$id" "$SDIR/ref/$c/$name")"
+        [ ! -e "$out" ] || mv "$out" "$out.old.$(date -u +%s)"
+        mkdir -p "$out"
+        log "RUN $id (attempt $att): $script --transport $transport in the TT image (no device)"
+        run_child "$SDIR/console/$id.attempt$att.txt" docker run --rm --name "$PFX-ref" --user 0:0 --entrypoint python3 -e PYTHONPATH=/opt/tt-metal -e OMP_NUM_THREADS="$REF_THREADS" -e TTAW_IMAGE_TAG="$TT_IMAGE" \
+          -v "$SD:/ttaw_scripts:ro" -v "$(bag_of "$c"):/ttaw_in:ro" -v "$AUTOWARE_DATA/ml_models/tensorrt_bevdet:/ttaw_models:ro" -v "$out:/ttaw_out" "$TT_IMAGE" \
+          "/ttaw_scripts/$script" --bag /ttaw_in --out /ttaw_out --transport "$transport" --threads "$REF_THREADS" --label "$name"
+        if [ "$RC" = 0 ] && [ -f "$out/detections_run.json" ]; then record "$id" "$c" "$name" ref ok "$att" 0 "${out#"$SDIR"/}" "ok"; break; fi
+        record "$id" "$c" "$name" ref infra_failed "$att" "$RC" "${out#"$SDIR"/}" "exit code $RC"
+        [ "$STOPPING" = 0 ] || return 130
+      done
       [ "$STOPPING" = 0 ] || return 130
+      have_result "$id" || { log "STOP: the CPU reference $id could not be produced (two attempts, console/$id.attempt*.txt): the chip window is NOT opened without its floors"; return 6; }
     done
   done
   local first="${CELLS%% *}" second=""; for c in $CELLS; do [ "$c" = "$first" ] || { second="$c"; break; }; done
-  export_frames_prep "$(bag_of "$first")" npy lossless
-  export_frames_prep "$(bag_of "$first")" jpeg95 jpeg:95
-  [ -z "$second" ] || export_frames_prep "$(bag_of "$second")" npy_first lossless 1
+  export_frames_prep "$(bag_of "$first")" npy lossless || { log "STOP: the contract check's request material (npy of $first) could not be exported (console/export_*.txt)"; return 6; }
+  export_frames_prep "$(bag_of "$first")" jpeg95 jpeg:95 || { log "STOP: the contract check's request material (jpeg95 of $first) could not be exported"; return 6; }
+  [ -z "$second" ] || export_frames_prep "$(bag_of "$second")" npy_first lossless 1 || { log "STOP: the contract check's request material (npy_first of $second) could not be exported"; return 6; }
   return 0
 }
 make_param() {   # OUT FORMAT TIMEOUT_MS   (jpeg q95 or npy; node threshold 0.1; the server URL; the node's own unique stream id)
@@ -701,7 +919,15 @@ make_param() {   # OUT FORMAT TIMEOUT_MS   (jpeg q95 or npy; node threshold 0.1;
 }
 trt_dir() { echo "$SDIR/baselines/$1/b32"; }
 stage_tt() {
-  local c k pass rc=0
+  local c k pass rc=0 todo=0 blk
+  # S1-F7: nothing left to run (a resumed session whose four TT runs of every cell have a result): NO window, the owner's stacks are not touched, the planner is not stopped for nothing
+  for c in $CELLS; do for pass in lossless jpeg; do for k in 1 2; do skip_item "${c}.tt_${pass}_$k" || todo=1; done; done; done
+  if [ "$todo" = 0 ]; then log "every TT run of every cell already has a result: no chip window is opened (--rerun ID asks for an extra attempt)"; return 0; fi
+  # S1-F4: replay_bevdet.sh refuses while any replay container runs: find out BEFORE the owner's stacks are stopped and the server booted
+  blk="$(replay_blockers)"
+  if [ -n "$blk" ]; then log "GATE: replay_bevdet.sh would refuse every run (exit 3) because of: $blk: the window is NOT opened and the owner's stacks are untouched"; return 4; fi
+  # R3-2 / R3-4: a bevdet server container that already exists, or any other container that holds the chip, refuses the window BEFORE the owner's planner is stopped (and the existing server is never stopped by this session)
+  if [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ]; then chip_gate || return 4; fi
   load_gate "before the window opens" || { log "the host is too loaded to open the window (the chip is not taken while the host cannot serve it): --load-wait S, or --accept-load"; return 4; }      # BEFORE the chip is taken
   local windows=0; [ ! -f "$SDIR/server/boot.txt" ] || windows="$(grep -c '^start rc=' "$SDIR/server/boot.txt")"
   [ "$windows" = 0 ] || devn "a chip window number $((windows + 1)) in this session (resumed): the contract check is repeated on a fresh server, the cold boot and the first requests are measured again, the JPEG deadline of the first decision is kept"
@@ -716,7 +942,8 @@ stage_tt() {
   else cc_args+=(--url "$HOST_URL" --kind "$CONTRACT_KIND"); fi
   log "contract check: bevdet_contract_check.sh ${cc_args[*]}"
   rm -f "$SDIR/contract/contract.json"      # M7: a failed check must not leave the PASS of an earlier window for the report to read (criterion k)
-  run_child "$SDIR/console/contract.txt" "$SD/bevdet_contract_check.sh" "${cc_args[@]}"
+  # S1-F6: under `timeout`, which signals the whole process group: an interrupt (or the bound) also reaches the python grandchild, it does not survive as a stray client of port 20000 after the server is stopped
+  run_child "$SDIR/console/contract.txt" timeout -s TERM 1200 "$SD/bevdet_contract_check.sh" "${cc_args[@]}"
   if [ "$RC" != 0 ]; then log "FAIL: the contract check failed (exit $RC, $SDIR/contract/): the chip window is stopped"; devi "the contract check failed (exit $RC): the window was stopped before any TT replay"; server_stop contract_failed; return 7; fi
   [ ! -f "$SDIR/contract/check/contract.json" ] || cp "$SDIR/contract/check/contract.json" "$SDIR/contract/contract.json"
   # the JPEG deadline is decided HERE, from the contract check alone (a number that exists before any replay): the rule of docs/phase3/bevdet-design.md 5.3 (a). ONE decision per session (M7): the first one is kept
@@ -741,7 +968,10 @@ print("" if p is None else p)' "$SDIR/contract/contract.json")"
     else log "deadline rule: the contract check recorded no idle round trip p99: $JPEG_TIMEOUT ms stays"; devi "the contract check recorded no idle round trip p99: the deadline rule could not be applied, $JPEG_TIMEOUT ms kept"; fi
   fi
   settings_json
-  if [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ]; then "$TTSERVE" smoke bevdet -n 1 >"$SDIR/server/ttserve_smoke.log" 2>&1 || log "WARNING: ttserve.sh smoke bevdet -n 1 exited $? (warm-up only; see server/ttserve_smoke.log)"; fi
+  if [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ]; then
+    run_child "$SDIR/server/ttserve_smoke.log" timeout -s TERM 300 "$TTSERVE" smoke bevdet -n 1
+    [ "$RC" = 0 ] || log "WARNING: ttserve.sh smoke bevdet -n 1 exited $RC (warm-up only; see server/ttserve_smoke.log)"
+  fi
   # --- the cells: gated, p019 then p090; per cell lossless 1, 2, then JPEG 1, 2 ---
   for c in $CELLS; do
     for pass in lossless jpeg; do
@@ -756,7 +986,7 @@ print("" if p is None else p)' "$SDIR/contract/contract.json")"
       done
     done
   done
-  server_stop done
+  server_stop done || { log "FAIL: the bevdet server could not be stopped (the chip may still be held): exit 8"; return 8; }
   return 0
 }
 compare_cell() {
@@ -797,7 +1027,7 @@ stage_report() {
 
 # ---------------------------------------------------------------------------------------------------------------------------------------- main
 EXITC=0
-if has_cmd preflight && [ "$NO_PREFLIGHT" = 0 ]; then preflight || { log "preflight FAILED (see $SDIR/preflight.txt)"; exit 5; }; fi
+if { has_cmd preflight || has_cmd replay; } && [ "$NO_PREFLIGHT" = 0 ]; then preflight || { log "preflight FAILED (see $SDIR/preflight.txt)"; exit 5; }; fi
 settings_json
 missing_items() {   # m7: the planned items (6 baselines, 4 references unless --no-ref, 4 TT runs per cell) that have no completed attempt
   local ids=() c role
@@ -814,6 +1044,11 @@ if has_cmd replay; then
   stage_adopt || { EXITC=$?; }
   if [ "$EXITC" = 0 ] && [ "$DO_REF" = 1 ]; then stage_ref || { EXITC=$?; }; fi
   if [ "$EXITC" = 0 ]; then stage_tt || { EXITC=$?; }; fi
+  if [ "$SERVER_UP" = 1 ]; then      # S1-B3: a failed stop is tried once more; only a server that is really gone lets the planner restart
+    if server_stop "second try at the end of the stage"; then
+      if [ "$EXITC" = 8 ]; then EXITC=0; log "the second try of ttserve.sh stop bevdet released the chip: exit 8 (the first stop failed) is withdrawn; the planner server is restarted below"; devi "ttserve.sh stop bevdet failed once and succeeded at the second try (the chip was released, nothing else was lost)"; fi      # R3-6
+    else EXITC=8; fi
+  fi
   restore_owner      # the planner server back (--restart-dp-server) and the NOTE lines; cleanup() calls it too, so an interrupt gets the same
   if [ "$EXITC" = 0 ]; then
     miss="$(missing_items)"
@@ -822,5 +1057,7 @@ if has_cmd replay; then
 fi
 if has_cmd report; then stage_report || true; fi
 [ "$EXITC" = 0 ] && finalize_manifest >/dev/null
+[ "$PLANNER_FAILED" = 1 ] && [ "$EXITC" = 0 ] && EXITC=9      # R3-3: a wrapper reading the exit code must not see success while the owner's planner is down
+final_notes
 log "done (exit $EXITC); session $SDIR"
 exit "$EXITC"

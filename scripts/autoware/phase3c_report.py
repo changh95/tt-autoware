@@ -6,6 +6,14 @@ PRE-REGISTRATION (written BEFORE any TT BEVDet output exists; these criteria are
 per module, each module GPU-free"). The full text, the reasons and the list of what had been seen are in docs/phase3/bevdet-criteria.md and the last section of
 docs/phase3/bevdet-backend.md ("Pre-registration"); this header is the short form.
 
+  REVISION 3: 2026-11-22, task FIX (the corrections after the SECOND reading: three independent readers, S1 chip-window orchestration, S2 report logic, G GPU regression of the TensorRT path; the list finding by finding
+  is in docs/phase3/bevdet-criteria.md section 15). Still before any TT output; NO threshold, floor, margin or CRIT number changed (the CRIT block hash is the same as at revision 2). What changed INSIDE the frozen
+  logic block, each a plain bug and none of them makes a criterion easier: (F2) when the in-session bf16 proxy run is missing, a FAIL against the FROZEN floor stays a FAIL (it was INCOMPLETE; a PASS is still not claimed:
+  INCOMPLETE); (F4) criterion d is INCOMPLETE, not PASS, when the replay container's pids were never seen in the host samples (the comparison was vacuous); (F6) a NaN in the in-session floor is a drift and a NaN in a B32
+  repeat pair makes c0 UNDETERMINED (min() and `>` ignored it); (F7) the "only c10" headline is used only when every other criterion is PASS; (F15) worst() maps a status outside the order to INCOMPLETE, and a4 FAILS below
+  the absolute 1.9 Hz even when B32's rate is unknown; (F12, display only) thresholds and values are printed to 6 decimals. Outside the blocks: the report adds a runtime digest of the criteria in force (CRIT, the frozen
+  constants and the source of the frozen functions as bound at run time) that catches a redefinition after the END marker, an INTEGRITY note in the headline and the unexplained list (changed hash or digest, dirty
+  criteria files, a contract check that was not the chip's in a session not marked as a rehearsal), and criterion k in the unexplained list. Old values: REVISION 2 CRIT 8c170a94b1d7d8b1, FROZEN LOGIC af3bae518a6a8e65.
   REVISION 2: 2026-11-22, task FM (the corrections after the independent review, docs/phase3/bevdet-criteria-critique.md; the list finding by finding is in docs/phase3/bevdet-criteria.md section 14). Revision 1
   was never committed or run against anything but the synthetic data, so the revision count is bookkeeping; the old values are kept here: REVISION 1 CRIT 138e40dcafc0e768, FROZEN LOGIC 8e983fb018d9f971.
   What changed in the two hashed blocks (all before any TT output; none of it makes a criterion easier): (M1) the floors are FROZEN NUMBERS (FROZEN_FLOORS, from the TT-blind proxy runs at 8 threads) and the
@@ -63,9 +71,10 @@ import re
 import subprocess
 import sys
 
-REVISIONS = 2
+REVISIONS = 3
 PREREGISTERED_CRIT_SHA16 = "8c170a94b1d7d8b1"      # sha256 prefix of the CRIT block as written at revision 2 (revision 1: 138e40dcafc0e768); see crit_block_hash()
-PREREGISTERED_LOGIC_SHA16 = "af3bae518a6a8e65"     # sha256 prefix of the FROZEN LOGIC block as written at revision 2 (revision 1: 8e983fb018d9f971); see logic_block_hash()
+PREREGISTERED_RUNTIME_SHA16 = "24d6c240f461ef8b"     # revision 3: runtime_digest() as written at the pre-registration of revision 3 (RECORDED AT THE END OF THE EDIT)
+PREREGISTERED_LOGIC_SHA16 = "94875ea95dc06ca0"     # sha256 prefix of the FROZEN LOGIC block as written at revision 2 (revision 1: 8e983fb018d9f971); see logic_block_hash()
 # the measurement chain and the criteria: what phase3c_matrix.sh refuses to run with uncommitted, what --print-pins pins file by file, what the report's git check lists (NOT in a hashed block: a change here is
 # visible as a change of this file, which is itself pinned and committed). Everything that produces or reads a number of a gated criterion.
 CRITERIA_FILES = (
@@ -75,6 +84,7 @@ CRITERIA_FILES = (
     "scripts/autoware/bevdet_recorder.py", "scripts/autoware/bevdet_trt_guard.py", "scripts/autoware/bevdet_contract_check.sh", "scripts/autoware/bevdet_contract_check.py",
     "scripts/autoware/bevdet_contract_server.py", "scripts/autoware/p3c_common.sh", "scripts/autoware/p3_common.sh", "scripts/autoware/sim_common.sh", "scripts/tt/ttserve.sh",
     "overlay/patches/0004-bevdet-tt-backend.patch", "docs/phase3/bevdet-criteria.md", "docs/phase3/bevdet-backend.md",
+    "scripts/autoware/run.sh", "scripts/env.sh", "scripts/autoware/cyclonedds_ttaw_unicast.xml",      # revision 3 (S1-m13): they decide the replay container and DDS; hashed per run before, now pinned and commit-checked too
 )
 NUMERICS_SPREAD = 0.0107     # recall of the bf16 proxy on p090 between 1, 3, 8 and 16 threads (0.9093 .. 0.9201): printed next to a recall / precision FAIL, never a threshold (docs/phase3/bevdet-criteria.md 3)
 
@@ -169,7 +179,7 @@ def dkey(d):
 
 
 def worst(statuses):
-    statuses = [s for s in statuses if s in ORDER]
+    statuses = [s if s in ORDER else "INCOMPLETE" for s in statuses]      # revision 3 (F15): a status nobody foresaw is INCOMPLETE, it never vanishes from the worst-of
     return max(statuses, key=lambda s: ORDER[s]) if statuses else "INCOMPLETE"
 
 
@@ -227,7 +237,7 @@ def floor_drift(frozen, live, keys=None):
         a, b = (frozen or {}).get(k), (live or {}).get(k)
         if a is None and b is None:
             continue
-        if a is None or b is None or abs(a - b) > CRIT[tk] + 1e-12:
+        if a is None or b is None or not (abs(a - b) <= CRIT[tk] + 1e-12):      # revision 3 (F6): written so that a NaN is a drift (abs(nan) > tol is False)
             out.append("%s frozen %s, in session %s" % (k, "-" if a is None else "%.4f" % a, "-" if b is None else "%.4f" % b))
     return out
 
@@ -326,6 +336,9 @@ def gpu_hidden(run_dir, meta):
         elif unparsed > CRIT["d_unparsed_max_share"] * (n + unparsed):
             incomplete = True
             why.append("%d of %d sampler lines are not parseable (nvidia-smi error text?): the host-side evidence is incomplete" % (unparsed, n + unparsed))
+        elif not re.search(r"container_pids: (?!none)\d", ga):      # revision 3 (F4): when the container's pids were never seen (docker top failed) the samples compare nothing
+            incomplete = True
+            why.append("the container's pids were never seen in the %d host samples (docker top failed): the samples compare nothing" % n)
         else:
             why.append("%d host samples every 3 s: no compute pid of the container%s" % (n, "" if not unparsed else " (%d unparsed lines)" % unparsed))
     else:
@@ -521,7 +534,7 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
     def mt(b, a, radius=None):
         return metrics(pair(b, a), radius)
 
-    def fnum(x, nd=4):
+    def fnum(x, nd=6):      # revision 3 (F12): thresholds and values are printed to the 6 decimals the comparison carries ("0.9493 >= 0.9493" cannot FAIL any more)
         return "-" if x is None else ("%." + str(nd) + "f") % x
 
     # ---- a: rate and failures (JPEG pass at 2 Hz) ----
@@ -544,7 +557,9 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
             s3.append("INCOMPLETE" if ao is None else ("PASS" if ao <= CRIT["a3_missing_frames"] else "FAIL"))
             rate = rp.get("mean_rate_hz")
             v4.append(rate)
-            if rate is None or base_rate is None:
+            if rate is not None and rate < CRIT["a4_rate_hz"]:      # revision 3 (F15): below the absolute floor of the rule fails whatever B32's rate is (even when it is unknown)
+                s4.append("FAIL")
+            elif rate is None or base_rate is None:
                 s4.append("UNDETERMINED")
             else:
                 s4.append("PASS" if rate >= max(CRIT["a4_rate_share"] * base_rate, CRIT["a4_rate_hz"]) else "FAIL")
@@ -613,7 +628,7 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
             crit("c0", "INCOMPLETE", note="no fp32 reference against B32 (the instrument check)")
             return
         vals = [ref["recall"], ref["precision"]] + [x for m_ in rows if m_ for x in (m_["recall"], m_["precision"])]
-        ok = min(vals) >= CRIT["c0_instrument_min"]
+        ok = all(v >= CRIT["c0_instrument_min"] for v in vals)      # revision 3 (F6): min() ignores a NaN, all(>=) does not
         res["reported"]["b32_repeat_min"] = None if not rows else min(min(m_["recall"], m_["precision"]) for m_ in rows if m_)
         crit("c0", "PASS" if ok else "UNDETERMINED", [ref["recall"], ref["precision"], res["reported"]["b32_repeat_min"]], ">= %g (fp32 reference and every B32 repeat pair against B32)" % CRIT["c0_instrument_min"],
              "recall, precision of the fp32 reference against B32, and the minimum over %d B32 repeat pairs" % len(rows) + ("" if ok else ": the baseline or the reference is anomalous, the TT numbers below do not mean what they should"))
@@ -631,8 +646,17 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
         """(frozen floor, in-session floor, drift list); the criteria use the frozen one."""
         fz, live = (floors.get(cell) or {}).get(kind), mt(b, a)
         drift = floor_drift(fz, live, keys) if fz is not None and live is not None else []
-        res["floor_drift"][kind] = drift
+        res["floor_drift"][kind] = drift if (fz is None or live is not None) else ["NOT CHECKED: no in-session proxy run of this floor"]
         return fz, live, drift
+
+    def live_gate(names, kind, live):
+        """Revision 3 (F2): the criteria are evaluated against the FROZEN floor whenever the TT numbers exist; when the in-session proxy run (the drift check) is missing a PASS cannot be claimed (INCOMPLETE, as
+        before) but a FAIL against the frozen floor stays a FAIL (the rule of the drift check: a FAIL is never turned into anything else)."""
+        if live is not None:
+            return
+        for k in names:
+            if k in C and C[k]["status"] == "PASS":
+                C[k] = dict(C[k], status="INCOMPLETE", note="NO IN-SESSION FLOOR (the bf16 proxy run of the floor %s is missing, so the drift check of the frozen floor could not be made): the PASS is not claimed. " % kind + C[k]["note"])
 
     def margin(name, tt_value, thr_value):
         res["margins"][name] = None if tt_value is None or thr_value is None else tt_value - thr_value
@@ -643,10 +667,10 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
         tt = mt("tt_lossless_1", "b32")
         res["floor_L"], res["floor_L_in_session"], res["tt_lossless_vs_b32"] = floor, floor_live, tt
         names = ("c1", "c2", "c3", "c4", "c5", "c6")
-        if floor is None or floor_live is None or tt is None:
-            why = "the frozen floor of this cell" if floor is None else ("the in-session bf16 proxy against B32 (the drift check of the floor)" if floor_live is None else "the lossless TT pass against B32")
+        if floor is None or tt is None:
+            why = "the frozen floor of this cell" if floor is None else "the lossless TT pass against B32"
             for k in names:
-                crit(k, "INCOMPLETE" if (tt is None and not have("tt_lossless_1")) or floor is None or floor_live is None else "UNDETERMINED", note="no pair: " + why + " (pair missing, or B32 has no box >= 0.2)")
+                crit(k, "INCOMPLETE" if (tt is None and not have("tt_lossless_1")) or floor is None else "UNDETERMINED", note="no pair: " + why + " (pair missing, or B32 has no box >= 0.2)")
             return
         thr = floor_thresholds(floor, (CRIT["c1_recall_min"], CRIT["c2_precision_min"], CRIT["c3_score_p95_cap"]), "L")
         res["thresholds"]["L"] = thr
@@ -666,6 +690,7 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
         crit("c6", "PASS" if tt["class_agreement"] is not None and tt["class_agreement"] >= thr["class_agreement"] else "FAIL", tt["class_agreement"], ">= %s (frozen floor %s)" % (fnum(thr["class_agreement"]), fnum(floor["class_agreement"])),
              "share of class-agnostic matched pairs with equal published labels (UNKNOWN merges construction_vehicle, barrier and traffic_cone).")
         drift_gate(names, "L", drift)
+        live_gate(names, "L", floor_live)
     guarded(("c1", "c2", "c3", "c4", "c5", "c6"), group_c)
 
     # ---- c9: TT lossless against the fp32 CPU reference, floor = the FROZEN bf16 proxy against the reference ----
@@ -673,8 +698,8 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
         floor, floor_live, drift = floors_for("N", "bf16", "ref", ("recall", "precision", "score_p95"))
         tt = mt("tt_lossless_1", "ref")
         res["floor_N"], res["floor_N_in_session"], res["tt_lossless_vs_ref"] = floor, floor_live, tt
-        if floor is None or floor_live is None or tt is None:
-            crit("c9", "INCOMPLETE" if (floor is None or floor_live is None or not have("tt_lossless_1")) else "UNDETERMINED", note="no TT lossless against the reference pair, or no floor (frozen floor of the cell, or the in-session bf16 proxy against the reference)")
+        if floor is None or tt is None:
+            crit("c9", "INCOMPLETE" if (floor is None or not have("tt_lossless_1")) else "UNDETERMINED", note="no TT lossless against the reference pair, or no frozen floor of the cell")
             return
         thr = floor_thresholds(floor, (CRIT["c9_recall_min"], CRIT["c9_precision_min"], CRIT["c3_score_p95_cap"]), "N")
         res["thresholds"]["N"] = thr
@@ -686,6 +711,7 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
             fnum(thr["recall"]), fnum(thr["precision"]), fnum(thr["score_p95"]), fnum(floor["recall"]), fnum(floor["precision"]), fnum(floor["score_p95"])),
             "TT lossless against the fp32 CPU reference (sanity: an independent implementation of the same network)." + (" TT LIST EMPTY: scored as 0." if tt["b_empty"] else ""))
         drift_gate(("c9",), "N", drift)
+        live_gate(("c9",), "N", floor_live)
     guarded(("c9",), group_c9)
 
     # ---- c10: the lossless repeat is bit-identical ----
@@ -706,9 +732,9 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
         tt = mt("tt_jpeg_1", "b32")
         res["floor_J"], res["floor_J_in_session"], res["tt_jpeg_vs_b32"] = floor, floor_live, tt
         names = ("j1", "j2", "j3")
-        if floor is None or floor_live is None or tt is None:
+        if floor is None or tt is None:
             for k in names:
-                crit(k, "INCOMPLETE" if floor is None or floor_live is None or not have("tt_jpeg_1") else "UNDETERMINED", note="no TT JPEG against B32 pair, or no floor (frozen floor of the cell, or the in-session bf16 proxy on JPEG q95 pixels against B32)")
+                crit(k, "INCOMPLETE" if floor is None or not have("tt_jpeg_1") else "UNDETERMINED", note="no TT JPEG against B32 pair, or no frozen floor of the cell")
             return
         thr = floor_thresholds(floor, (CRIT["j1_recall_min"], CRIT["j2_precision_min"], CRIT["j3_score_p95_cap"]), "J")
         res["thresholds"]["J"] = thr
@@ -718,6 +744,7 @@ def evaluate_cell(cell, runs, compare, session, floors=None):
         crit("j2", "PASS" if tt["precision"] >= thr["precision"] else "FAIL", tt["precision"], ">= %s (frozen floor %s)" % (fnum(thr["precision"]), fnum(floor["precision"])), "card-rule precision of the JPEG q95 pass against B32.")
         crit("j3", "PASS" if tt["score_p95"] is not None and tt["score_p95"] <= thr["score_p95"] else "FAIL", tt["score_p95"], "<= %s (frozen floor %s)" % (fnum(thr["score_p95"]), fnum(floor["score_p95"])), "score error p95 of the recalled pairs.")
         drift_gate(names, "J", drift)
+        live_gate(names, "J", floor_live)
     guarded(("j1", "j2", "j3"), group_j)
 
     # ---- d: GPU hidden, every TT run ----
@@ -860,8 +887,11 @@ def headline(verdict, cells, kc, deviations):
         return "PASS (within the pre-registered tolerance of the bf16 floor; see section 7 of docs/phase3/bevdet-criteria.md for what that does not mean)"
     if verdict == "FAIL":
         bad = {k for c in cells.values() for k in GATED_CRITERIA if c["criteria"].get(k, {"status": "INCOMPLETE"})["status"] == "FAIL"} | ({"k"} if kc["status"] == "FAIL" else set())
-        if bad == {"c10"}:
+        notpass = {k for c in cells.values() for k in GATED_CRITERIA if c["criteria"].get(k, {"status": "INCOMPLETE"})["status"] != "PASS"} | ({"k"} if kc["status"] != "PASS" else set())
+        if bad == {"c10"} and notpass == {"c10"}:      # revision 3 (F7): the c10-only wording is used only when EVERY other criterion is PASS
             return "FAIL (only c10, the determinism criterion of the lossless repeat: a finding about the server or the node, not about accuracy)"
+        if bad == {"c10"}:
+            return "FAIL (c10, the determinism criterion of the lossless repeat, is the only FAIL, but these criteria are not PASS either: %s; read the criteria table)" % ", ".join(sorted(notpass - {"c10"}))
     return verdict
 # ==== FROZEN LOGIC END
 
@@ -879,6 +909,41 @@ def logic_block_hash(source_text):
     end = "\n# ==== FROZEN LOGIC " + "END"
     b = source_text.index(end, a) + len(end)
     return hashlib.sha256(source_text[a:b].encode("utf-8")).hexdigest()[:16]
+
+
+RUNTIME_FUNCS = ("worst", "metrics", "floor_drift", "fail_lines", "parse_gpu_apps", "gpu_hidden", "server_gpu_hidden", "completeness", "slow_share", "format_verdict", "floor_thresholds", "evaluate_cell",
+                 "cell_verdict", "contract_criterion", "deadline_rule", "exit_verdict", "headline")
+RUNTIME_CONSTS = ("GATED_CELLS", "FROZEN_FLOORS", "DRIFT_KEYS", "B32_READING", "ORDER", "TT_ROLES", "JPEG_ROLES", "E_RUN_ROLES", "E_PAIRS", "TT_FAIL_KEYS", "TT_FAIL_TEXTS", "PAIRS", "GUARD_PAIRS", "B32_REPEAT_PAIRS", "GATED_CRITERIA")
+
+
+def runtime_digest():
+    """Revision 3 (F1): sha256 prefix of what is IN FORCE when the report runs: CRIT, the frozen constants and the source of the frozen functions as they are bound in this module now. The two block hashes read
+    the TEXT of the file, so a redefinition after the END marker (`CRIT["c4_centre_margin_m"] = 0.5`, a second `def worst`) leaves them unchanged; this digest does not. None when the source cannot be read."""
+    import inspect
+    try:
+        h = hashlib.sha256()
+        h.update(json.dumps({"CRIT": CRIT, **{k: globals()[k] for k in RUNTIME_CONSTS}}, sort_keys=True, default=list).encode("utf-8"))
+        for n in RUNTIME_FUNCS:
+            h.update(inspect.getsource(globals()[n]).encode("utf-8"))
+        return h.hexdigest()[:16]
+    except (OSError, TypeError, KeyError):
+        return None
+
+
+def integrity_notes(check, git, contract, man):
+    """Revision 3 (F1, F5): facts that say the verdict above was NOT computed by the frozen criteria in a clean checkout, or that the contract check was not the chip's in a session that claims to be real. They are
+    printed after the headline and in `unexplained`; they never change a status."""
+    L = []
+    if not check["unchanged"]:
+        L.append("the CRIT / FROZEN LOGIC hashes CHANGED since the pre-registration")
+    if check.get("runtime_digest_now") != check.get("runtime_digest_preregistered"):
+        L.append("the criteria IN FORCE at run time (digest %s) are not the pre-registered ones (%s): a redefinition after the frozen block, or an edit not yet re-recorded" % (check.get("runtime_digest_now"), check.get("runtime_digest_preregistered")))
+    if git and git.get("dirty_or_untracked"):
+        L.append("criteria / measurement-chain files dirty or untracked at report time: %s" % "; ".join(git["dirty_or_untracked"][:6]))
+    kind = (contract or {}).get("kind")
+    if contract is not None and not man.get("fake_server") and kind != "chip":
+        L.append("criterion k: the contract check ran against a server of kind '%s', not the chip, in a session that is not marked as a rehearsal" % kind)
+    return L
 
 
 def own_hashes():
@@ -980,12 +1045,25 @@ def evaluate_session(session):
         plan["verdict"] = "not applicable (numeric deviations from the pre-registered conditions: see the deviation list)"
     ch, lh = own_hashes()
     check = {"crit_sha256_16_now": ch, "crit_sha256_16_preregistered": PREREGISTERED_CRIT_SHA16, "logic_sha256_16_now": lh, "logic_sha256_16_preregistered": PREREGISTERED_LOGIC_SHA16,
-             "unchanged": ch == PREREGISTERED_CRIT_SHA16 and lh == PREREGISTERED_LOGIC_SHA16}
+             "unchanged": ch == PREREGISTERED_CRIT_SHA16 and lh == PREREGISTERED_LOGIC_SHA16, "runtime_digest_now": runtime_digest(), "runtime_digest_preregistered": PREREGISTERED_RUNTIME_SHA16}
     ev = exit_verdict(cells, kc)
-    return {"session": session, "revisions": REVISIONS, "crit": CRIT, "hash_check": check, "exit_condition": {"gated_cells": list(GATED_CELLS), "present": [c for c in GATED_CELLS if c in cells], "verdict": ev,
-                                                                                                          "headline": headline(ev, cells, kc, man.get("deviations", []))},
+    git = git_info(__file__)
+    integrity = integrity_notes(check, git, contract, man)
+    hl = headline(ev, cells, kc, man.get("deviations", []))
+    if integrity:
+        hl += " [INTEGRITY: %s]" % "; ".join(integrity)
+    unexp = unexplained(session, man, cells)
+    for cell in cells:      # revision 3 (S2-F11): one bevdet_compare.sh process reads all runs of a cell; when it died there is no compare.json and every numeric criterion of the cell is INCOMPLETE: say why
+        if load_json(os.path.join(session, "compare", cell, "compare.json")) is None:
+            tail = (read_text(os.path.join(session, "console", "compare_%s.txt" % cell)) or "no console/compare_%s.txt" % cell).strip().splitlines()[-3:]
+            unexp.append("cell %s has no compare.json (bevdet_compare.sh failed or did not run; one unreadable run kills the comparison of the whole cell; console/compare_%s.txt ends: %s)" % (cell, cell, " | ".join(t.strip()[:160] for t in tail)))
+    if kc["status"] != "PASS":
+        unexp.append("k is %s: %s" % (kc["status"], (kc["note"] or "")[:200]))
+    unexp += ["INTEGRITY: " + x for x in integrity]
+    return {"session": session, "revisions": REVISIONS, "crit": CRIT, "hash_check": check, "integrity": integrity, "exit_condition": {"gated_cells": list(GATED_CELLS), "present": [c for c in GATED_CELLS if c in cells], "verdict": ev,
+                                                                                                          "headline": hl},
             "contract_criterion": kc, "plan_wording": plan, "cells": cells, "deadline_rule": deadline_rule(contract), "contract": None if contract is None else {k: contract.get(k) for k in ("kind", "failed", "warned", "idle_roundtrip", "first_real_request_ms", "new_calibration_ms")},
-            "unexplained": unexplained(session, man, cells), "git": git_info(__file__),
+            "unexplained": unexp, "git": git,
             "manifest_summary": {"runs": len(man.get("runs", [])), "deviations": man.get("deviations", []), "fake_server": man.get("fake_server"), "jpeg_timeout_ms": man.get("jpeg_timeout_ms"),
                                  "lossless_timeout_ms": man.get("lossless_timeout_ms"), "session_started_utc": man.get("started_utc"), "criteria_commit": man.get("criteria_commit"),
                                  "ref_threads": man.get("ref_threads"), "cpu_model": man.get("cpu_model"), "runs_discarded": man.get("runs_discarded", []), "criteria_diff_vs_freeze_tag": man.get("criteria_diff_vs_freeze_tag")}}
@@ -1001,7 +1079,8 @@ def render_md(rep):
     L += ["Session `%s`. **These criteria are OURS** (the PLAN has no numeric target); they were written down in `phase3c_report.py` (revision %d) before any TT BEVDet output existed, with the disclosure of the TensorRT-only "
           "and chip-free data that had been seen (docs/phase3/bevdet-criteria.md section 1)." % (rep["session"], rep["revisions"]),
           "CRIT block sha256 prefix %s (pre-registered %s), FROZEN LOGIC block %s (pre-registered %s): **%s**." % (hc["crit_sha256_16_now"], hc["crit_sha256_16_preregistered"], hc["logic_sha256_16_now"], hc["logic_sha256_16_preregistered"],
-                                                                                                         "unchanged" if hc["unchanged"] else "CHANGED SINCE THE PRE-REGISTRATION: the criteria of this report are not the pre-registered ones"),
+                                                                                                         "unchanged" if hc["unchanged"] else "CHANGED SINCE THE PRE-REGISTRATION: the criteria of this report are not the pre-registered ones")
+          + " Runtime digest of the criteria in force %s (pre-registered %s): **%s**." % (hc.get("runtime_digest_now"), hc.get("runtime_digest_preregistered"), "unchanged" if hc.get("runtime_digest_now") == hc.get("runtime_digest_preregistered") else "DIFFERENT"),
           "Criteria commit recorded by the matrix: %s. Git now: %s" % (ms.get("criteria_commit") or "none recorded", json.dumps(rep["git"]) if rep.get("git") else "not available"), ""]
     L += ["## Exit condition (pre-registered): **%s**" % rep["exit_condition"].get("headline", rep["exit_condition"]["verdict"]), "",
           "> **A PASS means** that, on 15 outputs of two PandaSet scenes (019 and 090), the TT BEVDet agreement with the stock node's **fp32** TensorRT engine (card rule, 0.5 m, band >= 0.2, both nodes at score threshold 0.1) is not worse than the "
@@ -1087,7 +1166,7 @@ def main(argv=None):
     ap.add_argument("--session")
     ap.add_argument("--out")
     ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--crit-hash", action="store_true", help="print the sha256 prefixes of the CRIT block and the FROZEN LOGIC block of this file and the pre-registered values")
+    ap.add_argument("--crit-hash", action="store_true", help="print the sha256 prefixes of the CRIT block and the FROZEN LOGIC block of this file, the runtime digest of the criteria in force, and the pre-registered values (exit 3 if any differs)")
     ap.add_argument("--pairs", action="store_true", help="print the comparison pairs B:A:kind, one per line")
     ap.add_argument("--print-crit", action="store_true", help="print the numbers of CRIT as key=value lines")
     ap.add_argument("--print-files", action="store_true", help="print the files of the measurement chain and the criteria, one per line")
@@ -1106,9 +1185,11 @@ def main(argv=None):
         return 0
     if a.crit_hash:
         ch, lh = own_hashes()
-        print("CRIT block sha256 prefix:         %s\npre-registered:                   %s\nFROZEN LOGIC block sha256 prefix: %s\npre-registered:                   %s\n%s" % (
-            ch, PREREGISTERED_CRIT_SHA16, lh, PREREGISTERED_LOGIC_SHA16, "unchanged" if (ch, lh) == (PREREGISTERED_CRIT_SHA16, PREREGISTERED_LOGIC_SHA16) else "CHANGED"))
-        return 0 if (ch, lh) == (PREREGISTERED_CRIT_SHA16, PREREGISTERED_LOGIC_SHA16) else 3
+        rd = runtime_digest()
+        same = (ch, lh, rd) == (PREREGISTERED_CRIT_SHA16, PREREGISTERED_LOGIC_SHA16, PREREGISTERED_RUNTIME_SHA16)
+        print("CRIT block sha256 prefix:         %s\npre-registered:                   %s\nFROZEN LOGIC block sha256 prefix: %s\npre-registered:                   %s\n"
+              "runtime digest in force:          %s\nruntime digest pre-registered:    %s\n%s" % (ch, PREREGISTERED_CRIT_SHA16, lh, PREREGISTERED_LOGIC_SHA16, rd, PREREGISTERED_RUNTIME_SHA16, "unchanged" if same else "CHANGED"))
+        return 0 if same else 3
     if a.selftest:
         return selftest()
     if not a.session:
@@ -1278,11 +1359,36 @@ def selftest():
         # the floor is the bf16 proxy: without it there is no verdict
         nof = run_case(with_bf16=False)
         check(all(st(nof, k) == "INCOMPLETE" for k in ("c1", "c2", "c3", "c4", "c5", "c6", "c9", "j1", "j2", "j3")) and nof["verdict"] == "INCOMPLETE", "no bf16 proxy: c1..c6, c9, j1..j3 are INCOMPLETE (the floor does not exist: no verdict)")
+        # revision 3 (F2): without the in-session proxy a PASS is not claimed (INCOMPLETE, above), but a FAIL against the FROZEN floor stays a FAIL
+        nof2 = run_case(with_bf16=False, tt_L=(0.50, 0.965, 0.01, 0.011, 0.095, 0.01, 0.999), tt_J=(0.50, 0.905, 0.03, 0.029, 0.32, 0.024, 0.998), tt_N=(0.50, 0.965, 0.01, 0.011, 0.095, 0.01, 0.999))
+        check(st(nof2, "c1") == "FAIL" and st(nof2, "c9") == "FAIL" and st(nof2, "j1") == "FAIL" and st(nof2, "c2") == "INCOMPLETE" and nof2["verdict"] == "FAIL" and "NOT CHECKED" in nof2["floor_drift"]["L"][0],
+              "F2 (revision 3): no in-session bf16 proxy and TT recall 0.50: c1, c9, j1 FAIL against the frozen floor (not INCOMPLETE), the criteria that would PASS stay INCOMPLETE, the cell is FAIL")
         # c9
         check(st(run_case(tt_N=(0.90, 0.965, 0.01, 0.011, 0.095, 0.01, 0.999)), "c9") == "FAIL", "c9: recall 0.90 against the reference is below floor - 0.02 = 0.9487")
         check(st(run_case(tt_N=(0.965, 0.965, 0.04, 0.011, 0.095, 0.01, 0.999)), "c9") == "FAIL", "c9: score error p95 0.04 against the reference fails")
         # c10
         check(st(run_case(guard_identical=14), "c10") == "FAIL" and st(run_case(with_guard=False), "c10") == "INCOMPLETE" and st(ok, "c10") == "PASS", "c10: 14 of 15 identical frames fail, no exact comparison is INCOMPLETE, 15 pass")
+        # revision 3 (F6): a NaN is never a PASS
+        nan = float("nan")
+        def nan_live(sess, runs, cmp):
+            get_pair(cmp, "bf16", "b32")["card_rule_by_distance_m"]["0.5"]["recall"] = nan
+        def nan_repeat(sess, runs, cmp):
+            get_pair(cmp, "b32_r2", "b32")["card_rule_by_distance_m"]["0.5"]["recall"] = nan
+        check(len(floor_drift({"recall": 0.9}, {"recall": nan}, None)) == 1 and st(run_case(nan_live), "c1") == "UNDETERMINED" and "FLOOR DRIFT" in run_case(nan_live)["criteria"]["c1"]["note"],
+              "F6 (revision 3): a NaN in the in-session floor is a drift (the PASS is UNDETERMINED), not 'no drift'")
+        check(st(run_case(nan_repeat), "c0") == "UNDETERMINED" and st(run_case(nan_repeat), "c1") == "UNDETERMINED", "F6 (revision 3): a NaN in a B32 repeat pair makes c0 UNDETERMINED (min() ignored it)")
+        # revision 3 (F15): worst() keeps an unforeseen status, a4 has an absolute floor
+        check(worst(["PASS", "BOGUS"]) == "INCOMPLETE" and worst(["PASS", "PASS", None]) == "INCOMPLETE", "F15 (revision 3): a status outside the order is INCOMPLETE, it does not vanish from the worst-of")
+        no_base = lambda s_, r, c: c["runs"]["b32"]["receive_period"].pop("mean_rate_hz")
+        check(st(run_case(post=no_base, jpeg_rate=1.5), "a4") == "FAIL" and st(run_case(post=no_base, jpeg_rate=2.0), "a4") == "UNDETERMINED",
+              "F15 (revision 3): a4 with B32's rate unknown: 1.5 Hz is below the absolute 1.9 Hz and FAILs, 2.0 Hz stays UNDETERMINED")
+        # revision 3 (F4): criterion d is vacuous when the container's pids were never seen
+        def no_pids(sess, runs, cmp):
+            for role in TT_ROLES:
+                with open(os.path.join(sess, runs[role]["dir"], "gpu_apps_host.txt"), "w") as fh:
+                    fh.write("".join("%d apps: 4242, python3, 800 MiB; | container_pids: none\n" % (1000 + i) for i in range(5)))
+        d_np = run_case(post=no_pids)
+        check(st(d_np, "d") == "INCOMPLETE" and "never seen" in d_np["criteria"]["d"]["note"], "F4 (revision 3): host samples in which the replay container's pids were never seen (docker top failed) compare nothing: d is INCOMPLETE, not PASS")
         # j1..j3
         check(st(run_case(tt_J=(0.86, 0.905, 0.03, 0.029, 0.32, 0.024, 0.998)), "j1") == "FAIL" and st(run_case(tt_J=(0.90, 0.86, 0.03, 0.029, 0.32, 0.024, 0.998)), "j2") == "FAIL", "j1 / j2: recall or precision below the JPEG floor - 0.02 (0.888 / 0.8905) fail")
         check(st(run_case(tt_J=(0.90, 0.905, 0.06, 0.029, 0.32, 0.024, 0.998)), "j3") == "FAIL", "j3: JPEG score error p95 0.06 is above floor + 0.02 = 0.048")
@@ -1372,11 +1478,19 @@ def selftest():
         ch, lh = own_hashes()
         check(ch == PREREGISTERED_CRIT_SHA16, "the CRIT block of this file has the pre-registered sha256 prefix %s" % PREREGISTERED_CRIT_SHA16)
         check(lh == PREREGISTERED_LOGIC_SHA16, "the FROZEN LOGIC block of this file has the pre-registered sha256 prefix %s" % PREREGISTERED_LOGIC_SHA16)
+        check(runtime_digest() == PREREGISTERED_RUNTIME_SHA16, "the runtime digest of the criteria in force (CRIT, the frozen constants, the source of the frozen functions) is the pre-registered %s" % PREREGISTERED_RUNTIME_SHA16)
+        _fm = CRIT["floor_margin"]
+        try:
+            CRIT["floor_margin"] = 0.03
+            digest_tampered = runtime_digest()
+        finally:
+            CRIT["floor_margin"] = _fm
+        check(digest_tampered != runtime_digest(), "TAMPER (revision 3, F1): a CRIT number changed AFTER the frozen block, at run time, changes the runtime digest although the text hashes would not see it")
         check(crit_block_hash(src.replace('"floor_margin": 0.02', '"floor_margin": 0.03')) != PREREGISTERED_CRIT_SHA16 and logic_block_hash(src.replace('"floor_margin": 0.02', '"floor_margin": 0.03')) == lh,
               "TAMPER: changing one number of the CRIT block changes the CRIT hash and leaves the logic hash")
         check(logic_block_hash(src.replace('"recall": max(mins[0], F["recall"] - m)', '"recall": max(mins[0], F["recall"] - 2 * m)')) != lh and logic_block_hash(src.replace("GATED_CELLS = (\"p019\", \"p090\")", "GATED_CELLS = (\"p019\",)")) != lh
               and logic_block_hash(src.replace(' "c0", "c1"', ' "c1"')) != lh, "TAMPER: a change of a threshold formula, of the gated cells or of the gated criteria changes the logic hash")
-        check(crit_block_hash(src.replace("REVISIONS = 2", "REVISIONS = 3")) == ch and logic_block_hash(src.replace("REVISIONS = 2", "REVISIONS = 3")) == lh, "changing anything outside the two blocks (the revision count, the renderer) changes neither hash")
+        check(crit_block_hash(src.replace("REVISIONS = 3", "REVISIONS = 4")) == ch and logic_block_hash(src.replace("REVISIONS = 3", "REVISIONS = 4")) == lh, "changing anything outside the two blocks (the revision count, the renderer) changes neither hash")
         check(logic_block_hash(src.replace('"recall": 0.96928,', '"recall": 0.95928,')) != lh and crit_block_hash(src.replace('"b_twist_round_speed": 0.0005', '"b_twist_round_speed": 0.0007')) != ch and logic_block_hash(src.replace("return \"FAIL\" if w == \"FAIL\" else \"INCOMPLETE\"", "return \"INCOMPLETE\"")) != lh,
               "TAMPER: a frozen floor number and the exit rule are inside the logic hash, the twist resolution inside the CRIT hash")
 
@@ -1406,7 +1520,7 @@ def selftest():
         check(rep["plan_wording"]["verdict"].startswith("table present and GPU hidden in every TT run: yes") and "says nothing about accuracy" in rep["plan_wording"]["verdict"], "the PLAN's wording is reported separately and says what it does not cover (m10)")
         md = render_md(rep)
         check("A PASS means" in md and "A PASS does not mean" in md and "Discarded attempts" in md, "m10: the report prints what a PASS and a FAIL mean and the discarded attempts")
-        check("These criteria are OURS" in md and "Exit condition (pre-registered): **FAIL**" in md and "p090 (gated)" in md and "## Unexplained" in md and "**unchanged**" in md, "the report says the criteria are ours, names the verdict, the gated cells, the hash check and prints the unexplained section")
+        check("These criteria are OURS" in md and "Exit condition (pre-registered): **FAIL" in md and "p090 (gated)" in md and "## Unexplained" in md and "**unchanged**" in md, "the report says the criteria are ours, names the verdict, the gated cells, the hash check and prints the unexplained section")
         check(any("p090 c1 is FAIL" in u for u in rep["unexplained"]) and any("deviation: synthetic" in u for u in rep["unexplained"]), "the unexplained list holds the failing criterion and the deviation")
         check("| p019 | tt_lossless_1 | ok | 1 | 16 | 15 | 15 |" in md, "the report prints run status, attempt and counts of criterion e")
         man2 = copy.deepcopy(man)
@@ -1448,6 +1562,36 @@ def selftest():
         check(headline("PASS", {}, {"status": "PASS"}, []).startswith("PASS (within the pre-registered tolerance") and headline("PASS", {}, {"status": "PASS"}, ["note without the numeric prefix"]).startswith("PASS (within"), "m10: a PASS is worded as 'within the pre-registered tolerance of the bf16 floor'; a non-numeric deviation does not change the headline")
         c10only = {"p019": run_case(guard_identical=14)}
         check(headline("FAIL", c10only, {"status": "PASS"}, []).startswith("FAIL (only c10") and headline("FAIL", c10only, {"status": "FAIL"}, []) == "FAIL", "m8: a FAIL caused by c10 alone is worded as a determinism finding; not when another criterion (here k) failed too")
+        c10x = {"p019": run_case(guard_identical=14, live_L=(0.9593, 0.970, 0.0094, 0.0101, 0.0912, 0.0093, 0.9992))}
+        check(headline("FAIL", c10x, {"status": "PASS"}, []).startswith("FAIL (c10, the determinism criterion") and "c1" in headline("FAIL", c10x, {"status": "PASS"}, []) and not headline("FAIL", c10x, {"status": "PASS"}, []).startswith("FAIL (only c10"),
+              "F7 (revision 3): c10 FAIL next to criteria that are UNDETERMINED is NOT worded 'only c10' (it names the criteria that are not PASS)")
+        # revision 3 (F1, F5): the integrity notes (hashes, runtime digest, dirty tree, contract kind) reach the headline and the unexplained list, never a status
+        clean = {"unchanged": True, "runtime_digest_now": "a", "runtime_digest_preregistered": "a"}
+        check(integrity_notes(clean, {"dirty_or_untracked": []}, {"kind": "chip"}, {}) == [] and integrity_notes(dict(clean, unchanged=False), None, None, {})
+              and integrity_notes(dict(clean, runtime_digest_now="b"), None, None, {}) and integrity_notes(clean, {"dirty_or_untracked": [" M x"]}, None, {})
+              and integrity_notes(clean, None, {"kind": "reference"}, {}) and not integrity_notes(clean, None, {"kind": "reference"}, {"fake_server": "reference"}),
+              "F1 / F5 (revision 3): integrity notes for changed hashes, a runtime digest that differs, a dirty tree and a non-chip contract kind in a session not marked as a rehearsal; none for a clean session or a marked rehearsal")
+        with open(os.path.join(sess, "contract", "contract.json"), "w") as fh:
+            json.dump(dict(okc, kind="reference"), fh)
+        with open(os.path.join(sess, "manifest.json"), "w") as fh:
+            json.dump(man, fh)
+        repk = evaluate_session(sess)
+        check("[INTEGRITY:" in repk["exit_condition"]["headline"] and any(u.startswith("INTEGRITY: criterion k") for u in repk["unexplained"]) and repk["exit_condition"]["verdict"] == "FAIL",
+              "F5 (revision 3): a real (not rehearsal) session whose contract kind is not 'chip' carries the integrity note in the headline and the unexplained list; the verdict is not changed by it")
+        with open(os.path.join(sess, "contract", "contract.json"), "w") as fh:
+            json.dump(dict(okc, failed=1), fh)
+        repf = evaluate_session(sess)
+        check(any(u.startswith("k is FAIL") for u in repf["unexplained"]), "F8 (revision 3): a failing criterion k is in the unexplained list (it was only in the criteria table)")
+        cj = os.path.join(sess, "compare", "p019", "compare.json")
+        os.rename(cj, cj + ".bak")
+        try:
+            repn = evaluate_session(sess)
+        finally:
+            os.rename(cj + ".bak", cj)
+        check(any(u.startswith("cell p019 has no compare.json") for u in repn["unexplained"]) and repn["cells"]["p019"]["verdict"] == "INCOMPLETE",
+              "F11 (revision 3): a cell without compare.json (bevdet_compare.sh died) has the cell verdict INCOMPLETE and the unexplained list says why")
+        with open(os.path.join(sess, "contract", "contract.json"), "w") as fh:
+            json.dump(okc, fh)
         # m1: the TT server container is part of d in a real session
         with open(os.path.join(sess, "manifest.json"), "w") as fh:
             json.dump(man, fh)
