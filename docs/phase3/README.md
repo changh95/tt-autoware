@@ -746,6 +746,8 @@ Edits for this write-up: `docs/phase3/bevdet-results.md` (new), this section and
 
 ## 20. Phase 3d: BEVFormer, the main camera 3D module, built and reviewed, measurement session pending (added 2026-11-22)
 
+> **Update 2026-11-23:** the measurement session has run; sections 20.x below describe the state before it (the file lists and the "not written yet" row are superseded). Results are in section 21 and `bevformer-results.md`.
+
 Sections 1 to 16 are Phase 3a, sections 17 and 18 Phase 3b, section 19 Phase 3c. BEVFormer (`autoware_tensorrt_bevformer`, six cameras) is the camera 3D module of Phase 3 itself (owner decision of 2026-11-22, recorded in `PLAN.md`: the module is not replaced; a TensorRT baseline is compared if it can be built, and a PyTorch fp32 reference is reported next to it, labelled "not TensorRT"; BEVDet, section 19, is the extra pair). **No TT output exists for this module. No BEVFormer server has been started; the chip, `tt-smi`, port 20000 and the owner's containers were not touched by the work described here or by this write-up. This section contains no TT result and no verdict.**
 Tags: **REPORTED** = read in the page named in the same row or sentence, not recomputed by this write-up; **VERIFIED** = seen in command output in the documentation task of 2026-11-22 (`sha256sum`, `wc -l`, `ls`, `git tag -l`, `--help` of the scripts, the chip-free tests of 20.6). Words used on purpose: "measurement session (exclusive chip use)", "p99", "noise floor" (the spread between two runs that should agree), "acceptance criterion", "margin".
 
@@ -764,7 +766,7 @@ Tags: **REPORTED** = read in the page named in the same row or sentence, not rec
 | Reference, comparison, contract check | `ref_bevformer_cpu.py` (the package's fp32 CPU reference fed as the node feeds its engine), `compare_bevformer.py` with `test_compare_bevformer.py` (a separate tool that imports `compare_detections.py` and does not edit it), `bevformer_compare.sh`, `bevformer_contract_check.py` and `.sh`, `bevformer_contract_server.py`, `bevformer_jpeg_sensitivity.py` | `bevformer-reference.md` |
 | Noise floors | `bevformer_floors.py`, `test_bevformer_floors.py`; tables and `floors.json` under `$TTAW_HOME/logs/phase3d/floors_front/` (VERIFIED present) | `bevformer-floors.md` |
 | Measurement-session harness | `phase3d_matrix.sh`, `phase3d_pins.sh`, `test_phase3d_matrix.sh`, `bevformer_debug_recorder.py` (per-request debug topics, decision L12), the additive `--record-debug` of the replay scripts | `bevformer-matrix.md` |
-| Not written yet | `scripts/autoware/phase3d_report.py`, `scripts/autoware/test_phase3d_report.py`, `docs/phase3/bevformer-criteria.md`, the tag `p3d-freeze` | VERIFIED absent |
+| Not written yet (superseded 2026-11-23: all four now exist, commit `eaae2f6`, tag `p3d-freeze`) | `scripts/autoware/phase3d_report.py`, `scripts/autoware/test_phase3d_report.py`, `docs/phase3/bevformer-criteria.md`, the tag `p3d-freeze` | VERIFIED absent when written, VERIFIED present now |
 
 ### 20.2 The baselines: B32, B16, R
 
@@ -861,3 +863,16 @@ scripts/autoware/phase3d_matrix.sh --session p3d_w1 --stop-viz --stop-dp-server 
 
 Not shown: anything about the chip; the accuracy or the speed of the TT backend; whether Autoware's own ONNX behaves like the reconstruction (not provable); accuracy against labels (none used); more than two PandaSet sequences; the integrated launch (`autoware_launch` does not include this node). The numbers of 20.4 were read in the pages named, not re-derived by this write-up; the tests and the commands of 20.6 were run (VERIFIED) and the heavy ones (export, engine builds, replays, reference runs, comparison, floors report, build into `aw_ws_tt`, any session command) were not run again.
 Edits for this write-up (2026-11-22, documentation only): `docs/phase3/bevformer-design.md` (a dated status block at the top and an "update (wave 3)" marker at each superseded sentence; no measurement removed), this section, two rows of the status table and a note at the start of section 14, and `PLAN.md` (one-clause Korean updates, state "측정 세션 전"). No script, patch, test, criterion, floor or data file was changed, nothing was committed, and the chip, the owner's containers, `aw_ws` and `aw_ws_tt` were not touched.
+
+## 21. Phase 3d results: BEVFormer on the chip, measurement session `p3d_w1` (added 2026-11-23)
+
+Full write-up: `docs/phase3/bevformer-results.md`. Session `p3d_w1`, 2026-11-23 01:54 to 02:19 KST, 25.5 minutes of exclusive chip use, 14 runs, all ok. Criteria: `docs/phase3/bevformer-criteria.md` (REVISION 1, commit `eaae2f6`, tag `p3d-freeze`, written before any TT BEVFormer output).
+
+* **Pre-registered verdict: PASS** on every criterion of both scenes (a1 to a4, b, p, c0 to c10, d, e) and the contract check k. Accurate profile against the fp32 TensorRT engine of the *reconstructed* ONNX: recall / precision 1.0000 / 1.0000 (019) and 0.9986 / 0.9986 (090); centre difference p95 0.0797 and 0.0687 m; output period p99 507 to 517 ms against 750.105 ms; 15 of 15 outputs in every run; no late or lost output; RTX 5090 hidden in every TT run.
+* **Speed:** the TT request chain is about 198 to 203 ms per frame (server 184 to 189 ms), the stock TensorRT node's callback on an idle host about 188 to 190 ms (engine 46 ms): about the same, not faster, and the two numbers are not the same measure (section 5 of the results page).
+* **Independent re-derivation** by three agents with their own code: 0 substantive deviations in 692 + 252 + 4,276 numbers; rounding artifacts only.
+* **Limits of the PASS** (results page section 8): the accurate profile is not fp32-class (4 to 15 times the distance R has to B32), on size and velocity it is further from B32 than fp16 TensorRT is, the PASS needs a margin factor of 1.67 (the pre-registered one is 2), the card rule is weak at the 0.2 score edge (strict reading reported), two scenes of 15 outputs each.
+* **Stock timing** (`ref_time_source=now`): on scene 090 the TT server refuses 14 of 15 sets (HTTP 400, capacity 6,144 against 6,150 to 6,199 queries): reproduced on the chip, reported, not gated.
+* **Fast profile** (bf16 class): reported; fails several of the accurate profile's thresholds (019: c1, c2, c5, c6, c7, c10; 090: c3, c5, c6, c7, c8), as expected.
+* **Before the session** the owner's Diffusion Planner server was found hung after an `MMIO per-op timeout` (cause unknown); it was stopped (tt-model reset the chip after the unclean stop) and restarted before the session, and restored after it.
+* **Against the exit condition:** every one of the three modules (CenterPoint, YOLOX, BEVFormer) now has its TT-versus-TensorRT table and GPU-free TT runs; CenterPoint only under the owner's relaxed rate criteria, camera and YOLOX on bag replay without a logging-simulator integration run. Whether that completes Phase 3 is the owner's call.
