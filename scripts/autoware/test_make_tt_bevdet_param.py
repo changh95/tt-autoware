@@ -68,6 +68,9 @@ def main():
     rc, out = run("--src", src, "--dst", dst + "3")
     got = load(dst + "3")
     check(rc == 0 and got["backend"] == "tt" and "tt" not in got, "no tt.* key at all: backend tt with every default of the node")
+    check("NOTE tt.request_timeout_ms is not set" in out, "a tt file without a deadline says that the node's 300 ms is an unmeasured draft (review finding F1)")
+    rc, out = run("--src", src, "--dst", dst + "3b", "--timeout-ms", "455")
+    check(rc == 0 and "NOTE" not in out and load(dst + "3b")["tt"] == {"request_timeout_ms": 455}, "no note when the deadline is given")
     rc, out = run("--src", src, "--dst", dst + "4", "--backend", "tensorrt", "--score-threshold", "0.1", "--precision", "fp32")
     got = load(dst + "4")
     check(rc == 0 and "backend" not in got and "tt" not in got and got["post_process_params"]["score_threshold"] == 0.1 and got["precision"] == "fp32"

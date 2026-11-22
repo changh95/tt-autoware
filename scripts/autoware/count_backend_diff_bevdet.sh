@@ -12,7 +12,8 @@
 #   scripts/autoware/count_backend_diff_bevdet.sh [--ws DIR] [--patch FILE] [--base REF] [--vendor-src DIR] [--out FILE|-] [--json FILE]
 #     --ws DIR      staging workspace with the patched BEVDet package (default $TTAW_HOME/aw_ws_tt); read only
 #     --patch FILE  the tracked patch (default overlay/patches/0004-bevdet-tt-backend.patch)
-#     --base REF    commit of THIS repository that holds the glue scripts BEFORE Phase 3c (default HEAD: the Phase 3c work is not committed yet)
+#     --base REF    commit of THIS repository that holds the glue scripts BEFORE Phase 3c (default 1939d2e, the Phase 3c recon commit: the Phase 3c work was committed in e42f72a, so
+#                   a default of HEAD would count every glue file as unchanged; the script fails when a named glue file has no diff against the base)
 #     --vendor-src DIR   checkout of bevdet_vendor tag 0.2.1 for row B1 (default $TTAW_HOME/tmp/p3c/vendor_src/bevdet_vendor-0.2.1; the row is left out when it is missing)
 #     --out FILE    markdown report (default docs/phase3/bevdet-backend-diff.md); '-' = standard output only
 #     --json FILE   also write every number as JSON
@@ -51,6 +52,7 @@ B1 = ["src/bevdet_node.cpp", "src/ros_utils.cpp", "src/marker_utils.cpp", "inclu
 VENDOR_FILES = ["src/bevdet.cpp", "src/postprocess.cu", "src/preprocess.cu", "src/iou3d_nms.cu", "src/data.cpp"]
 SHARED = ["src/bevdet_node.cpp", "include/autoware/tensorrt_bevdet/bevdet_node.hpp", "CMakeLists.txt", "package.xml"]
 IGNORED = ("__pycache__",)
+PHASE3C_BASE = "1939d2e"  # the last commit before the Phase 3c glue (e42f72a); review finding F9 of the F1 fix pass: the default used to be HEAD
 
 
 class Fail(Exception):
@@ -154,7 +156,7 @@ def main():
     ap = argparse.ArgumentParser(description="BEVDet backend tt changed lines")
     ap.add_argument("--ws", default=os.path.join(HOME, "aw_ws_tt"))
     ap.add_argument("--patch", default=os.path.join(REPO, "overlay/patches/0004-bevdet-tt-backend.patch"))
-    ap.add_argument("--base", default="HEAD")
+    ap.add_argument("--base", default=PHASE3C_BASE)
     ap.add_argument("--out", default=os.path.join(REPO, "docs/phase3/bevdet-backend-diff.md"))
     ap.add_argument("--vendor-src", default=os.path.join(HOME, "tmp/p3c/vendor_src/bevdet_vendor-0.2.1"))
     ap.add_argument("--json")
@@ -223,8 +225,7 @@ def main():
         for rel in names:
             p = os.path.join(REPO, rel)
             if not os.path.exists(p):
-                tot["detail"].append((rel, "missing", 0, 0))
-                continue
+                raise Fail("the glue file %s named in this script does not exist" % rel)
             tracked = subprocess.run(["git", "-C", REPO, "cat-file", "-e", args.base + ":" + rel], stderr=subprocess.DEVNULL).returncode == 0
             if tracked:
                 old = os.path.join(tmp, "old_" + rel.replace("/", "_"))
@@ -235,6 +236,8 @@ def main():
             else:
                 a, r, ac, rc = diff_counts(None, p, rel)
                 kind = "new"
+            if a + r == 0:
+                raise Fail("the glue file %s has no diff against --base %s (a base that already holds the Phase 3c work?)" % (rel, args.base))
             if a + r:
                 tot["files"] += 1
                 tot["raw"] += a + r

@@ -37,7 +37,7 @@ index 1cd8fd3a4bc26470d43d48fc1706f57289b29a7c..59e631c02afcfe825b3ed61715e2fbaa
    INSTALL_TO_SHARE
      launch
 diff --git a/perception/autoware_tensorrt_bevdet/README.md b/perception/autoware_tensorrt_bevdet/README.md
-index 7f78dac610084448e57a5a73b0125db80b258dd6..481b750f82a09de6c7a9c3bc472e5dd5e2bb1223 100644
+index 7f78dac610084448e57a5a73b0125db80b258dd6..a60fd233e6bf657f727675a7aa2c38c06b04cc9b 100644
 --- a/perception/autoware_tensorrt_bevdet/README.md
 +++ b/perception/autoware_tensorrt_bevdet/README.md
 @@ -133,6 +133,38 @@ The configuration file in `config/bevdet.param.yaml` can be modified to suit you
@@ -49,7 +49,7 @@ index 7f78dac610084448e57a5a73b0125db80b258dd6..481b750f82a09de6c7a9c3bc472e5dd5
 +`backend: tt` replaces the GPU preprocess, the TensorRT engine, the BEV history ring, the decode and the Scale-NMS (everything between the six `cloneAndResize` calls and
 +`box3DToDetectedObjects` in `TRTBEVDetNode::callback()`) by a call to the BEVDet model server of `changh95/bevdet-p150` (the same `bevdet_one_lt_d` weights, the network on a Tenstorrent
 +Blackhole chip, host preprocess, BEVPool, decode and NMS on the server). The `BEVDet` vendor object is not constructed, `imageTransport` and `cudaMalloc` are not called: the node runs
-+without a GPU (`CUDA_VISIBLE_DEVICES` empty). Everything else is the node's own code and is unchanged: camera_info and TF capture, the `ApproximateTime` synchronisation, the
++without a GPU device (`CUDA_VISIBLE_DEVICES` empty, no `/dev/nvidia*`); the CUDA and TensorRT user-space libraries must still be installed, because the component library keeps its load-time dependencies on `libcudart.so.12` and `libbevdet_vendor.so` (which needs `libnvinfer.so.10` and `libnvonnxparser.so.10`) for the `tensorrt` backend: a CPU-only base image needs them, or a build that leaves the vendor code out. Everything else is the node's own code and is unchanged: camera_info and TF capture, the `ApproximateTime` synchronisation, the
 +header (`frame_id base_link`, the front camera's stamp), `box3DToDetectedObjects` (label mapping, twist formula, orientation), the publisher and the markers. Selection by node
 +parameters declared in code, `backend` absent = `tensorrt` (the stock YAML is not edited; `scripts/autoware/make_tt_bevdet_param.py` of tt-autoware writes a copy with the keys for
 +`param_file:=`; the wrapper `camera_bev_detector.launch.xml` of `autoware_perception_launch` does not forward `param_file`):
@@ -58,11 +58,11 @@ index 7f78dac610084448e57a5a73b0125db80b258dd6..481b750f82a09de6c7a9c3bc472e5dd5
 +| --- | --- | --- |
 +| `backend` | `tensorrt` | `tensorrt` (alias `trt`) or `tt` |
 +| `tt.server_url` | `""` = `http://tt-model-bevdet-p150-default:20000` | base URL of the server |
-+| `tt.request_timeout_ms` | `300` | deadline of one call; a late or failed call publishes nothing for that set |
++| `tt.request_timeout_ms` | `300` | deadline of one call; a late or failed call publishes nothing for that set. 300 is the draft of the design for a 2 Hz stream and has not been measured against a real server (the server card reports `model_call` 180 ms and a round trip of 770 ms for its sample): set it explicitly after measuring; the start line says `(the draft default, not measured ...)` while it is not set |
 +| `tt.warmup_timeout_ms` | `10000` | deadline of the one warm-up request sent at start |
 +| `tt.image_format` | `jpeg` | `jpeg` (lossy), `png` (lossless) or `npy` (lossless RGB, 4.3 MB per frame) |
 +| `tt.jpeg_quality`, `tt.png_compression` | `95`, `1` | encoder settings |
-+| `tt.blank_unread_rows` | `false` | zero the rows `[0, first read row - 2)` of every frame before encoding (the network never reads them); a size option |
++| `tt.blank_unread_rows` | `false` | zero the unread top rows of every frame before encoding (the network never reads them); a size option. Exact for `png` and `npy` (rows `[0, first read row - 2)` = 316); for `jpeg` rounded down to a multiple of 16 (304), because a JPEG mixes the pixels of a block |
 +| `tt.stream_id` | `""` = `<node fqn>-<start ms>-<pid>` | stream id of the server's BEV history; unique per node process unless set |
 +| `tt.new_stream_after_failure`, `tt.reset_on_stamp_regression` | `false`, `false` | opt-in history restarts; never reset otherwise |
 +
@@ -72,7 +72,7 @@ index 7f78dac610084448e57a5a73b0125db80b258dd6..481b750f82a09de6c7a9c3bc472e5dd5
 +the same calibration, stream `<id>-warmup`) and logs `bevdet tt: ready`. The reply is checked against the contract (model name, `frame_id`, `meta.class_names` and `meta.stream`, label ids,
 +finite numbers, the node's label mapping) and handed to the stock `box3DToDetectedObjects` as vendor `Box` values. Failure policy: a server that is down, too slow or answers badly gives
 +`detection failed: <reason>` and no output for that set; the client (`autoware_tt_client`) keeps its Up / Down state, a 200 ms guard after a timeout and a probation request after an outage;
-+the line is rate limited to one per second. The constructor refuses a configuration the server cannot serve (not six cameras, class names that are not the server's ten, a model config that is
++the line is rate limited to one per second. A warm-up that failed at start is repeated by the first frames (no real frame is sent before it has succeeded; `bevdet tt: ready (late warm-up ...)`). A box of the reply with an implausible size, position or speed (size outside (0, 100] m, centre beyond 200 m / 200 m / 50 m, a velocity component beyond 100 m/s) is left out, the other boxes are published, and a rate-limited WARN line says so; a reply in which every box is implausible, or that breaks the contract in any other way, is refused as a whole. The node stops itself (`rclcpp::shutdown()`) when it refuses a configuration, so it is meant for the standalone launch, not for a composable container shared with other nodes. The constructor refuses a configuration the server cannot serve (not six cameras, class names that are not the server's ten, a model config that is
 +not 900 x 1600 with `use_adj` and `adj_num 8`) before anything is contacted. Extra debug topics under `tt`: `debug/tt/{roundtrip_ms, server_total_ms, request_bytes, encode_ms}`.
 +`libautoware_tensorrt_bevdet_component.so` has `libautoware_tt_client.so` as a load-time dependency, also for `backend: tensorrt`.
 +
@@ -80,7 +80,7 @@ index 7f78dac610084448e57a5a73b0125db80b258dd6..481b750f82a09de6c7a9c3bc472e5dd5
  
  The model is trained on open-source dataset `NuScenes` and has poor generalization on its own dataset, If you want to use this model to infer your data, you need to retrain it.
 diff --git a/perception/autoware_tensorrt_bevdet/include/autoware/tensorrt_bevdet/bevdet_node.hpp b/perception/autoware_tensorrt_bevdet/include/autoware/tensorrt_bevdet/bevdet_node.hpp
-index 74dbc35b72aa18018f18624c7982345cf9b18c9e..97af00b9937389595cd2aa2dadf8f0256f20447b 100644
+index 74dbc35b72aa18018f18624c7982345cf9b18c9e..06b933f40cdbf9492d6ee2c2e3757c883437e8c2 100644
 --- a/perception/autoware_tensorrt_bevdet/include/autoware/tensorrt_bevdet/bevdet_node.hpp
 +++ b/perception/autoware_tensorrt_bevdet/include/autoware/tensorrt_bevdet/bevdet_node.hpp
 @@ -18,12 +18,14 @@
@@ -108,7 +108,7 @@ index 74dbc35b72aa18018f18624c7982345cf9b18c9e..97af00b9937389595cd2aa2dadf8f025
  class TRTBEVDetNode : public rclcpp::Node
  {
    /**
-@@ -83,6 +88,17 @@ private:
+@@ -83,6 +88,19 @@ private:
    std::shared_ptr<BEVDet> bevdet_;  ///< Object for performing object detection
  
    uchar * imgs_dev_ = nullptr;  ///< Device pointer for storing the images
@@ -119,6 +119,8 @@ index 74dbc35b72aa18018f18624c7982345cf9b18c9e..97af00b9937389595cd2aa2dadf8f025
 +  std::unique_ptr<TtBackend> tt_backend_;
 +  TtCallInfo last_tt_info_;
 +  FailureLogGate failure_log_;  ///< rate limit of the "detection failed" line under tt
++  FailureLogGate drop_log_;     ///< rate limit of the "implausible box(es) left out" line under tt
++  bool tt_timeout_defaulted_ = true;  ///< tt.request_timeout_ms was not set by the user (the start line says so)
 +  rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr pub_tt_roundtrip_;
 +  rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr pub_tt_server_total_;
 +  rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr pub_tt_request_bytes_;
@@ -126,7 +128,7 @@ index 74dbc35b72aa18018f18624c7982345cf9b18c9e..97af00b9937389595cd2aa2dadf8f025
    float score_threshold_;       ///< Score threshold for object detection
    bool has_twist_ = true;       /// wether set twist for objects
  
-@@ -163,6 +179,11 @@ private:
+@@ -163,6 +181,11 @@ private:
     */
    void initModel();
  
@@ -140,10 +142,10 @@ index 74dbc35b72aa18018f18624c7982345cf9b18c9e..97af00b9937389595cd2aa2dadf8f025
     */
 diff --git a/perception/autoware_tensorrt_bevdet/include/autoware/tensorrt_bevdet/tt_backend.hpp b/perception/autoware_tensorrt_bevdet/include/autoware/tensorrt_bevdet/tt_backend.hpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101ceadaaa83e9
+index 0000000000000000000000000000000000000000..c73037a601788bf72690febbba1038f5c92337c0
 --- /dev/null
 +++ b/perception/autoware_tensorrt_bevdet/include/autoware/tensorrt_bevdet/tt_backend.hpp
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,270 @@
 +// Copyright 2026 tt-autoware contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -175,6 +177,7 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +#include <cstddef>
 +#include <cstdint>
 +#include <memory>
++#include <optional>
 +#include <string>
 +#include <vector>
 +
@@ -243,8 +246,8 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +  std::string image_format{"jpeg"};       ///< "jpeg" (lossy), "png" (lossless) or "npy" (lossless, 4.3 MB per frame)
 +  int jpeg_quality{95};                   ///< 1 .. 100, used for jpeg
 +  int png_compression{1};                 ///< 0 .. 9, used for png
-+  bool blank_unread_rows{false};          ///< zero rows [0, unread_rows) before encoding (a size option; exact for this server's preprocessing, see the docs)
-+  int unread_rows{0};                     ///< rows of a frame the network never reads, from the model config (first_read_row - 2)
++  bool blank_unread_rows{false};          ///< zero rows [0, tt_effective_unread_rows) before encoding (a size option; exact for this server's preprocessing, see the docs)
++  int unread_rows{0};                     ///< rows of a frame the network never reads, from the model config (first_read_row - 2); a JPEG blanks fewer, see tt_effective_unread_rows
 +  std::string stream_id;                  ///< empty = default_stream_id(node_name) at construction
 +  bool new_stream_after_failure{false};   ///< after a failed request continue on a NEW stream id (a restart of the history)
 +  bool reset_on_stamp_regression{false};  ///< send stream.reset on a frame whose stamp is older than the previous one
@@ -273,6 +276,11 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +  std::int32_t label_id{0};
 +};
 +
++/// The rows that are actually zeroed when `blank_unread_rows` is on. Lossless transports (png, npy): `unread_rows`. JPEG: `unread_rows` rounded DOWN to a multiple of 16
++/// (the 16 x 16 chroma MCU of 4:2:0, which contains the 8 x 8 luma block): the encoder mixes the pixels of a block, so a blank that ends inside a block would spread into
++/// the first rows the network reads (review finding F2: 316 rows changed 2 of the 256 read rows; 304 changes none).
++int tt_effective_unread_rows(const TtBackendConfig & config);
++
 +/// What one successful call measured.
 +struct TtCallInfo
 +{
@@ -286,6 +294,9 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +{
 +  std::vector<TtBox> boxes;       ///< the server's order (score descending)
 +  TtCallInfo info;
++  std::size_t dropped_boxes{0};   ///< boxes of the reply left out because they are not plausible (size, position or speed beyond the bounds of parse_tt_reply); the rest of the set is used
++  std::string dropped_note;       ///< the first dropped box and why; empty when none was dropped
++  std::optional<TtCallInfo> late_warmup;  ///< set when this call first had to repeat a warm-up that had failed (the node logs "ready" then)
 +  std::int64_t stream_frame{0};   ///< reply meta.stream.frame: this stream's frame counter on the server
 +  std::int64_t stream_flag{0};    ///< reply meta.stream.flag
 +  bool stream_restart{false};     ///< the counter did not continue (server restart, stream evicted, or a frame the node gave up on was processed)
@@ -322,6 +333,9 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +  bool reset, double * encode_ms = nullptr);
 +
 +/// Reply -> boxes. The text of the error says what is wrong with the reply; `expected_stream_id` is the id the request carried.
++/// A reply that breaks the contract (shape, types, labels, meta, twist consistency) is refused as a whole. A box whose size, position or speed is beyond the plausible bounds
++/// (a size outside (0, 100] m, a centre beyond 200 m / 200 m / 50 m, a velocity component beyond 100 m/s) is DROPPED and counted (`dropped_boxes`), the other boxes are
++/// used; when every box of a non-empty reply is dropped the reply is refused (a server that is systematically wrong must not pass as an empty scene).
 +tl::expected<TtInference, std::string> parse_tt_reply(
 +  const nlohmann::json & reply, const TtBackendConfig & config, const std::string & expected_stream_id);
 +
@@ -371,6 +385,8 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +  /// with a calibration the server has not seen builds tables for 0.2 to 1.6 s; this call takes that hit so the first real frame does not.
 +  tl::expected<TtCallInfo, std::string> warm_up();
 +
++  /// A warm-up that failed is repeated at the start of the next infer() calls (on the twin stream, with the warm-up client's own deadline and backoff) and no real frame is sent
++  /// until one has succeeded; a node that never called warm_up() is not affected.
 +  /// `bgr`: the six BGR8 frames of the node (1600 x 900), `stamp_ns`: the front camera stamp (stream bookkeeping only).
 +  tl::expected<TtInference, std::string> infer(const std::vector<cv::Mat> & bgr, std::int64_t stamp_ns = 0);
 +
@@ -389,7 +405,8 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +  std::unique_ptr<tt_client::Client> client_;
 +  std::unique_ptr<tt_client::Client> warmup_client_;
 +  int stream_generation_{0};
-+  bool failed_since_last_ok_{false};
++  bool failed_since_last_ok_{false};      ///< a request that WAS sent failed (or its reply was refused): the next request starts a new stream under new_stream_after_failure
++  bool warm_up_pending_{false};           ///< the last warm_up() failed
 +  bool have_frame_{false};
 +  std::int64_t last_frame_{0};
 +  bool have_stamp_{false};
@@ -400,10 +417,10 @@ index 0000000000000000000000000000000000000000..b2c4addb713c3cf6101dc268e7101cea
 +
 +#endif  // AUTOWARE__TENSORRT_BEVDET__TT_BACKEND_HPP_
 diff --git a/perception/autoware_tensorrt_bevdet/package.xml b/perception/autoware_tensorrt_bevdet/package.xml
-index e5c70a6590ab7dd744fef54b96a6273aacb5289d..834f0b0c20cfa1032c8e8bf9a002a2912ea4fa68 100644
+index e5c70a6590ab7dd744fef54b96a6273aacb5289d..a91b5cb1bb33fb4fb19a252b00e38aa9da60f0b7 100644
 --- a/perception/autoware_tensorrt_bevdet/package.xml
 +++ b/perception/autoware_tensorrt_bevdet/package.xml
-@@ -12,7 +12,9 @@
+@@ -12,19 +12,30 @@
    <buildtool_depend>ament_cmake_auto</buildtool_depend>
    <buildtool_depend>autoware_cmake</buildtool_depend>
  
@@ -413,8 +430,29 @@ index e5c70a6590ab7dd744fef54b96a6273aacb5289d..834f0b0c20cfa1032c8e8bf9a002a291
    <depend>bevdet_vendor</depend>
    <depend>cv_bridge</depend>
    <depend>geometry_msgs</depend>
++  <depend>libexpected-dev</depend>
+   <depend>libopencv-dev</depend>
++  <depend>nlohmann-json-dev</depend>
+   <depend>rclcpp</depend>
+   <depend>rclcpp_components</depend>
+   <depend>sensor_msgs</depend>
+   <depend>tf2_geometry_msgs</depend>
+   <depend>visualization_msgs</depend>
++  <depend>yaml-cpp</depend>
+ 
++  <test_depend>ament_cmake_gtest</test_depend>
++  <test_depend>ament_index_cpp</test_depend>
+   <test_depend>ament_lint_auto</test_depend>
+   <test_depend>autoware_lint_common</test_depend>
++  <test_depend>python3</test_depend>
++  <test_depend>rcutils</test_depend>
++  <test_depend>tf2</test_depend>
++  <test_depend>tf2_ros</test_depend>
+ 
+   <export>
+     <build_type>ament_cmake</build_type>
 diff --git a/perception/autoware_tensorrt_bevdet/src/bevdet_node.cpp b/perception/autoware_tensorrt_bevdet/src/bevdet_node.cpp
-index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d0a5a7774 100644
+index b8fcbd904560c428102785693bc23d09f3db9053..cb0652e1e1cb793a6a22d49e316490d2daab475a 100644
 --- a/perception/autoware_tensorrt_bevdet/src/bevdet_node.cpp
 +++ b/perception/autoware_tensorrt_bevdet/src/bevdet_node.cpp
 @@ -16,6 +16,7 @@
@@ -455,7 +493,7 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
  TRTBEVDetNode::TRTBEVDetNode(const rclcpp::NodeOptions & node_options)
  : rclcpp::Node("tensorrt_bevdet_node", node_options)
  {
-@@ -66,6 +90,60 @@ TRTBEVDetNode::TRTBEVDetNode(const rclcpp::NodeOptions & node_options)
+@@ -66,6 +90,67 @@ TRTBEVDetNode::TRTBEVDetNode(const rclcpp::NodeOptions & node_options)
    img_h_ = src_size[0].as<size_t>();  // height
    img_w_ = src_size[1].as<size_t>();  // width
  
@@ -467,16 +505,23 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
 +      RCLCPP_ERROR(this->get_logger(), "%s", why.c_str());
 +      rclcpp::shutdown();
 +    };
-+    tt_config_.server_url = this->declare_parameter<std::string>("tt.server_url", "");
-+    tt_config_.request_timeout_ms = static_cast<int>(this->declare_parameter<std::int64_t>("tt.request_timeout_ms", 300));
-+    tt_config_.warmup_timeout_ms = static_cast<int>(this->declare_parameter<std::int64_t>("tt.warmup_timeout_ms", 10000));
-+    tt_config_.image_format = this->declare_parameter<std::string>("tt.image_format", "jpeg");
-+    tt_config_.jpeg_quality = static_cast<int>(this->declare_parameter<std::int64_t>("tt.jpeg_quality", 95));
-+    tt_config_.png_compression = static_cast<int>(this->declare_parameter<std::int64_t>("tt.png_compression", 1));
-+    tt_config_.blank_unread_rows = this->declare_parameter<bool>("tt.blank_unread_rows", false);
-+    tt_config_.stream_id = this->declare_parameter<std::string>("tt.stream_id", "");
-+    tt_config_.new_stream_after_failure = this->declare_parameter<bool>("tt.new_stream_after_failure", false);
-+    tt_config_.reset_on_stamp_regression = this->declare_parameter<bool>("tt.reset_on_stamp_regression", false);
++    try {
++      // an integer parameter given as a YAML double (request_timeout_ms: 300.0) is a type error of declare_parameter: refuse with a message, do not throw out of the constructor
++      tt_timeout_defaulted_ = this->get_node_parameters_interface()->get_parameter_overrides().count("tt.request_timeout_ms") == 0;
++      tt_config_.server_url = this->declare_parameter<std::string>("tt.server_url", "");
++      tt_config_.request_timeout_ms = static_cast<int>(this->declare_parameter<std::int64_t>("tt.request_timeout_ms", 300));
++      tt_config_.warmup_timeout_ms = static_cast<int>(this->declare_parameter<std::int64_t>("tt.warmup_timeout_ms", 10000));
++      tt_config_.image_format = this->declare_parameter<std::string>("tt.image_format", "jpeg");
++      tt_config_.jpeg_quality = static_cast<int>(this->declare_parameter<std::int64_t>("tt.jpeg_quality", 95));
++      tt_config_.png_compression = static_cast<int>(this->declare_parameter<std::int64_t>("tt.png_compression", 1));
++      tt_config_.blank_unread_rows = this->declare_parameter<bool>("tt.blank_unread_rows", false);
++      tt_config_.stream_id = this->declare_parameter<std::string>("tt.stream_id", "");
++      tt_config_.new_stream_after_failure = this->declare_parameter<bool>("tt.new_stream_after_failure", false);
++      tt_config_.reset_on_stamp_regression = this->declare_parameter<bool>("tt.reset_on_stamp_regression", false);
++    } catch (const std::exception & e) {
++      refuse(std::string("backend tt: a tt.* parameter has the wrong type or value: ") + e.what());
++      return;
++    }
 +    const auto model_config = load_tt_model_config(model_config_);
 +    if (!model_config) {
 +      refuse("backend tt: " + model_config.error());
@@ -516,7 +561,7 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
    startCameraInfoSubscription();
  
    // Create publishers for detected objects and markers
-@@ -86,6 +164,11 @@ void TRTBEVDetNode::initModel()
+@@ -86,6 +171,11 @@ void TRTBEVDetNode::initModel()
  {
    RCLCPP_INFO_STREAM(this->get_logger(), "Successfully loaded config!");
  
@@ -528,7 +573,7 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
    inference_input_.param = camParams(cams_intrin_, cams2ego_rot_, cams2ego_trans_);
  
    RCLCPP_INFO_STREAM(this->get_logger(), "Successfully loaded image params!");
-@@ -100,12 +183,51 @@ void TRTBEVDetNode::initModel()
+@@ -100,12 +190,53 @@ void TRTBEVDetNode::initModel()
      reinterpret_cast<void **>(&imgs_dev_), img_n_ * 3 * img_w_ * img_h_ * sizeof(uchar)));
  }
  
@@ -553,8 +598,10 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
 +    return;
 +  }
 +  RCLCPP_INFO(
-+    this->get_logger(), "backend tt: inference on %s, deadline %d ms, %s upload, stream %s", tt_backend_->server_url().c_str(),
-+    tt_config_.request_timeout_ms, tt_config_.image_format.c_str(), tt_backend_->stream_id().c_str());
++    this->get_logger(), "backend tt: inference on %s, deadline %d ms%s, %s upload, stream %s", tt_backend_->server_url().c_str(),
++    tt_config_.request_timeout_ms,
++    tt_timeout_defaulted_ ? " (the draft default, not measured: set tt.request_timeout_ms after the idle round-trip measurement, docs/phase3/bevdet-design.md 5.3)" : "",
++    tt_config_.image_format.c_str(), tt_backend_->stream_id().c_str());
 +  // the first request with a calibration the server has not seen costs 0.2 to 1.6 s: pay it here, on a stream of its own, not on the first frame
 +  const auto warm = tt_backend_->warm_up();
 +  if (warm) {
@@ -580,7 +627,7 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
      startImageSubscription();
      initialization_check_timer_->cancel();
      initialization_check_timer_.reset();
-@@ -197,14 +319,51 @@ void TRTBEVDetNode::callback(
+@@ -197,14 +328,64 @@ void TRTBEVDetNode::callback(
    imgs.emplace_back(cloneAndResize(msg_b_img));
    imgs.emplace_back(cloneAndResize(msg_br_img));
  
@@ -598,6 +645,19 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
 +        RCLCPP_ERROR(this->get_logger(), "detection failed: %s", inferred.error().c_str());
 +      }
 +      return;
++    }
++    if (inferred->late_warmup) {
++      RCLCPP_INFO(
++        this->get_logger(), "bevdet tt: ready (late warm-up %.0f ms, server total %.0f ms, request %zu bytes)", inferred->late_warmup->roundtrip_ms,
++        inferred->late_warmup->server_total_ms, inferred->late_warmup->request_bytes);
++    }
++    if (inferred->dropped_boxes > 0) {
++      // one implausible box does not cost the frame; the line is rate limited like the failure line
++      const auto decision = drop_log_.admit(FailureLogGate::Clock::now());
++      if (decision.log) {
++        RCLCPP_WARN(
++          this->get_logger(), "bevdet tt: %zu implausible box(es) left out of this set, the rest is used (%s)", inferred->dropped_boxes, inferred->dropped_note.c_str());
++      }
 +    }
 +    if (inferred->stream_restart) {
 +      RCLCPP_ERROR(this->get_logger(), "bevdet tt: stream restart: %s", inferred->stream_note.c_str());
@@ -639,10 +699,10 @@ index b8fcbd904560c428102785693bc23d09f3db9053..bd188f807453cb6dd4cc616d30a4a42d
    bevdet_objects.header.frame_id = "base_link";
 diff --git a/perception/autoware_tensorrt_bevdet/src/tt_backend.cpp b/perception/autoware_tensorrt_bevdet/src/tt_backend.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef39556202cbea96
+index 0000000000000000000000000000000000000000..bcdbdf95d3399adafb55aeeabd26058801dac92c
 --- /dev/null
 +++ b/perception/autoware_tensorrt_bevdet/src/tt_backend.cpp
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,911 @@
 +// Copyright 2026 tt-autoware contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -830,9 +890,10 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +{
 +  const cv::Mat * source = &bgr;
 +  cv::Mat blanked;
-+  if (config.blank_unread_rows && config.unread_rows > 0) {
++  const int blank_rows = config.blank_unread_rows ? tt_effective_unread_rows(config) : 0;
++  if (blank_rows > 0) {
 +    blanked = bgr.clone();  // the node's frames are shared with nobody afterwards, but the writer does not modify its input
-+    blanked.rowRange(0, config.unread_rows).setTo(cv::Scalar::all(0));
++    blanked.rowRange(0, blank_rows).setTo(cv::Scalar::all(0));
 +    source = &blanked;
 +  }
 +  if (config.image_format == "jpeg") {
@@ -1027,6 +1088,14 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +      ", the server serves use_adj true with 8 history frames");
 +  }
 +  return {};
++}
++
++int tt_effective_unread_rows(const TtBackendConfig & config)
++{
++  if (config.unread_rows <= 0) {
++    return 0;
++  }
++  return config.image_format == "jpeg" ? config.unread_rows / 16 * 16 : config.unread_rows;
 +}
 +
 +std::string default_stream_id(const std::string & node_name)
@@ -1307,16 +1376,25 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +      if (!finite_number(*yaw_json, yaw) || std::abs(yaw) > 3.1417) {
 +        return tl::make_unexpected(at + "yaw is missing, not finite or outside [-pi, pi]");
 +      }
-+      for (int k = 0; k < 3; ++k) {
++      // plausibility bounds: a box beyond them is left out (one box is not worth a whole frame), the other boxes are used; see parse_tt_reply in the header
++      std::string implausible;
++      for (int k = 0; k < 3 && implausible.empty(); ++k) {
 +        if (!((*size)[static_cast<std::size_t>(k)] > 0.0 && (*size)[static_cast<std::size_t>(k)] <= 100.0)) {
-+          return tl::make_unexpected(at + "size[" + std::to_string(k) + "] is not in (0, 100] metres");
++          implausible = "size[" + std::to_string(k) + "] " + std::to_string((*size)[static_cast<std::size_t>(k)]) + " is not in (0, 100] metres";
 +        }
 +      }
-+      if (std::abs((*center)[0]) > 200.0 || std::abs((*center)[1]) > 200.0 || std::abs((*center)[2]) > 50.0) {
-+        return tl::make_unexpected(at + "center is not a position near the vehicle (beyond 200 m or 50 m of height)");
++      if (implausible.empty() && (std::abs((*center)[0]) > 200.0 || std::abs((*center)[1]) > 200.0 || std::abs((*center)[2]) > 50.0)) {
++        implausible = "center is not a position near the vehicle (beyond 200 m or 50 m of height)";
 +      }
-+      if (std::abs((*velocity)[0]) > 100.0 || std::abs((*velocity)[1]) > 100.0) {
-+        return tl::make_unexpected(at + "velocity is not a speed in m/s (beyond 100)");
++      if (implausible.empty() && (std::abs((*velocity)[0]) > 100.0 || std::abs((*velocity)[1]) > 100.0)) {
++        implausible = "velocity is not a speed in m/s (beyond 100)";
++      }
++      if (!implausible.empty()) {
++        if (result.dropped_boxes == 0) {
++          result.dropped_note = at + implausible;
++        }
++        ++result.dropped_boxes;
++        continue;
 +      }
 +      // twist: the node's own formula is applied by the node; the reply's twist is only a consistency check (the server rounds yaw and velocity)
 +      if (!twist_json->is_object()) {
@@ -1352,6 +1430,9 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +      box.score = static_cast<float>(score);
 +      box.label_id = static_cast<std::int32_t>(id);
 +      result.boxes.push_back(box);
++    }
++    if (result.boxes.empty() && result.dropped_boxes > 0) {
++      return tl::make_unexpected("every one of the " + std::to_string(result.dropped_boxes) + " detections is implausible, the reply is refused (first: " + result.dropped_note + ")");
 +    }
 +    const auto * timing = member(reply, "timing_ms");
 +    if (timing != nullptr && timing->is_object()) {
@@ -1409,6 +1490,7 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +
 +tl::expected<TtCallInfo, std::string> TtBackend::warm_up()
 +{
++  warm_up_pending_ = true;  // cleared below when the server answered; infer() repeats a warm-up that failed
 +  try {
 +    const std::string warm_id = base_stream_id_ + "-warmup";
 +    const std::vector<cv::Mat> black(static_cast<std::size_t>(TT_NUM_CAMERAS), cv::Mat::zeros(config_.image_height, config_.image_width, CV_8UC3));
@@ -1429,6 +1511,7 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +    }
 +    info.server_total_ms = parsed->info.server_total_ms;
 +    info.request_bytes = body->size();
++    warm_up_pending_ = false;
 +    return info;
 +  } catch (const std::exception & e) {
 +    return tl::make_unexpected(std::string("tt warm-up: unexpected exception: ") + e.what());
@@ -1448,22 +1531,50 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +    if (stamp_regression && config_.reset_on_stamp_regression) {
 +      reset = true;
 +    }
-+    if (failed_since_last_ok_ && config_.new_stream_after_failure) {
-+      ++stream_generation_;
-+      stream_id_ = base_stream_id_ + "#" + std::to_string(stream_generation_);
-+      have_frame_ = false;
++    // a warm-up that failed (the server was still booting, or the table build outlasted its deadline) is repeated before any real frame is sent: the first real request
++    // of a calibration the server has not seen would miss the production deadline, arm the drain guard and the server would still process it (review finding F3)
++    std::optional<TtCallInfo> late_warmup;
++    if (warm_up_pending_) {
++      const auto warm = warm_up();
++      if (!warm) {
++        return tl::make_unexpected("tt: no frame is sent before the warm-up has succeeded (" + warm.error() + ")");
++      }
++      late_warmup = *warm;
 +    }
++    // while the client answers `backoff` (Down with the backoff pending, the 200 ms drain guard) no request would leave the node: do not encode six frames for it
++    // (review finding F4; the client's own check is repeated inside predict, this is the same condition read one moment earlier)
++    const auto status = client_->status();
++    if (status.guard_remaining.count() > 0) {
++      return tl::make_unexpected(tt::describe(tt::Error{tt::Error::Backoff, 0, "draining after a timeout, " + std::to_string(status.guard_remaining.count()) + " ms left"}));
++    }
++    if (status.state == tt::State::Down && status.next_probe_in.count() > 0) {
++      std::string text = "down, next probe in " + std::to_string(status.next_probe_in.count()) + " ms";
++      if (status.last_error) {
++        text += " (last error " + tt::describe(*status.last_error) + ")";
++      }
++      return tl::make_unexpected(tt::describe(tt::Error{tt::Error::Backoff, 0, text}));
++    }
++    // opt-in: the first request after a failed one continues on a NEW stream id (the history restarts); the id is committed only once the request is built, so a frame that
++    // cannot be encoded (nothing sent, the server's history untouched) neither starts a stream generation nor leaves the failure flag set (review finding F6)
++    const bool new_stream = failed_since_last_ok_ && config_.new_stream_after_failure;
++    const std::string request_stream_id = new_stream ? base_stream_id_ + "#" + std::to_string(stream_generation_ + 1) : stream_id_;
 +    TtCallInfo info;
-+    const auto body = build_tt_request(bgr, config_, calibration_json_, stream_id_, reset, &info.encode_ms);
++    const auto body = build_tt_request(bgr, config_, calibration_json_, request_stream_id, reset, &info.encode_ms);
 +    if (!body) {
-+      failed_since_last_ok_ = true;
 +      return tl::make_unexpected("tt: " + body.error());
++    }
++    if (new_stream) {
++      ++stream_generation_;
++      stream_id_ = request_stream_id;
++      have_frame_ = false;
++      failed_since_last_ok_ = false;
 +    }
 +    const auto start = std::chrono::steady_clock::now();
 +    const auto reply = client_->predict(*body);
 +    info.roundtrip_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 +    if (!reply) {
-+      failed_since_last_ok_ = true;
++      // a Backoff answer means that no I/O happened (the state changed between the check above and the call): nothing was sent
++      failed_since_last_ok_ = reply.error().kind != tt::Error::Backoff || failed_since_last_ok_;
 +      return tl::make_unexpected(tt::describe(reply.error()));
 +    }
 +    auto parsed = parse_tt_reply(*reply, config_, stream_id_);
@@ -1471,6 +1582,7 @@ index 0000000000000000000000000000000000000000..986e6d7bba2d7b783492c74eef395562
 +      failed_since_last_ok_ = true;
 +      return tl::make_unexpected("tt: " + parsed.error());
 +    }
++    parsed->late_warmup = late_warmup;
 +    failed_since_last_ok_ = false;
 +    info.server_total_ms = parsed->info.server_total_ms;
 +    info.request_bytes = body->size();
@@ -2076,7 +2188,7 @@ index 0000000000000000000000000000000000000000..6e67e441b7328507a672f360147b34c3
 +if __name__ == "__main__":
 +    main(sys.argv[1] if len(sys.argv) > 1 else ".")
 diff --git a/perception/autoware_tensorrt_bevdet/test/fake_bevdet_server.py b/perception/autoware_tensorrt_bevdet/test/fake_bevdet_server.py
-new file mode 100755
+new file mode 100644
 index 0000000000000000000000000000000000000000..cdd4542677081e51a053463a7b1d504527f68fb7
 --- /dev/null
 +++ b/perception/autoware_tensorrt_bevdet/test/fake_bevdet_server.py
@@ -2760,10 +2872,10 @@ index 0000000000000000000000000000000000000000..cdd4542677081e51a053463a7b1d5045
 +    main()
 diff --git a/perception/autoware_tensorrt_bevdet/test/tt_backend_test.cpp b/perception/autoware_tensorrt_bevdet/test/tt_backend_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..75c29d705ba0960aff52d197bc567ac15a355389
+index 0000000000000000000000000000000000000000..8bf1bf35624a5e77c462afb1508dbd4b48dc64e4
 --- /dev/null
 +++ b/perception/autoware_tensorrt_bevdet/test/tt_backend_test.cpp
-@@ -0,0 +1,2140 @@
+@@ -0,0 +1,2451 @@
 +// Copyright 2026 tt-autoware contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -3338,6 +3450,48 @@ index 0000000000000000000000000000000000000000..75c29d705ba0960aff52d197bc567ac1
 +  }
 +}
 +
++TEST(TtRequest, AJpegBlanksWholeSixteenRowBlocksSoThatTheRowsTheNetworkReadsStayExact)
++{
++  // review finding F2: a JPEG mixes the pixels of an 8 x 8 luma block and a 16 x 16 chroma MCU, so a blank that ends at row 316 (inside the block 312..319 and the MCU 304..319)
++  // changed 2 of the 256 rows the network reads (the first one is row 318). The writer rounds the blank down to a multiple of 16 for a JPEG only.
++  const auto model = load_tt_model_config(model_config_file());
++  ASSERT_TRUE(model.has_value()) << model.error();
++  auto c = valid_config();
++  c.unread_rows = model->first_read_row - 2;
++  c.image_format = "jpeg";
++  EXPECT_EQ(tt_effective_unread_rows(c), 304);
++  c.image_format = "png";
++  EXPECT_EQ(tt_effective_unread_rows(c), 316) << "a lossless transport is exact at the row";
++  c.image_format = "npy";
++  EXPECT_EQ(tt_effective_unread_rows(c), 316);
++  c.image_format = "jpeg";
++  c.unread_rows = 320;
++  EXPECT_EQ(tt_effective_unread_rows(c), 320);
++  c.unread_rows = 15;
++  EXPECT_EQ(tt_effective_unread_rows(c), 0) << "less than one block: nothing to blank";
++  c.unread_rows = 0;
++  EXPECT_EQ(tt_effective_unread_rows(c), 0);
++
++  // a picture with detail in every block (the worst case for the mixing): uniform noise
++  cv::Mat noise(TT_SRC_HEIGHT, TT_SRC_WIDTH, CV_8UC3);
++  cv::RNG rng(12345);
++  rng.fill(noise, cv::RNG::UNIFORM, 0, 256);
++  const std::vector<cv::Mat> frames(6, noise);
++  c.unread_rows = model->first_read_row - 2;
++  c.jpeg_quality = 95;
++  const auto decode = [&](const TtBackendConfig & config) {
++    const json body = request_body(config, frames);
++    return cv::imdecode(bytes_of(decode_image_of(body, 1)), cv::IMREAD_COLOR);
++  };
++  const cv::Mat plain = decode(c);
++  c.blank_unread_rows = true;
++  const cv::Mat blanked = decode(c);
++  ASSERT_EQ(blanked.size(), plain.size());
++  EXPECT_EQ(cv::countNonZero(blanked.rowRange(0, 300).reshape(1)), 0) << "the blank is a blank";
++  EXPECT_EQ(cv::countNonZero(blanked.rowRange(model->first_read_row, TT_SRC_HEIGHT).reshape(1) != plain.rowRange(model->first_read_row, TT_SRC_HEIGHT).reshape(1)), 0)
++    << "every row the network reads (from " << model->first_read_row << " on) decodes exactly as without the blank";
++}
++
 +TEST(TtRequest, CalibrationIsTheNodesKAndTfBitForBitAndStableAcrossRequests)
 +{
 +  const auto cameras = test_cameras();
@@ -3623,22 +3777,73 @@ index 0000000000000000000000000000000000000000..75c29d705ba0960aff52d197bc567ac1
 +  refused([](json & r) { r["detections"][0]["score"] = "high"; }, "score");
 +  refused([](json & r) { r["detections"][3]["center"] = json::array({1.0, 2.0}); }, "center");
 +  refused([](json & r) { r["detections"][3]["center"][1] = nullptr; }, "center[1]");
-+  refused([](json & r) { r["detections"][3]["center"][0] = 1e9; }, "near the vehicle");
-+  refused([](json & r) { r["detections"][4]["size"][2] = 0.0; }, "size[2]");
-+  refused([](json & r) { r["detections"][4]["size"][0] = -4.0; }, "size[0]");
-+  refused([](json & r) { r["detections"][4]["size"][1] = 300.0; }, "size[1]");
 +  refused([](json & r) { r["detections"][5].erase("size"); }, "missing");
 +  refused([](json & r) { r["detections"][5].erase("twist"); }, "missing");
 +  refused([](json & r) { r["detections"][5]["yaw"] = 4.0; }, "yaw");
 +  refused([](json & r) { r["detections"][5]["yaw"] = "left"; }, "yaw");
 +  refused([](json & r) { r["detections"][6]["velocity"] = json::array({1.0}); }, "velocity");
-+  refused([](json & r) { r["detections"][6]["velocity"][0] = 1000.0; }, "velocity");
 +  refused([](json & r) { r["detections"][0]["twist"]["linear_x"] = 9.0; }, "linear_x");
 +  refused([](json & r) { r["detections"][0]["twist"]["angular_z"] = 0.0; }, "angular_z");
 +  refused([](json & r) { r["detections"][0]["twist"] = 3; }, "twist");
 +  refused([](json & r) { r["detections"][7] = 5; }, "not an object");
 +  // (JSON text has no NaN: a non-finite value comes as null, which is not a number)
 +  refused([](json & r) { r["detections"][0]["yaw"] = nullptr; }, "yaw");
++}
++
++TEST(TtReply, AnImplausibleBoxIsLeftOutNotTheFrame)
++{
++  // review finding F5: one box beyond the plausibility bounds (size, position, speed) used to cost the whole set; now only that box is dropped, counted and named
++  const json sample = load_json(data_file("bevdet_reply_sample.json"));
++  const auto config = reply_config();
++  const std::size_t n = sample["detections"].size();
++  ASSERT_GE(n, 8u);
++  const auto dropped = [&](const std::function<void(json &)> & change, std::size_t index, const std::string & part) {
++    json reply = sample;
++    change(reply["detections"][index]);
++    const auto r = parse_tt_reply(reply, config, kStream);
++    ASSERT_TRUE(r.has_value()) << part << ": " << (r ? "" : r.error());
++    EXPECT_EQ(r->dropped_boxes, 1u) << part;
++    EXPECT_EQ(r->boxes.size(), n - 1) << part << ": the rest of the set is used";
++    EXPECT_TRUE(contains(r->dropped_note, "detections[" + std::to_string(index) + "]")) << r->dropped_note;
++    EXPECT_TRUE(contains(r->dropped_note, part)) << r->dropped_note << " lacks " << part;
++  };
++  dropped([](json & d) { d["center"][0] = 1e9; }, 3, "near the vehicle");
++  dropped([](json & d) { d["center"][2] = 60.0; }, 3, "near the vehicle");
++  dropped([](json & d) { d["size"][2] = 0.0; }, 4, "size[2]");
++  dropped([](json & d) { d["size"][0] = -4.0; }, 4, "size[0]");
++  dropped([](json & d) { d["size"][1] = 300.0; }, 4, "size[1]");
++  dropped([](json & d) { d["velocity"][0] = 1000.0; }, 6, "velocity");
++  dropped([](json & d) { d["velocity"][1] = -101.0; d["twist"]["linear_x"] = 0.0; }, 6, "velocity");  // a box that is dropped is not held to the twist check
++  {
++    // the box that is left out is the offending one, not a neighbour
++    json reply = sample;
++    reply["detections"][2]["size"][0] = 500.0;
++    const auto r = parse_tt_reply(reply, config, kStream);
++    ASSERT_TRUE(r.has_value());
++    const auto & kept = reply["detections"];
++    std::size_t k = 0;
++    for (std::size_t i = 0; i < n; ++i) {
++      if (i == 2) {
++        continue;
++      }
++      EXPECT_FLOAT_EQ(r->boxes[k].x, static_cast<float>(kept[i]["center"][0].get<double>())) << "box " << i;
++      ++k;
++    }
++  }
++  {
++    // a reply whose every box is implausible is a server that is wrong, not an empty scene: refused
++    json reply = sample;
++    for (auto & d : reply["detections"]) {
++      d["center"][0] = 1e9;
++    }
++    const auto r = parse_tt_reply(reply, config, kStream);
++    ASSERT_FALSE(r.has_value());
++    EXPECT_TRUE(contains(r.error(), "every one of the " + std::to_string(n))) << r.error();
++  }
++  // a structural defect is still refused as a whole, whatever the other boxes are
++  json reply = sample;
++  reply["detections"][1]["size"] = json::array({1.0, 2.0});
++  EXPECT_FALSE(parse_tt_reply(reply, config, kStream).has_value());
 +}
 +
 +TEST(TtReply, TheServersAutowareLabelIsOnlyACrossCheckAndTheNodesMappingDecides)
@@ -3982,6 +4187,180 @@ index 0000000000000000000000000000000000000000..75c29d705ba0960aff52d197bc567ac1
 +  server_.stop();
 +  const auto dead = backend.warm_up();
 +  EXPECT_FALSE(dead.has_value());
++}
++
++TEST_F(TtBackendTest, AWarmUpThatFailedIsRepeatedBeforeTheFirstRealFrameIsSent)
++{
++  // review finding F3: a warm-up that failed (server still booting) used to be forgotten, and the table build of the node's calibration then landed on the first real frame
++  auto config = valid_config(server_.url());
++  config.request_timeout_ms = 2000;
++  config.warmup_timeout_ms = 2000;
++  config.stream_id = "late-warm";
++  TtBackend backend(config, test_cameras());
++  server_.ctl({{"predict", {{"status", 500}, {"detail", "inference failed: RuntimeError: still booting"}}}});
++  ASSERT_FALSE(backend.warm_up().has_value());
++  const auto refused = backend.infer(six_frames(), 1);
++  ASSERT_FALSE(refused.has_value());
++  EXPECT_TRUE(contains(refused.error(), "warm-up")) << refused.error();
++  EXPECT_FALSE(server_.stats()["streams"].contains("late-warm")) << "no real frame reaches the server before a warm-up has succeeded";
++  server_.ctl({{"predict", json::object()}});
++  std::optional<TtInference> served;
++  for (int i = 0; i < 60 && !served; ++i) {  // the warm-up client may be in its backoff for a moment
++    std::this_thread::sleep_for(100ms);
++    const auto r = backend.infer(six_frames(), 2 + i);
++    if (r) {
++      served = *r;
++    }
++  }
++  ASSERT_TRUE(served.has_value());
++  EXPECT_TRUE(served->late_warmup.has_value()) << "the call that had to repeat the warm-up says so (the node logs 'ready')";
++  EXPECT_EQ(served->stream_frame, 0) << "the production stream starts at frame 0 after the warm-up on its twin";
++  const json streams = server_.stats()["streams"];
++  EXPECT_TRUE(streams.contains("late-warm-warmup"));
++  EXPECT_TRUE(streams.contains("late-warm"));
++  const auto next = backend.infer(six_frames(), 1000);
++  ASSERT_TRUE(next.has_value()) << next.error();
++  EXPECT_FALSE(next->late_warmup.has_value()) << "the warm-up is repeated only while it is pending";
++}
++
++TEST_F(TtBackendTest, ABackendThatNeverWarmedUpSendsItsFirstRealFrameAsBefore)
++{
++  auto config = valid_config(server_.url());
++  config.request_timeout_ms = 2000;
++  TtBackend backend(config, test_cameras());
++  const auto r = backend.infer(six_frames(), 1);
++  ASSERT_TRUE(r.has_value()) << r.error();
++  EXPECT_FALSE(r->late_warmup.has_value());
++  EXPECT_EQ(server_.stats()["predict_count"], 1);
++}
++
++TEST_F(TtBackendTest, TheWarmUpFramesAreBlack)
++{
++  // review finding F7: the content of the warm-up frames was not checked (frames of ones passed every test)
++  auto config = valid_config(server_.url());
++  config.image_format = "npy";  // the fake records the crc32 of the decoded pixels of a .npy image
++  config.warmup_timeout_ms = 8000;
++  config.stream_id = "black";
++  TtBackend backend(config, test_cameras());
++  ASSERT_TRUE(backend.warm_up().has_value());
++  const std::vector<std::uint8_t> zeros(static_cast<std::size_t>(TT_SRC_HEIGHT) * TT_SRC_WIDTH * 3, 0);
++  const json rq = server_.stats()["requests"][0];
++  ASSERT_EQ(rq["images"].size(), 6u);
++  for (int i = 0; i < 6; ++i) {
++    EXPECT_EQ(rq["images"][static_cast<std::size_t>(i)]["pixel_crc32"].get<std::uint32_t>(), crc32(zeros.data(), zeros.size())) << "camera " << i;
++  }
++  EXPECT_EQ(rq["stream"]["id"], "black-warmup");
++}
++
++TEST_F(TtBackendTest, AnEqualStampIsNotARegression)
++{
++  // review finding F7: 'stamp <= last' instead of 'stamp < last' passed every test; a duplicated stamp must not reset the history
++  for (const bool opt_in : {false, true}) {
++    server_.ctl({{"reset", true}});
++    auto c = valid_config(server_.url());
++    c.request_timeout_ms = 2000;
++    c.reset_on_stamp_regression = opt_in;
++    c.stream_id = opt_in ? "equal-on" : "equal-off";
++    TtBackend backend(c, test_cameras());
++    ASSERT_TRUE(backend.infer(six_frames(), 5000).has_value());
++    const auto again = backend.infer(six_frames(), 5000);
++    ASSERT_TRUE(again.has_value());
++    EXPECT_FALSE(again->stamp_regression);
++    const json stats = server_.stats();
++    EXPECT_EQ(stats["requests"][1]["stream"]["reset"], false) << "a duplicated stamp never resets the stream, tt.reset_on_stamp_regression or not";
++  }
++}
++
++TEST_F(TtBackendTest, ABlockedClientDoesNotEncodeTheFrame)
++{
++  // review finding F4: while the client answers `backoff` (drain guard, Down with the backoff pending) no request leaves, so six frames are not encoded for it.
++  // Observable: a set of frames that cannot be encoded is answered with the client's backoff, not with the encoder's complaint.
++  auto c = valid_config(server_.url());
++  c.request_timeout_ms = 400;
++  TtBackend backend(c, test_cameras());
++  bool warm = false;
++  for (int i = 0; i < 20 && !warm; ++i) {
++    warm = backend.infer(six_frames()).has_value();
++    if (!warm) {
++      std::this_thread::sleep_for(200ms);
++    }
++  }
++  ASSERT_TRUE(warm);
++  server_.ctl({{"predict", {{"delay_ms", 1500}}}});
++  ASSERT_FALSE(backend.infer(six_frames()).has_value());  // timeout: the drain guard is armed
++  auto frames = six_frames();
++  frames[3] = cv::Mat::zeros(1080, 1920, CV_8UC3);
++  const auto blocked = backend.infer(frames);
++  ASSERT_FALSE(blocked.has_value());
++  EXPECT_TRUE(contains(blocked.error(), "backoff")) << blocked.error();
++  EXPECT_TRUE(contains(blocked.error(), "draining")) << blocked.error();
++  EXPECT_FALSE(contains(blocked.error(), "frame 3")) << "the frames were not looked at: " << blocked.error();
++  // once the guard has ended the same set is looked at (and refused by the writer, without I/O)
++  server_.ctl({{"predict", json::object()}});
++  bool looked_at = false;
++  for (int i = 0; i < 100 && !looked_at; ++i) {
++    std::this_thread::sleep_for(100ms);
++    const auto r = backend.infer(frames);
++    looked_at = !r.has_value() && contains(r.error(), "frame 3");
++  }
++  EXPECT_TRUE(looked_at);
++}
++
++TEST_F(TtBackendTest, AFrameThatCannotBeEncodedDoesNotStartAStreamGeneration)
++{
++  // review finding F6: with tt.new_stream_after_failure a frame that never left the node (nothing sent, the server's history untouched) must not move the stream on
++  auto c = valid_config(server_.url());
++  c.request_timeout_ms = 2000;
++  c.new_stream_after_failure = true;
++  c.stream_id = "gen";
++  TtBackend backend(c, test_cameras());
++  ASSERT_TRUE(backend.infer(six_frames()).has_value());
++  server_.ctl({{"predict_queue", json::array({{{"status", 500}, {"detail", "inference failed: RuntimeError: boom"}}})}});
++  ASSERT_FALSE(backend.infer(six_frames()).has_value());  // a request that WAS sent and failed
++  auto bad = six_frames();
++  bad[3] = cv::Mat::zeros(1080, 1920, CV_8UC3);
++  for (int i = 0; i < 3; ++i) {
++    const auto r = backend.infer(bad);
++    ASSERT_FALSE(r.has_value());
++    EXPECT_TRUE(contains(r.error(), "frame 3")) << r.error();
++  }
++  EXPECT_EQ(backend.stream_id(), "gen") << "no request was sent, so no new stream yet";
++  const auto next = backend.infer(six_frames());
++  ASSERT_TRUE(next.has_value()) << next.error();
++  EXPECT_EQ(backend.stream_id(), "gen#1") << "one failure, one new generation";
++  EXPECT_EQ(next->stream_frame, 0);
++  EXPECT_EQ(server_.stats()["requests"].back()["stream"]["id"], "gen#1");
++  const auto after = backend.infer(six_frames());
++  ASSERT_TRUE(after.has_value());
++  EXPECT_EQ(backend.stream_id(), "gen#1") << "success: the stream continues";
++  EXPECT_EQ(after->stream_frame, 1);
++}
++
++TEST_F(TtBackendTest, ImplausibleBoxesCostTheBoxNotTheFrameAndNeverTheDownGate)
++{
++  // review finding F5 (and the reviewer's claim that a refused reply counts toward the Down gate: it does not, the client has answered fine)
++  const json sample = load_json(data_file("bevdet_reply_sample.json"));
++  json good = sample["detections"][0];
++  json bad = sample["detections"][1];
++  bad["velocity"] = json::array({150.0, 0.0});
++  auto c = valid_config(server_.url());
++  c.request_timeout_ms = 2000;
++  TtBackend backend(c, test_cameras());
++  server_.ctl({{"predict", {{"patch", {{"detections", json::array({good, bad})}, {"num_detections", 2}}}}}});
++  const auto mixed = backend.infer(six_frames());
++  ASSERT_TRUE(mixed.has_value()) << mixed.error();
++  EXPECT_EQ(mixed->boxes.size(), 1u);
++  EXPECT_EQ(mixed->dropped_boxes, 1u);
++  EXPECT_TRUE(contains(mixed->dropped_note, "velocity")) << mixed->dropped_note;
++  server_.ctl({{"predict", {{"patch", {{"detections", json::array({bad})}, {"num_detections", 1}}}}}});
++  for (int i = 0; i < 5; ++i) {
++    const auto r = backend.infer(six_frames());
++    ASSERT_FALSE(r.has_value());
++    EXPECT_TRUE(contains(r.error(), "every one of the 1 detections")) << r.error();
++  }
++  const auto status = backend.client_status();
++  EXPECT_EQ(status.state, tt::State::Up) << "five refused replies in a row: the client's Down gate counts failed calls, and these calls succeeded";
++  EXPECT_EQ(status.consecutive_failures, 0);
 +}
 +
 +TEST_F(TtBackendTest, StreamIdsAreUniquePerProcessAndPerInstance)
@@ -4806,6 +5185,48 @@ index 0000000000000000000000000000000000000000..75c29d705ba0960aff52d197bc567ac1
 +    served = spin_until([&] { return !objects_.empty(); }, 700ms);
 +  }
 +  EXPECT_TRUE(served) << "the Down gate of the client takes over after a failed warm-up";
++  EXPECT_EQ(log.count_infos("tensorrt_bevdet", "bevdet tt: ready (late warm-up"), 1u) << "review finding F3: the warm-up is repeated by the first frames and the node says when it has succeeded";
++  EXPECT_EQ(server_.stats()["streams"].size(), 2u) << "the twin stream (warm-up) and the production stream";
++}
++
++TEST_F(NodeTest, TheStartLineSaysWhenTheDeadlineIsTheUnmeasuredDefault)
++{
++  // review finding F1: the 300 ms default is the draft of the design (no real server has been measured); the line a run's log is read for must not let it pass as a measured value
++  LogCapture log;
++  ASSERT_TRUE(start_node(node_options(server_.url())));
++  ASSERT_TRUE(wait_ready());
++  const auto lines = log.texts(RCUTILS_LOG_SEVERITY_INFO, "tensorrt_bevdet", "backend tt: inference on");
++  ASSERT_EQ(lines.size(), 1u);
++  EXPECT_TRUE(contains(lines[0], "deadline 300 ms (the draft default, not measured")) << lines[0];
++}
++
++TEST_F(NodeTest, TheStartLineOfAnExplicitDeadlineHasNoDefaultNote)
++{
++  LogCapture log;
++  ASSERT_TRUE(start_node(node_options(server_.url(), {{"tt.request_timeout_ms", rclcpp::ParameterValue(300)}})));  // the same value, set on purpose
++  ASSERT_TRUE(wait_ready());
++  const auto lines = log.texts(RCUTILS_LOG_SEVERITY_INFO, "tensorrt_bevdet", "backend tt: inference on");
++  ASSERT_EQ(lines.size(), 1u);
++  EXPECT_TRUE(contains(lines[0], "deadline 300 ms, jpeg upload")) << lines[0];
++  EXPECT_FALSE(contains(lines[0], "draft default")) << lines[0];
++}
++
++TEST_F(NodeTest, OneImplausibleBoxIsLeftOutOfTheSetAndTheRestIsPublished)
++{
++  // review finding F5 at the node: the frame is published without the offending box and one WARN line says so
++  const json sample = load_json(data_file("bevdet_reply_sample.json"));
++  json good = sample["detections"][0];
++  json bad = sample["detections"][1];
++  bad["size"][0] = 400.0;
++  server_.ctl({{"predict", {{"patch", {{"detections", json::array({good, bad})}, {"num_detections", 2}}}}}});
++  LogCapture log;
++  ASSERT_TRUE(start_node(node_options(server_.url(), {{"tt.request_timeout_ms", rclcpp::ParameterValue(3000)}})));
++  ASSERT_TRUE(wait_ready());
++  ASSERT_TRUE(stream_sets(six_frames(), 2, 100));
++  ASSERT_EQ(objects_.size(), 1u);
++  EXPECT_EQ(objects_[0].objects.size(), 1u) << "the good box only";
++  EXPECT_EQ(log.count_errors("tensorrt_bevdet", "detection failed:"), 0u);
++  EXPECT_GE(log.texts(RCUTILS_LOG_SEVERITY_WARN, "tensorrt_bevdet", "bevdet tt: 1 implausible box(es) left out").size(), 1u);
 +}
 +
 +TEST_F(NodeTest, TheDefaultBackendCreatesNoTtObjectAndContactsNoServer)
@@ -4861,6 +5282,8 @@ index 0000000000000000000000000000000000000000..75c29d705ba0960aff52d197bc567ac1
 +    {"unknown backend", {{"backend", rclcpp::ParameterValue(std::string("onnx"))}}},
 +    {"zero deadline", {{"tt.request_timeout_ms", rclcpp::ParameterValue(0)}}},
 +    {"zero warm-up deadline", {{"tt.warmup_timeout_ms", rclcpp::ParameterValue(0)}}},
++    {"a deadline written as a YAML double (review finding F11: a clean refusal, not an exception out of the constructor)", {{"tt.request_timeout_ms", rclcpp::ParameterValue(300.0)}}},
++    {"a boolean written as a string", {{"tt.blank_unread_rows", rclcpp::ParameterValue(std::string("yes"))}}},
 +    {"gif upload", {{"tt.image_format", rclcpp::ParameterValue(std::string("gif"))}}},
 +    {"jpeg quality 0", {{"tt.jpeg_quality", rclcpp::ParameterValue(0)}}},
 +    {"png compression 10", {{"tt.png_compression", rclcpp::ParameterValue(10)}}},
