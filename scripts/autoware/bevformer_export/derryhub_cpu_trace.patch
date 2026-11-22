@@ -1,0 +1,80 @@
+diff --git a/det2trt/models/functions/multi_scale_deformable_attn.py b/det2trt/models/functions/multi_scale_deformable_attn.py
+index 36db587..248bf9c 100644
+--- a/det2trt/models/functions/multi_scale_deformable_attn.py
++++ b/det2trt/models/functions/multi_scale_deformable_attn.py
+@@ -172,7 +172,7 @@ def multi_scale_deformable_attn(
+     Returns:
+         Tensor: has shape (bs, num_queries, embed_dims)
+     """
+-    assert value.is_cuda
++    assert True  # scratch: CPU trace (was: assert value.is_cuda)
+     return _multi_scale_deformable_attn_gpu(
+         value,
+         value_spatial_shapes,
+@@ -207,7 +207,7 @@ def multi_scale_deformable_attn2(
+     Returns:
+         Tensor: has shape (bs, num_queries, embed_dims)
+     """
+-    assert value.is_cuda
++    assert True  # scratch: CPU trace (was: assert value.is_cuda)
+     return _multi_scale_deformable_attn_gpu2(
+         value,
+         value_spatial_shapes,
+diff --git a/det2trt/models/modules/decoder.py b/det2trt/models/modules/decoder.py
+index 8ea2c07..7cd4cc4 100644
+--- a/det2trt/models/modules/decoder.py
++++ b/det2trt/models/modules/decoder.py
+@@ -450,7 +450,7 @@ class CustomMSDeformableAttentionTRTP(CustomMSDeformableAttentionTRT):
+         attention_weights = self.attention_weights(query)
+ 
+         if torch.onnx.is_in_onnx_export():
+-            assert value.is_cuda
++            assert True  # scratch: CPU trace (was: assert value.is_cuda)
+         sampling_offsets = sampling_offsets.view(
+             *sampling_offsets.shape[:2], self.num_heads, -1
+         )
+diff --git a/det2trt/models/modules/temporal_self_attention.py b/det2trt/models/modules/temporal_self_attention.py
+index 9e1d955..e30397b 100644
+--- a/det2trt/models/modules/temporal_self_attention.py
++++ b/det2trt/models/modules/temporal_self_attention.py
+@@ -437,7 +437,7 @@ class TemporalSelfAttentionTRTP(TemporalSelfAttentionTRT):
+         sampling_offsets = sampling_offsets.permute(0, 3, 1, 2, 4, 5, 6).contiguous()
+ 
+         if torch.onnx.is_in_onnx_export():
+-            assert value.is_cuda
++            assert True  # scratch: CPU trace (was: assert value.is_cuda)
+         attention_weights = attention_weights.view(
+             *attention_weights.shape[1:3], self.num_heads, -1
+         )
+diff --git a/third_party/bev_mmdet3d/ops/bev_pool_v2/bev_pool_v2_ext.py b/third_party/bev_mmdet3d/ops/bev_pool_v2/bev_pool_v2_ext.py
+new file mode 100644
+index 0000000..f875ba7
+--- /dev/null
++++ b/third_party/bev_mmdet3d/ops/bev_pool_v2/bev_pool_v2_ext.py
+@@ -0,0 +1,2 @@
++def __getattr__(name):
++    return None
+diff --git a/third_party/bev_mmdet3d/ops/iou3d/iou3d_cuda.py b/third_party/bev_mmdet3d/ops/iou3d/iou3d_cuda.py
+new file mode 100644
+index 0000000..f875ba7
+--- /dev/null
++++ b/third_party/bev_mmdet3d/ops/iou3d/iou3d_cuda.py
+@@ -0,0 +1,2 @@
++def __getattr__(name):
++    return None
+diff --git a/third_party/bev_mmdet3d/ops/roiaware_pool3d/roiaware_pool3d_ext.py b/third_party/bev_mmdet3d/ops/roiaware_pool3d/roiaware_pool3d_ext.py
+new file mode 100644
+index 0000000..f875ba7
+--- /dev/null
++++ b/third_party/bev_mmdet3d/ops/roiaware_pool3d/roiaware_pool3d_ext.py
+@@ -0,0 +1,2 @@
++def __getattr__(name):
++    return None
+diff --git a/third_party/bev_mmdet3d/ops/voxel/voxel_layer.py b/third_party/bev_mmdet3d/ops/voxel/voxel_layer.py
+new file mode 100644
+index 0000000..f875ba7
+--- /dev/null
++++ b/third_party/bev_mmdet3d/ops/voxel/voxel_layer.py
+@@ -0,0 +1,2 @@
++def __getattr__(name):
++    return None

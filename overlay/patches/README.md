@@ -51,3 +51,17 @@ deadline and Down handling on `autoware_tt_client`; no vendor, TensorRT or CUDA 
 (`test/tt_backend_test.cpp`, the Python fake server `test/fake_bevdet_server.py`, `test/data/` made by `gen_bevdet_fixtures.py` with the real output class of the server package). The class `TRTBEVDetNode` may change (nothing else
 includes it). Design, parameters, tests, line counts and what is not verified: `docs/phase3/bevdet-backend.md`. Build and test only this package with `scripts/autoware/build_bevdet_node.sh [--tests]` (not `overlay_sync.sh build`,
 which also rebuilds the planner and the client that the owner's RViz session uses).
+
+## 0005-bevformer-tt-backend.patch (Phase 3d)
+
+The fifth tracked patch against the same pinned checkout, limited to `perception/autoware_tensorrt_bevformer` and independent of 0001 to 0004 (each applies to the pristine tree on its own, and all five together). Do not hand-edit it:
+change the files in a staging workspace (`$TTAW_HOME/tmp/p3d/ws_bevformer` while the BEVDet measurement session pins `aw_ws_tt`; `aw_ws_tt` afterwards) under `.../universe/autoware_universe/perception/autoware_tensorrt_bevformer`
+and run `scripts/autoware/overlay_sync.sh [--ws <that workspace>] export --module bevformer` (same checks as for the others; `export` without `--module` still writes 0001). `overlay_sync.sh apply` applies all five.
+
+Content: `TtBackend` (`src/tt_backend.hpp`, `src/tt_backend.cpp`: request writer for six JPEG, PNG or `.npy` frames with the node's per-frame calibration (K and camera -> LIDAR_TOP), the ego pose and the can_bus slots under the names
+the server's layout needs, stream id and params; reply mapper with the raw network angle `meta.rot`; warm-up request; stream bookkeeping from `meta.stream.fresh`; deadline and Down handling on `autoware_tt_client`; the parity dump
+writer; no CUDA, TensorRT or inference-engine include), the `backend` selection and the `tt.*` parameters in `bevformer_node.cpp`/`.hpp` (the seam is `TRTBEVFormerNode::callback()` after `processCanBus` and before
+`preprocessImages`; `BEVFormerInferenceEngine` is not constructed under `tt`; `debug/tt/*` topics), CMake and package.xml entries, the README section and the tests (`test/tt_backend_test.cpp`, the Python fake server
+`test/fake_bevformer_server.py` which also computes lidar2img and the temporal can_bus like the real server, `test/data/` made by `gen_bevformer_fixtures.py` with the real output and can_bus classes of the server package).
+The class `TRTBEVFormerNode` may change (nothing else includes it: its headers are not installed). Design, parameters, tests, mutation check, line counts and what is not verified: `docs/phase3/bevformer-backend.md`.
+Build and test only this package with `scripts/autoware/build_bevformer_node.sh [--tests] [--with-client]` (not `overlay_sync.sh build`, which also rebuilds the planner and the client that the owner's RViz session uses).

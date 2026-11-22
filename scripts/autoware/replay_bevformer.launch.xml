@@ -1,0 +1,22 @@
+<launch>
+  <!-- replay_bevformer.launch.xml - the standalone BEVFormer node of the Phase 3d replay (started by replay_bevformer_inside.sh): the STOCK launch file of
+       autoware_tensorrt_bevformer (bevformer.launch.xml: node name tensorrt_bevformer, inputs /nuscenes/<CAM>/image, /nuscenes/<CAM>/camera_info, /nuscenes/can_bus,
+       output ~/output_boxes = /tensorrt_bevformer/output_boxes, data_path = $(env HOME)/autoware_data/ml_models/tensorrt_bevformer, onnx_file bevformer_small.onnx,
+       engine_file bevformer_small.engine, auto_convert true) with the parameter file named in one place, the precision, and SIM TIME ON.
+       Why sim time: the node looks the ego pose up at this->now() (not at the image stamp); the bags carry 2019 stamps, so on wall time no transform is ever found and the node publishes
+       NOTHING (docs/phase3/bevformer-design.md 6.1, measured). The clock comes from the bag player (ros2 bag play, clock option 100 Hz).
+       USAGE (inside the Autoware container):
+         ros2 launch /ttaw_scripts/replay_bevformer.launch.xml bevformer_param_path:=/ttaw_out/bevformer_param.yaml precision:=fp32
+       Parameter file: the stock config/bevformer.param.yaml with post_process_params.score_thre set by replay_bevformer_inside.sh (the file keeps the $(var data_path) substitutions: the stock
+       launch passes allow_substs). The `precision` argument of the stock launch overrides model_params.precision (the node's engine is then bevformer_small.engine for fp16 and
+       bevformer_small_fp32.engine for fp32: the node inserts _fp32 before the last '.'). HOOK FOR backend:=tt: the parameter file of lane D (backend: tt and the tt.* keys) goes through
+       the same argument (replay_bevformer.sh option param-file FILE); the precision argument is then irrelevant. -->
+  <arg name="bevformer_param_path" default="/ttaw_out/bevformer_param.yaml" description="bevformer.param.yaml, stock-derived or the TT variant (written or passed through by replay_bevformer_inside.sh)"/>
+  <arg name="precision" default="fp16" description="fp16 (the node's default) or fp32"/>
+  <arg name="use_sim_time" default="true"/>
+  <set_parameter name="use_sim_time" value="$(var use_sim_time)"/>
+  <include file="$(find-pkg-share autoware_tensorrt_bevformer)/launch/bevformer.launch.xml">
+    <arg name="param_file" value="$(var bevformer_param_path)"/>
+    <arg name="precision" value="$(var precision)"/>
+  </include>
+</launch>
