@@ -4,6 +4,9 @@
 # docker call: the host script runs only with --dry-run; the two pieces of the inside script that matter (the parameter-file block and check_node_params) are cut out of the REAL file
 # by their marker lines and run against stubs, so the test breaks when the real code changes shape.
 #
+# Wave 3 (decision O5 of docs/phase3/bevformer-matrix.md): the default ready line for --backend tt. It used to be 'bevformer tt: ready', which the patched node prints only after its warm-up request, which it
+# sends only after the player has started the lead-in: waiting for it before the player starts is a deadlock. The default is now the stock line for both backends; an explicit --ready-regex still wins.
+#
 # USAGE   scripts/autoware/replay_bevformer_test.sh          prints one line per check and 'ALL n CHECKS PASSED' (exit 0), or the failing checks (exit 1)
 # What is checked
 #   host    default dry-run unchanged (no node-param, no read-only install mount); the options reach the inside command and the container mounts; refused: prebuilt stack, unknown key or value,
@@ -55,6 +58,11 @@ if [ -f "$MODEL_DIR/bevformer_small.onnx" ] && [ -f "$MODEL_DIR/bevformer_small_
   if [ "$rc" = 2 ] && has "$o" "are for --backend tensorrt"; then ok "refused: --ref-time-source with --backend tt (the parameter file of a tt run is passed through unchanged)"; else bad "refused: --ref-time-source with --backend tt (rc $rc: $o)"; fi
   o="$("$HOST" "$T/bag" --backend tensorrt --stack patched --ws "$T/ws" --param-file "$T/tt.yaml" --ref-time-source front_stamp --out "$T/o_ref3" --dry-run 2>&1)"; rc=$?
   if [ "$rc" = 2 ] && has "$o" "cannot be combined with --param-file"; then ok "refused: a node param together with --param-file (the file is passed through unchanged)"; else bad "node param together with --param-file (rc $rc: $o)"; fi
+  # the ready line (decision O5): the default of a tt run does not reach the inside command (the default is applied inside), an explicit --ready-regex does, quoted
+  o="$("$HOST" "$T/bag" --backend tt --stack patched --ws "$T/ws" --param-file "$T/tt.yaml" --out "$T/o_rd1" --dry-run 2>&1)"; rc=$?
+  { [ "$rc" = 0 ] && hasnt "$o" "--ready-regex"; } && ok "tt dry-run without --ready-regex: the inside command carries none (the inside default applies)" || bad "tt dry-run default ready line (rc $rc): $o"
+  o="$("$HOST" "$T/bag" --backend tt --stack patched --ws "$T/ws" --param-file "$T/tt.yaml" --ready-regex 'bevformer tt: ready' --out "$T/o_rd2" --dry-run 2>&1)"; rc=$?
+  { [ "$rc" = 0 ] && has "$o" "--ready-regex bevformer\\ tt:\\ ready"; } && ok "an explicit --ready-regex still reaches the inside command of a tt run (quoted)" || bad "explicit ready regex (rc $rc): $o"
 else
   echo "SKIP the host dry-run checks: no ONNX / fp32 engine under $MODEL_DIR on this machine (the host script needs them before --dry-run)"
 fi
@@ -155,6 +163,26 @@ done
 echo "x: 1" >"$T/pf.yaml"; rm -rf "$T/att4"
 bash "$INSIDE" --attempt-dir "$T/att4" --backend tensorrt --param-file "$T/pf.yaml" --node-param ref_time_source=now >"$T/in.txt" 2>&1; rc=$?
 [ "$rc" = 2 ] && has "$(cat "$T/in.txt")" "cannot be combined with --param-file" && ok "inside script: --node-param together with --param-file is refused (exit 2)" || bad "inside script --param-file + --node-param: rc $rc: $(head -2 "$T/in.txt")"
+
+# ------------------------------------------------------------------------------------------------------------------ the ready line (decision O5): the real default lines, cut out of the real files
+STOCK_LINE='BEVFormer Node Initialization Complete'
+rl="$(grep -E '^\[ -n "\$READY_RE" \] \|\|' "$INSIDE")"
+[ "$(grep -cE '^\[ -n "\$READY_RE" \] \|\|' "$INSIDE")" = 1 ] && ok "found the READY_RE default line of the inside script" || bad "READY_RE default line of the inside script not found (once)"
+for be in tt tensorrt; do
+  d="$(BACKEND=$be READY_RE="" bash -c "$rl"$'\n''printf %s "$READY_RE"' 2>&1)"
+  [ "$d" = "$STOCK_LINE" ] && ok "inside script: the default ready line of the $be backend is the stock line '$STOCK_LINE'" || bad "inside default ready line ($be): '$d'"
+done
+d="$(BACKEND=tt READY_RE='my own line' bash -c "$rl"$'\n''printf %s "$READY_RE"' 2>&1)"
+[ "$d" = "my own line" ] && ok "inside script: an explicit --ready-regex still wins for a tt run" || bad "explicit ready regex lost: '$d'"
+# no deadlock: the log a patched node has BEFORE the player runs (it waits for camera info and the TF, the warm-up has not happened) matches the default and not the former one
+printf '[INFO] BEVFormer Node Initialization Complete\n[INFO] Waiting for camera info...\n' >"$T/node_before_player.log"
+d="$(BACKEND=tt READY_RE="" bash -c "$rl"$'\n''printf %s "$READY_RE"')"
+[ -n "$d" ] && grep -qE "$d" "$T/node_before_player.log" && ok "a tt node log before the player has started matches the default ready line (the replay goes on to start the player)" || bad "the default ready line does not match the log before the player"
+grep -qE 'bevformer tt: ready' "$T/node_before_player.log" && bad "the former default would have matched (the test log is wrong)" || ok "the former default 'bevformer tt: ready' does NOT match that log: it was the deadlock"
+rd="$(grep -E '^READY_DEF=' "$HOST")"
+d="$(BACKEND=tt P3D_TT_READY_RE='bevformer tt: ready' bash -c "$rd"$'\n''printf %s "$READY_DEF"' 2>&1)"
+[ "$d" = "$STOCK_LINE" ] && ok "host script: the ready regex of the summary follows the wait (the stock line for tt, too)" || bad "host READY_DEF for tt: '$d'"
+grep -q 'bevformer tt: ready' "$INSIDE" && grep -q "warm-up request did not finish" "$INSIDE" && ok "the inside script still says at the end of the play whether the warm-up line came" || bad "inside script: no end-of-play note for the warm-up line"
 check "bash -n replay_bevformer.sh" bash -n "$HOST"
 check "bash -n replay_bevformer_inside.sh" bash -n "$INSIDE"
 

@@ -31,3 +31,22 @@ RTX 5090 are relaxed to `output period p99 <= 1.5 x nominal input period` (Cente
 * The exact numeric margins (L11) and the pass or fail lines: pre-registration, after the floors.
 * Whether the owner wants the stock-timing cells (`ref_time_source=now`) to count in any verdict: they are reported only.
 * The pointer to MulticoreWare: only they can supply Autoware's original ONNX; the reconstruction stays labelled.
+
+## 3. Decisions taken at the freeze (2026-11-23, before any TT BEVFormer output)
+
+Written by the lead (the main Claude Code session) when answering the six open questions of `bevformer-criteria.md` section 12. All six keep the draft of the
+criteria author. The owner (hchang) gave standing instructions "do not ask, just do it"; the owner can change any of these before the freeze tag, and after the
+tag only as a post-hoc revision that keeps the original verdict next to the revised one (the CenterPoint and BEVDet precedent).
+
+| # | Question | Decision | Reason |
+| --- | --- | --- | --- |
+| L13 | Q1: margin factor 2 and rate loss floor 0.006 | **Keep.** | The numbers rest on the TT-blind spread of half precision (B16 against B32). Widening them to admit the vendor card's published 0.983 would base the criterion on a vendor claim about another quantity. A FAIL on c1, c2 or c8 of bag 019 would be reported with its measured values as a finding. The report prints every measured value, so a later owner revision needs no new run. |
+| L14 | Q2: basis of the gate | **Keep B16 against B32.** | The only independent spread that does not depend on JPEG sensitivity of the reference. |
+| L15 | Q3: first-output excuse (CenterPoint a3' form) | **Not adopted.** | A lost set is a lost set. The server is warmed before the first request, so a start-up loss is a finding, not an expected event. Stricter first; the owner may relax afterwards. |
+| L16 | Q4: fast profile in the exit verdict | **Not included** (as L7). | Reported with its own floor. |
+| L17 | Q5: gate on bit equality of TT repeats | **Not gated.** | No TT-blind basis exists (the 3c lesson). Reported as a shadow evaluation. |
+| L18 | Q6: TT velocity rounding | **Keep the allowance** (B32 slow-box share + 5 points). | Generous and harmless if the reply does not round. |
+
+Also at the freeze: the table of `bevformer-baseline.md` section 13.4 was labelled "card rule" but holds the band counts of one matching (found by the
+independent re-derivation of wave 3); the label and the ranges were corrected in place and the card-rule values added. No threshold of the criteria depends on that
+table. The translation of the scene under the stock timing is quoted as about 5.5 m (bag 019) and about 8.5 m (bag 090) with its estimator spread.

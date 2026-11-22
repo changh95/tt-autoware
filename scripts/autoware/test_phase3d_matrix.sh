@@ -6,10 +6,12 @@
 # matrix only together with the fake ttserve.sh. Real replays against a real server application with a stand-in model are the `rehearsal` mode (30 to 45 minutes).
 #
 # USAGE   scripts/autoware/test_phase3d_matrix.sh [quick|flow|all|rehearsal] [--keep]
-#   quick       no docker: parsing and refusals, --dry-run (the plan, the schedule), --print-files, the deadline rule, the recorder, the additive options of the replay scripts      (about 20 s)
-#   flow        the control flow with real Docker and dummy containers: success path, refusals, exit codes 4 6 7 8 9, SIGINT / SIGTERM / HUP / a closed console, resume, retry, rerun, gpu-hidden scan, preflight   (about 6 minutes)
+#   quick       no docker: parsing and refusals, --dry-run (the plan, the schedule), --print-files, the deadline rule, the recorders (debug topics, host pressure sampler), the additive options of the replay scripts,
+#               the request-material check and the aw_ws_tt check of the rehearsal on temporary trees      (about 6 s)
+#   flow        the control flow with real Docker and dummy containers: success path, refusals, exit codes 4 5 6 7 8 9, SIGINT / SIGTERM / HUP / a closed console, a signal during the final stop, resume, retry, rerun,
+#               the hold limit (fake clock), the HOLD_HEAVY file, gpu-hidden scan, preflight (which never calls ttserve.sh)   (about 5 minutes)
 #   all         quick and flow (default)
-#   rehearsal   ONE end-to-end rehearsal in a throwaway session $TTAW_HOME/logs/phase3d/p3d_rehearsal1: the fake ttserve.sh starts the REAL server application of the TT image with its stand-in model
+#   rehearsal   ONE end-to-end rehearsal in a throwaway session $TTAW_HOME/logs/phase3d/p3d_rehearsal1 (or $TTAW_P3D_REHEARSAL_SESSION): the fake ttserve.sh starts the REAL server application of the TT image with its stand-in model
 #               (bevformer_stub_server.py) in a container without any device on port 20011, the real replay scripts and the real contract check run against it, both bags, both profiles, every cell, with
 #               a dummy planner and a dummy RViz container. Prints 'REHEARSAL' lines with the evidence. Refuses to start while a session directory of that name exists.
 #   --keep      keep the temporary directory and the sessions (default: removed)
@@ -33,6 +35,12 @@ PFX=ttaw-p3dtest
 PLANNER=p3dtest-planner; SERVER=p3dtest-server; VIZ=p3dtest-viz; OTHER=p3dtest-other
 SESSIONS=()
 dk() { docker "$@"; }
+# what a rehearsal must not change in the PATCHED workspace: install/, src/, build/ and the top level of the workspace. The owner's running simulator (ttaw-aw-viz) mounts aw_ws_tt at /ws with ROS_LOG_DIR=/ws/ros_log and writes
+# its own node logs there (the first version of the check flagged exactly those files), so ros_log and log are left out; our replays log to /ttaw_out/ros_log and bind install/ read-only. Prints up to 10 changed paths.
+ws_changed_since() {   # MARKER [WS]
+  local marker="$1" ws="${2:-$TTAW_HOME/aw_ws_tt}"
+  { find "$ws/install" "$ws/src" "$ws/build" -newer "$marker" 2>/dev/null | head -n 5; find "$ws" -maxdepth 1 -newer "$marker" -not -name ros_log -not -name log -not -path "$ws" 2>/dev/null | head -n 5; }
+}
 rm_dummies() { local n; for n in "$PLANNER" "$SERVER" "$VIZ" "$OTHER" p3dtest-prof "$PFX-replay" "$PFX-ref" "$PFX-fake" p3drh-planner p3drh-viz p3drh-server; do dk rm -f "$n" >/dev/null 2>&1; done; return 0; }
 cleanup() {
   rm_dummies
@@ -51,7 +59,7 @@ run_quick() {
   check "bevformer_debug_recorder.py --selftest" python3 -I "$SD/bevformer_debug_recorder.py" --selftest
   local o rc
   o="$(bash "$MATRIX" --help 2>&1)"; rc=$?
-  { [ "$rc" = 0 ] && has "$o" "USAGE" && has "$o" "THE DEADLINE RULE" && has "$o" "EXIT  0"; } && ok "--help prints the usage and exits 0" || bad "--help (rc $rc)"
+  { [ "$rc" = 0 ] && has "$o" "USAGE" && has "$o" "THE DEADLINE RULE" && has "$o" "EXIT  0" && has "$o" "--max-hold-min N (150)" && has "$o" "NEVER calls ttserve.sh"; } && ok "--help prints the usage (with --max-hold-min and the rule that a bare preflight never reads the chip) and exits 0" || bad "--help (rc $rc)"
   o="$(bash "$MATRIX" 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "name at least one subcommand"; } && ok "no subcommand: usage, exit 1" || bad "no subcommand (rc $rc)"
   o="$(bash "$MATRIX" --bogus all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "unknown option"; } && ok "an unknown option: exit 1" || bad "unknown option (rc $rc)"
   o="$(bash "$MATRIX" --force all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "--force is gone"; } && ok "--force is gone: exit 1" || bad "--force (rc $rc)"
@@ -68,6 +76,10 @@ run_quick() {
   o="$(bash "$MATRIX" --dry-run --png-level 12 all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "--png-level is 0..9"; } && ok "a PNG level above 9 is refused" || bad "png level (rc $rc)"
   o="$(bash "$MATRIX" --dry-run --fake-port 20000 --fake-server stub all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "planner server listens there"; } && ok "--fake-port 20000 is refused (the owner's planner server listens there)" || bad "fake port 20000 (rc $rc)"
   o="$(bash "$MATRIX" --dry-run --jpeg-cap-ms 300 all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "at least the start value"; } && ok "a JPEG cap below the start value is refused" || bad "cap below start (rc $rc)"
+  o="$(bash "$MATRIX" --dry-run --max-hold-min abc all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "non-negative integers"; } && ok "--max-hold-min takes a non-negative integer" || bad "--max-hold-min abc (rc $rc)"
+  o="$(TTAW_P3D_HOLD_FILE=$T/hold_x bash "$MATRIX" --dry-run all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "TTAW_P3D_HOLD_FILE is set but TTAW_P3D_TTSERVE is not"; } && ok "the hold-file hook without the fake ttserve.sh is refused (a test can never create the real HOLD_HEAVY by accident)" || bad "stray hold hook (rc $rc)"
+  o="$(TTAW_P3D_HOLD_EXTRA_S_FILE=$T/hold_x bash "$MATRIX" --dry-run all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "TTAW_P3D_HOLD_EXTRA_S_FILE is set but TTAW_P3D_TTSERVE is not"; } && ok "the fake-clock hook without the fake ttserve.sh is refused" || bad "stray clock hook (rc $rc)"
+  o="$(TTAW_P3D_SKIP_REPORT_TEST=1 bash "$MATRIX" --dry-run all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "TTAW_P3D_SKIP_REPORT_TEST is set but TTAW_P3D_TTSERVE is not"; } && ok "the hook that skips the report's tests in a preflight is refused without the fake ttserve.sh (a real session always runs them)" || bad "skip-report-test hook without fake: rc $rc"
   o="$(TTAW_P3D_HOST_URL=http://127.0.0.1:20011 bash "$MATRIX" --dry-run all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "honoured only together with a fake ttserve.sh"; } && ok "a test hook without the fake ttserve.sh is refused loudly (not silently ignored)" || bad "stray hook (rc $rc)"
   o="$(TTAW_P3D_TTSERVE=/bin/true bash "$MATRIX" --dry-run all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "needs TTAW_P3D_HOST_URL"; } && ok "a fake ttserve.sh without TTAW_P3D_HOST_URL is refused (a rehearsal must never fall back to port 20000)" || bad "hook without host url (rc $rc)"
   o="$(TTAW_P3D_TTSERVE=/bin/true TTAW_P3D_HOST_URL=http://127.0.0.1:20000 bash "$MATRIX" --dry-run all 2>&1)"; rc=$?; { [ "$rc" = 1 ] && has "$o" "port 20000"; } && ok "a fake ttserve.sh whose host URL is port 20000 is refused" || bad "hook with port 20000 (rc $rc)"
@@ -92,6 +104,11 @@ run_quick() {
   has "$o" "--ws-install-ro" && ok "every replay binds the workspace install read-only (the owner's simulator reads aw_ws_tt)" || bad "plan: --ws-install-ro"
   has "$o" "docker logs --timestamps --since <start>" && ok "the plan captures the server container's log with timestamps at the end of each cell" || bad "plan: access log"
   has "$o" "ESTIMATED CHIP HOLD" && has "$o" "min each" && ok "the plan prints the schedule table and the chip-hold estimate" || bad "plan: schedule"
+  has "$o" "never above 700 ms" && ok "the plan states the JPEG deadline cap of 700 ms (decision O1)" || bad "plan: cap 700"
+  has "$o" "hold time: --max-hold-min 150" && has "$o" "recorded as NOT RUN" && ok "the plan states the hold limit (150 minutes) and what happens at it" || bad "plan: hold limit"
+  has "$o" "tmp/HOLD_HEAVY is created when the exclusive chip use begins" && ok "the plan states the HOLD_HEAVY file of a real session" || bad "plan: HOLD_HEAVY"
+  has "$o" "[chip check, once, after the owner's holders are stopped] ttserve.sh preflight bevformer accurate" && ok "the plan puts the chip check (ttserve.sh preflight) inside the session, after the owner's holders are stopped, once" || bad "plan: chip check"
+  [ "$(grep -c 'ttserve.sh preflight' <<<"$o")" = 1 ] && has "$o" "It never calls ttserve.sh and never reads the chip" && ok "the plan has exactly one ttserve.sh preflight and says the preflight never reads the chip" || bad "plan: ttserve.sh preflight count $(grep -c 'ttserve.sh preflight' <<<"$o")"
   has "$o" "exit 2 when a planned item (14 runs" && ok "14 planned runs (8 gated, 2 stock-timing, 4 fast)" || bad "plan: run count"
   o="$(bash "$MATRIX" --dry-run --profiles accurate --cells p019 --no-stock-cells all 2>&1)"
   { hasnt "$o" "bevformer fast" && has "$o" "exit 2 when a planned item (4 runs"; } && ok "--profiles accurate --cells p019 --no-stock-cells plans 4 runs and no fast server run" || bad "plan with fewer profiles"
@@ -102,13 +119,61 @@ run_quick() {
   o="$(bash "$MATRIX" --dry-run --fast-repeats 2 all 2>&1)"
   has "$o" "exit 2 when a planned item (18 runs" && ok "--fast-repeats 2 plans 18 runs (the fast set doubled)" || bad "plan: fast repeats"
   o="$(bash "$MATRIX" --dry-run --fake-server stub --fake-port 20011 all 2>&1)"
-  { hasnt "$o" "ttserve.sh start bevformer" && hasnt "$o" "ttserve.sh stop bevformer" && has "$o" "REHEARSAL server"; } && ok "a --fake-server plan contains no ttserve.sh command" || bad "fake-server plan"
+  { hasnt "$o" "ttserve.sh start bevformer" && hasnt "$o" "ttserve.sh stop bevformer" && hasnt "$o" "[chip check" && hasnt "$o" "tmp/HOLD_HEAVY is created" && has "$o" "REHEARSAL server"; } && ok "a --fake-server plan contains no ttserve.sh command, no chip check and no HOLD_HEAVY file" || bad "fake-server plan"
+  o="$(bash "$MATRIX" --dry-run --max-hold-min 0 --jpeg-cap-ms 450 all 2>&1)"
+  { has "$o" "--max-hold-min 0 (0 = no limit)" && has "$o" "never above 450 ms"; } && ok "--max-hold-min 0 means no limit; --jpeg-cap-ms 450 gives the older cap" || bad "plan: hold 0 / cap 450"
   # the chain list and the pins
   local files; files="$(bash "$MATRIX" --print-files)"; local missing="" f
   for f in $files; do [ -e "$SD/../../$f" ] || missing="$missing $f"; done
   [ -z "$missing" ] && ok "--print-files lists $(wc -l <<<"$files") files and every one exists" || bad "--print-files: missing$missing"
   has "$files" "scripts/autoware/bevformer_debug_recorder.py" && has "$files" "overlay/patches/0005-bevformer-tt-backend.patch" && has "$files" "scripts/tt/ttserve.sh" && ok "the chain holds the recorder, patch 0005 and ttserve.sh" || bad "chain content"
-  grep -q 'NEXT WAVE ADDS' "$MATRIX" && ok "the pin list says which files the next wave adds (report tool, criteria, comparison)" || bad "no NEXT WAVE note"
+  # the report side of the chain: every file of `phase3d_report.py --print-files` that is not a document, and the tests the preflight runs; the documents of the criteria, the floors and the baseline are commit-checked
+  local rf rmiss=""
+  for rf in $(python3 -I "$SD/phase3d_report.py" --print-files | grep -v '^docs/') scripts/autoware/test_make_tt_bevformer_param.py scripts/autoware/replay_bevformer_test.sh scripts/autoware/test_compare_bevformer.py scripts/autoware/test_bevformer_floors.py; do
+    has "$files" "$rf" || rmiss="$rmiss $rf"; done
+  [ -z "$rmiss" ] && ok "the chain holds every file of phase3d_report.py --print-files (the report, its tests, the comparison tools, the floors) and the tests the preflight runs" || bad "the chain lacks:$rmiss"
+  local dline; dline="$(grep -E '^DOC_FILES=' "$MATRIX")"
+  { has "$dline" "bevformer-criteria.md" && has "$dline" "bevformer-floors.md" && has "$dline" "bevformer-baseline.md" && has "$dline" "bevformer-matrix.md" && has "$dline" "phase3d_pins.sh"; } && ok "the documents of the criteria, the floors, the baseline and the matrix, and the pins file, are commit-checked (DOC_FILES)" || bad "DOC_FILES: $dline"
+  # prereg_checks (preflight rows crit_hash, crit_consts, baselines) is cut out of the REAL script and run against the real files, then against tampered copies: each tamper must FAIL its row
+  awk '/^prereg_checks\(\) \{/ { p = 1 } p { print } p && /^}$/ { exit }' "$MATRIX" >"$T/prereg.fn"
+  grep -E '^(D_[A-Z_]+|BASELINE_DB3_RUNS)=' "$MATRIX" >"$T/prereg_consts.sh"
+  cat >"$T/prereg_run.sh" <<'EOS'
+# usage: prereg_run.sh SCRIPTS_DIR REPO_ROOT TTAW_HOME PINS_FILE [KEY=HASH override of PIN_BASELINE_DB3] [shell text evaluated after the constants are read]
+pf() { echo "$2 $1: $3"; }; pins_line() { :; }; seq_of() { echo "${1:1:3}"; }
+same_num() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 == b + 0) }'; }
+SD="$1"; REPO_ROOT="$2"; TTAW_HOME="$3"; PINS="$4"; OVR="${5:-}"; EXTRA="${6:-}"
+SDIR="$(mktemp -d)"; mkdir -p "$SDIR/console"; CELLS="p019 p090"
+declare -A PIN_BASELINE_DB3=()
+source "$PINS"
+[ -z "$OVR" ] || PIN_BASELINE_DB3["${OVR%%=*}"]="${OVR#*=}"
+source "$T_CONSTS"
+eval "$EXTRA"
+source "$T_FN"
+prereg_checks; echo "RC $?"; rm -rf "$SDIR"
+EOS
+  prereg() { env T_CONSTS="$T/prereg_consts.sh" T_FN="$T/prereg.fn" bash "$T/prereg_run.sh" "$@" 2>&1; }
+  mkdir -p "$T/prereg/tool" "$T/prereg/repo/docs/phase3" "$T/prereg/emptyhome/logs/phase3d"
+  o="$(prereg "$SD" "$REPO" "$TTAW_HOME" "$SD/phase3d_pins.sh")"
+  { [ -s "$T/prereg.fn" ] && grep -q '^PASS crit_hash:' <<<"$o" && grep -q '^PASS crit_consts:' <<<"$o" && grep -q '^PASS baselines:' <<<"$o" && has "$o" "RC 0"; } && ok "prereg_checks on the real files: the fingerprints equal the constants and the criteria document, the D_* constants equal --print-crit, the baselines verify ($(grep -o 'CRIT [0-9a-f]*' <<<"$o" | head -1))" || bad "prereg_checks (real files): $o"
+  cp "$SD/phase3d_report.py" "$T/prereg/tool/phase3d_report.py"; sed -i 's/"jpeg_timeout_cap_ms": 700,/"jpeg_timeout_cap_ms": 650,/' "$T/prereg/tool/phase3d_report.py"
+  o="$(prereg "$T/prereg/tool" "$REPO" "$TTAW_HOME" "$SD/phase3d_pins.sh")"
+  { grep -q '^FAIL crit_hash:' <<<"$o" && grep -q '^FAIL crit_consts:.*jpeg_timeout_cap_ms(report 650, this script 700)' <<<"$o"; } && ok "prereg_checks: a changed number in the report tool (the cap 650 instead of 700) FAILS crit_hash and crit_consts" || bad "prereg_checks tamper (tool): $o"
+  mkdir -p "$T/prereg/tool2"; cp "$SD/phase3d_report.py" "$T/prereg/tool2/phase3d_report.py"
+  o="$(prereg "$T/prereg/tool2" "$REPO" "$TTAW_HOME" "$SD/phase3d_pins.sh" "" 'D_JPEG_CAP=450')"
+  { grep -q '^PASS crit_hash:' <<<"$o" && grep -q '^FAIL crit_consts:.*jpeg_timeout_cap_ms(report 700, this script 450)' <<<"$o"; } && ok "prereg_checks: a D_* constant of the matrix that differs from the pre-registered number (cap 450) FAILS crit_consts only" || bad "prereg_checks tamper (D_ constant): $o"
+  sed 's/CRIT fingerprint: `[0-9a-f]\{16\}`/CRIT fingerprint: `0000000000000000`/' "$REPO/docs/phase3/bevformer-criteria.md" >"$T/prereg/repo/docs/phase3/bevformer-criteria.md"
+  o="$(prereg "$SD" "$T/prereg/repo" "$TTAW_HOME" "$SD/phase3d_pins.sh")"
+  { grep -q '^FAIL crit_hash:.*differs from the one in the criteria document' <<<"$o" && grep -q '^PASS crit_consts:' <<<"$o"; } && ok "prereg_checks: a criteria document with another CRIT fingerprint FAILS crit_hash" || bad "prereg_checks tamper (document): $o"
+  o="$(prereg "$SD" "$REPO" "$TTAW_HOME" "$SD/phase3d_pins.sh" "019:b32=0000000000000000000000000000000000000000000000000000000000000000")"
+  { grep -q '^FAIL baselines:.*019:b32' <<<"$o" && ! grep -q '090:b32' <<<"$o"; } && ok "prereg_checks: a replay_bag_0.db3 pin that differs (019:b32) FAILS baselines and names it" || bad "prereg_checks tamper (db3 pin): $o"
+  # a baseline run file (not a db3) that differs: the report's own verification fails (exit 4) although the six PIN_BASELINE_DB3 hashes are intact
+  local ml="$T/prereg/modhome/logs/phase3d" lr="$TTAW_HOME/logs/phase3d" bd; mkdir -p "$ml/trt_front"; ln -s "$lr/ref_front" "$ml/ref_front"
+  for bd in "$lr"/trt_front/*; do ln -s "$bd" "$ml/trt_front/$(basename "$bd")"; done
+  rm "$ml/trt_front/p019_fs_fp32_r2"; cp -r "$lr/trt_front/p019_fs_fp32_r2" "$ml/trt_front/p019_fs_fp32_r2"; echo x >>"$ml/trt_front/p019_fs_fp32_r2/node.log"
+  o="$(prereg "$SD" "$REPO" "$T/prereg/modhome" "$SD/phase3d_pins.sh")"
+  { grep -q '^FAIL baselines:.*verify-baselines exit 4' <<<"$o" && grep -q 'p019_fs_fp32_r2/node.log' <<<"$o" && ! grep -qE 'differ from PIN_BASELINE_DB3 \(or are missing\): [0-9]' <<<"$o"; } && ok "prereg_checks: a changed baseline run file (node.log of p019_fs_fp32_r2) FAILS baselines through the report's exit 4 although the six db3 pins are intact" || bad "prereg_checks tamper (run file): $o"
+  o="$(prereg "$SD" "$REPO" "$T/prereg/emptyhome" "$SD/phase3d_pins.sh")"
+  { grep -q '^FAIL baselines:.*exit 4' <<<"$o" && grep -q '019:b32' <<<"$o"; } && ok "prereg_checks: missing baseline run files FAIL baselines (the report's exit 4 and the missing db3)" || bad "prereg_checks (no baselines): $o"
   # the deadline rule (read-only helper)
   local cj="$T/contract_p99.json"
   deadline() { python3 - "$cj" "$1" "$2" <<'PY'
@@ -118,10 +183,60 @@ PY
     shift 2; bash "$MATRIX" "$@" --decide-deadlines "$cj" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["jpeg_timeout_ms"], d["lossless_timeout_ms"], ",".join(d["notes"]))'; }
   [ "$(deadline 100 500)" = "450 3000 " ] && ok "deadline rule: idle p99 100 ms, PNG 500 ms -> JPEG 450, lossless 3000 (starting points)" || bad "deadline 100/500: $(deadline 100 500)"
   [ "$(deadline 300 900)" = "450 4000 lossless_raised" ] && ok "deadline rule: p99 300 ms stays inside 450 (1.5 x = 450), slow PNG raises the lossless deadline to 4000" || bad "deadline 300/900: $(deadline 300 900)"
-  [ "$(deadline 310 500)" = "450 3000 cap_binds" ] && ok "deadline rule: p99 310 ms -> the cap binds (1.5 x = 465 > 450), recorded" || bad "deadline 310/500: $(deadline 310 500)"
-  [ "$(deadline 400 500 --jpeg-cap-ms 700)" = "600 3000 raised" ] && ok "deadline rule: with --jpeg-cap-ms 700 and p99 400 ms the JPEG deadline is raised to 600" || bad "deadline cap 700: $(deadline 400 500 --jpeg-cap-ms 700)"
+  [ "$(deadline 310 500)" = "500 3000 raised" ] && ok "deadline rule (cap 700, decision O1): p99 310 ms -> 1.5 x = 465 is above 450 and within the cap: raised to 500" || bad "deadline 310/500: $(deadline 310 500)"
+  [ "$(deadline 400 500)" = "600 3000 raised" ] && ok "deadline rule (cap 700): p99 400 ms -> raised to 600" || bad "deadline 400/500: $(deadline 400 500)"
+  [ "$(deadline 466 500)" = "700 3000 raised" ] && ok "deadline rule (cap 700): p99 466 ms -> 1.5 x = 699 rounds up to 700, the cap itself is reachable" || bad "deadline 466/500: $(deadline 466 500)"
+  [ "$(deadline 480 500)" = "700 3000 cap_binds" ] && ok "deadline rule (cap 700): p99 480 ms -> 1.5 x = 720 is above the cap: the cap binds, recorded" || bad "deadline 480/500: $(deadline 480 500)"
+  [ "$(deadline 310 500 --jpeg-cap-ms 450)" = "450 3000 cap_binds" ] && ok "deadline rule: --jpeg-cap-ms 450 gives the older rule (p99 310 ms: the cap binds at 450)" || bad "deadline 310/500 cap 450: $(deadline 310 500 --jpeg-cap-ms 450)"
+  [ "$(deadline 300 900)" = "450 4000 lossless_raised" ] && ok "deadline rule: the lossless deadline is independent of the cap" || bad "deadline 300/900 again: $(deadline 300 900)"
   echo '{}' >"$cj"; o="$(bash "$MATRIX" --decide-deadlines "$cj")"
   { has "$o" '"jpeg_timeout_ms": 450' && has "$o" '"no_idle_p99"'; } && ok "deadline rule: a contract check without round trips keeps the start values and says so" || bad "deadline empty contract"
+  # the host pressure sampler of the recorder (decision O8): no ROS, no container
+  local pr="$T/pressure.jsonl" ppid pn
+  python3 -I "$SD/bevformer_debug_recorder.py" --pressure-out "$pr" --max-seconds 3 >"$T/pressure.out" 2>&1 &
+  ppid=$!; sleep 1; pn="$(awk '{ print $19 }' "/proc/$ppid/stat" 2>/dev/null)"; wait "$ppid"
+  [ "$pn" = 19 ] && ok "the pressure sampler runs at nice 19 (off the measurement path)" || bad "pressure sampler niceness '$pn'"
+  python3 - "$pr" <<'PYEOF' && ok "the pressure sampler: about 10 samples a second on a fixed grid, the documented fields, wall clock, cumulative PSI total and the load average" || bad "pressure sampler output: $(head -c 300 "$pr" 2>&1)"
+import json, sys, time
+rows = [json.loads(l) for l in open(sys.argv[1])]
+assert 25 <= len(rows) <= 31, len(rows)
+need = {"idx", "t_wall", "t_mono", "psi_some_total_us", "psi_some_avg10", "psi_some_avg60", "psi_some_avg300", "psi_full_total_us", "load1", "load5", "load15", "runnable", "tasks"}
+assert all(set(r) == need for r in rows)
+assert abs(rows[-1]["t_wall"] - time.time()) < 30 and rows[0]["load1"] is not None and rows[0]["tasks"] > 0
+assert all(b["idx"] > a["idx"] and b["t_mono"] > a["t_mono"] for a, b in zip(rows, rows[1:]))
+d = sorted(b["t_mono"] - a["t_mono"] for a, b in zip(rows, rows[1:]))
+assert 0.09 < d[len(d) // 2] < 0.11, d[len(d) // 2]
+if rows[0]["psi_some_total_us"] is not None:
+    assert all(b["psi_some_total_us"] >= a["psi_some_total_us"] for a, b in zip(rows, rows[1:]))
+PYEOF
+  has "$(cat "$T/pressure.out")" "pressure sampler up (10 Hz, nice 19" && has "$(cat "$T/pressure.out")" "pressure sampler stopped" && ok "the pressure sampler says when it is up and when it stopped" || bad "pressure sampler console: $(cat "$T/pressure.out")"
+  o="$(python3 -I "$SD/bevformer_debug_recorder.py" --pressure-out "$T/p2.jsonl" --out "$T/d2.jsonl" 2>&1)"; rc=$?
+  { [ "$rc" = 2 ] && has "$o" "two different recorders"; } && ok "--pressure-out together with --out is refused (one process per recorder)" || bad "pressure + out (rc $rc)"
+  # the request material of the contract check: the function is cut out of the REAL script and run against a temporary cache
+  { grep -E '^(seq_of|bag_of)\(\)' "$MATRIX"; awk '/^frames_missing\(\) \{/ { p = 1 } p { print } p && /^}$/ { exit }' "$MATRIX"; } >"$T/frames_missing.fn"
+  fm() { bash -c 'TTAW_HOME="$1"; CELLS="p019 p090"; BAGS_DIR=/x; REQ_LABEL=front_stamp; source "$2"; frames_missing' x "$T/fm_home" "$T/frames_missing.fn" 2>&1; }
+  local fmd="$T/fm_home/tmp/p3d/contract_frames" f
+  o="$(fm)"; { has "$o" "pandaset_019_bevformer/npy-latfront_stamp" && has "$o" "pandaset_019_bevformer/jpeg95-latfront_stamp" && has "$o" "pandaset_090_bevformer/jpeg95_first3-latfront_stamp"; } && ok "frames_missing names all three request-material directories when nothing is cached" || bad "frames_missing (empty cache): $o"
+  for f in pandaset_019_bevformer/npy-latfront_stamp pandaset_019_bevformer/jpeg95-latfront_stamp pandaset_090_bevformer/jpeg95_first3-latfront_stamp; do mkdir -p "$fmd/$f"; echo '{}' >"$fmd/$f/frames.json"; done
+  [ -z "$(fm)" ] && ok "frames_missing is empty when the three directories hold their frames.json" || bad "frames_missing (full cache): $(fm)"
+  rm -f "$fmd/pandaset_090_bevformer/jpeg95_first3-latfront_stamp/frames.json"; o="$(fm)"
+  [ "$o" = "pandaset_090_bevformer/jpeg95_first3-latfront_stamp" ] && ok "frames_missing names exactly the directory whose frames.json is gone (the run_profile guard stops before the chip is taken)" || bad "frames_missing (one missing): $o"
+  # attempts(): a `not_run` record (the hold limit kept the run from starting) is no attempt, so that a resumed run is attempt 1 and keeps its infrastructure retry. Cut out of the REAL script, run on a crafted runs.jsonl
+  sed -n '/^attempts() {/,/"\$RUNS" "\$1"; }/p' "$MATRIX" >"$T/attempts.fn"
+  printf '%s\n' '{"id": "p019.a", "status": "infra_failed", "attempt": 1}' '{"id": "p019.a", "status": "not_run", "attempt": 0}' '{"id": "p019.b", "status": "not_run", "attempt": 0}' '{"id": "p019.c", "status": "ok", "attempt": 1}' >"$T/runs_att.jsonl"
+  o="$(bash -c 'RUNS="$1"; source "$2"; echo "$(attempts p019.a) $(attempts p019.b) $(attempts p019.c)"' x "$T/runs_att.jsonl" "$T/attempts.fn" 2>&1)"
+  [ "$o" = "1 0 1" ] && ok "attempts(): a not_run record is not an attempt (an infrastructure failure plus a not_run is one attempt; a not_run alone is none)" || bad "attempts() with not_run records: '$o'"
+  # the workspace check of the rehearsal (correctness review C2): the function the rehearsal uses, on a temporary workspace with a known-dirty marker
+  local ws="$T/ws_chk" mk="$T/ws_marker"
+  mkdir -p "$ws/install/pkg" "$ws/src" "$ws/build" "$ws/ros_log" "$ws/log"; touch "$ws/install/pkg/a.so" "$ws/src/b.cpp" "$ws/build/c.o" "$ws/ros_log/old.log" "$ws/top_old.txt"
+  find "$ws" -exec touch -d '10 minutes ago' {} +; touch -d '5 minutes ago' "$mk"
+  [ -z "$(ws_changed_since "$mk" "$ws")" ] && ok "the workspace check: a workspace untouched since the marker reports nothing" || bad "ws check (clean): $(ws_changed_since "$mk" "$ws")"
+  touch "$ws/ros_log/new_node.log" "$ws/log/latest" "$ws/ros_log" "$ws/log"
+  [ -z "$(ws_changed_since "$mk" "$ws")" ] && ok "the workspace check: the owner's simulator writing aw_ws_tt/ros_log (and log) is not flagged (the rehearsal's first failure)" || bad "ws check (ros_log): $(ws_changed_since "$mk" "$ws")"
+  touch "$ws/install/pkg/a.so"; o="$(ws_changed_since "$mk" "$ws")"
+  has "$o" "install/pkg/a.so" && ok "the workspace check: a changed file under install/ is flagged (a known-dirty marker)" || bad "ws check (install): $o"
+  touch -d '10 minutes ago' "$ws/install/pkg/a.so"; touch "$ws/src/b.cpp"; has "$(ws_changed_since "$mk" "$ws")" "src/b.cpp" && ok "the workspace check: a changed file under src/ is flagged" || bad "ws check (src)"
+  touch -d '10 minutes ago' "$ws/src/b.cpp"; touch "$ws/colcon_new_file"; has "$(ws_changed_since "$mk" "$ws")" "colcon_new_file" && ok "the workspace check: a new file at the top of the workspace is flagged" || bad "ws check (top level)"
 }
 
 # the additive options of the replay scripts
@@ -130,9 +245,10 @@ run_replay_options() {
   local MODEL_DIR="$AUTOWARE_DATA/ml_models/tensorrt_bevformer"
   if [ -f "$MODEL_DIR/bevformer_small.onnx" ]; then
     o="$("$SD/replay_bevformer.sh" "$bag" --backend tt --stack patched --ws "$T/ws" --param-file "$T/tt.yaml" --out "$T/o1" --dry-run 2>&1)"
-    { hasnt "$o" "--record-debug" && hasnt "$o" "debug topics"; } && ok "replay_bevformer.sh dry-run WITHOUT --record-debug is unchanged (no option reaches the inside command)" || bad "default dry-run changed"
+    { hasnt "$o" "--record-debug" && hasnt "$o" "debug topics" && hasnt "$o" "pressure"; } && ok "replay_bevformer.sh dry-run WITHOUT --record-debug is unchanged (no option reaches the inside command, no pressure sampler)" || bad "default dry-run changed"
     o="$("$SD/replay_bevformer.sh" "$bag" --backend tt --stack patched --ws "$T/ws" --param-file "$T/tt.yaml" --out "$T/o2" --record-debug --dry-run 2>&1)"
     { has "$o" "--record-debug" && has "$o" "debug topics: recorded to debug.jsonl"; } && ok "replay_bevformer.sh --record-debug reaches the inside command" || bad "--record-debug not forwarded"
+    has "$o" "host pressure sampler: /proc/pressure/cpu and /proc/loadavg at 10 Hz to pressure.jsonl (own process, nice 19)" && ok "replay_bevformer.sh --record-debug also starts the host pressure sampler (decision O8)" || bad "--record-debug: no pressure sampler line"
     o="$("$SD/replay_bevformer.sh" "$bag" --backend tensorrt --stack patched --ws "$T/ws" --precision fp32 --out "$T/o3" --record-debug --dry-run 2>&1)"; rc=$?
     { [ "$rc" = 2 ] && has "$o" "--record-debug needs --backend tt"; } && ok "replay_bevformer.sh refuses --record-debug with the tensorrt backend (exit 2)" || bad "record-debug with tensorrt (rc $rc)"
   else echo "SKIP the host dry-run checks of replay_bevformer.sh: no ONNX under $MODEL_DIR on this machine"; fi
@@ -160,7 +276,8 @@ mk_fakes() {   # the fake ttserve.sh, the stand-ins for the replay script and th
 # diffusion-planner. Behaviour by environment: FAKE_START_SLEEP / _RC, FAKE_STOP_RC, FAKE_STOP_OUT (a line into the stop log), FAKE_STOP_REMOVE (remove the dummy server even when the stop fails),
 # FAKE_START_CREATE=<name> (start a DUMMY server container at `start bevformer`, removed at `stop bevformer`), FAKE_STUB_SERVER=<name> + FAKE_STUB_PORT (start the REAL server application with its stand-in
 # model in a container without a device, for the rehearsal), FAKE_PLANNER_STOP_DOCKER / FAKE_PLANNER_START_DOCKER (stop / start the DUMMY planner), FAKE_PLANNER_STOP_RC / _OUT, FAKE_PLANNER_START_SLEEP / _RC,
-# FAKE_IGNORE_TERM=1, FAKE_PREFLIGHT_RC, FAKE_SMOKE_RC, FAKE_STOP_FAIL_ONCE=<flag file> (the first stop fails and leaves the dummy server, the next ones work).
+# FAKE_IGNORE_TERM=1, FAKE_PREFLIGHT_RC, FAKE_SMOKE_RC, FAKE_STOP_FAIL_ONCE=<flag file> (the first stop fails and leaves the dummy server, the next ones work), FAKE_STOP_SLEEP=<s> (the stop takes that long:
+# a signal that arrives meanwhile is the SERVER_UP=2 case).
 echo "$(date +%s.%N) CALL $*" >>"$FAKE_LOG"
 sub="${1:-}"; model="${2:-}"; prof="${3:-}"
 case "$model" in bevformer|diffusion-planner) ;; *) echo "fake ttserve: refuses model $model" >&2; exit 9 ;; esac
@@ -181,6 +298,7 @@ case "$sub:$model" in
   stop:bevformer)
     [ -z "${FAKE_STOP_OUT:-}" ] || echo "$FAKE_STOP_OUT"
     if [ -n "${FAKE_STOP_FAIL_ONCE:-}" ] && [ ! -e "$FAKE_STOP_FAIL_ONCE" ]; then : >"$FAKE_STOP_FAIL_ONCE"; exit 1; fi
+    sleep "${FAKE_STOP_SLEEP:-0}"
     rc="${FAKE_STOP_RC:-0}"
     if [ "$rc" = 0 ] || [ "${FAKE_STOP_REMOVE:-0}" = 1 ]; then
       source "$FAKE_ENV_SH" >/dev/null 2>&1
@@ -204,9 +322,12 @@ EOF_TTSERVE
   cat >"$T/fake_replay.sh" <<'EOF_REPLAY'
 #!/usr/bin/env bash
 # a stand-in for replay_bevformer.sh (TTAW_P3D_REPLAY_SH): writes what the matrix and the GPU-hidden scan read, without any container. Environment: FAKE_REPLAY_RC, FAKE_REPLAY_SLEEP, FAKE_REPLAY_FAIL_ONCE=<flag
-# file> (first call: exit 3, no meta), FAKE_REPLAY_READY (0 | 1, default 1), FAKE_REPLAY_NVIDIA=1, FAKE_REPLAY_GPUPID=1.
+# file> (first call: exit 3, no meta), FAKE_REPLAY_READY (0 | 1, default 1), FAKE_REPLAY_NVIDIA=1, FAKE_REPLAY_GPUPID=1, FAKE_REPLAY_ADVANCE_S=<s> (writes <s> into the file TTAW_P3D_HOLD_EXTRA_S_FILE: the fake
+# clock of the hold limit jumps ahead). Every call logs whether the hold file (TTAW_P3D_HOLD_FILE) exists: HOLDFILE present | absent | none (no hook).
 out=""; args="$*"; while [ $# -gt 0 ]; do case "$1" in --out) out="$2"; shift 2 ;; *) shift ;; esac; done
 echo "$(date +%s.%N) REPLAY $(basename "$out") $args" >>"$FAKE_REPLAY_LOG"
+if [ -z "${TTAW_P3D_HOLD_FILE:-}" ]; then echo "HOLDFILE none" >>"$FAKE_REPLAY_LOG"; elif [ -e "$TTAW_P3D_HOLD_FILE" ]; then echo "HOLDFILE present" >>"$FAKE_REPLAY_LOG"; else echo "HOLDFILE absent" >>"$FAKE_REPLAY_LOG"; fi
+[ -z "${FAKE_REPLAY_ADVANCE_S:-}" ] || echo "$FAKE_REPLAY_ADVANCE_S" >"$TTAW_P3D_HOLD_EXTRA_S_FILE"
 [ -z "${FAKE_REPLAY_SLEEP:-}" ] || sleep "$FAKE_REPLAY_SLEEP"
 if [ -n "${FAKE_REPLAY_FAIL_ONCE:-}" ] && [ ! -e "$FAKE_REPLAY_FAIL_ONCE" ]; then : >"$FAKE_REPLAY_FAIL_ONCE"; exit 3; fi
 mkdir -p "$out/replay_bag"
@@ -304,11 +425,12 @@ run_flow() {
   mk_fakes
   local o rc s
   # ---- 1. the success path: two server runs, every run, the owner's stacks back
-  fresh; dummy "$PLANNER"; dummy "$VIZ"
-  flow p3dt_ok TTAW_P3D_VIZ_CTR=$VIZ -- --stop-viz
+  fresh; dummy "$PLANNER"; dummy "$VIZ"; rm -f "$T/hold_ok"
+  flow p3dt_ok TTAW_P3D_VIZ_CTR=$VIZ TTAW_P3D_HOLD_FILE="$T/hold_ok" -- --stop-viz
   s=p3dt_ok; o="$(calls)"
   [ "$FRC" = 0 ] && ok "success path: exit 0 ($(runs_of $s | wc -w) runs)" || bad "success path: exit $FRC: $(tail -n 5 "$T/$s.console")"
-  order_ok "CALL stop diffusion-planner" "CALL start bevformer accurate --wait 1800 --attach-net ttaw" "CALL status bevformer accurate" "CALL smoke bevformer accurate -n 1" "CALL stop bevformer accurate" "CALL start bevformer fast --wait 1800 --attach-net ttaw" "CALL smoke bevformer fast -n 1" "CALL stop bevformer fast" "CALL start diffusion-planner --wait 1500 --attach-net ttaw" && ok "ttserve.sh calls in order: planner stopped, accurate start / status / smoke / stop, fast start / smoke / stop, planner restarted" || bad "call order: $o"
+  order_ok "CALL stop diffusion-planner" "CALL preflight bevformer accurate" "CALL start bevformer accurate --wait 1800 --attach-net ttaw" "CALL status bevformer accurate" "CALL smoke bevformer accurate -n 1" "CALL stop bevformer accurate" "CALL start bevformer fast --wait 1800 --attach-net ttaw" "CALL smoke bevformer fast -n 1" "CALL stop bevformer fast" "CALL start diffusion-planner --wait 1500 --attach-net ttaw" && ok "ttserve.sh calls in order: planner stopped, the chip preflight, accurate start / status / smoke / stop, fast start / smoke / stop, planner restarted" || bad "call order: $o"
+  [ "$(nlines "$o" 'CALL preflight bevformer')" = 1 ] && ok "the chip preflight (ttserve.sh preflight) is called exactly once, after the owner's planner was stopped (decision O6 / O14)" || bad "preflight call count: $o"
   [ "$(nlines "$o" 'CALL start bevformer')" = 2 ] && [ "$(nlines "$o" 'CALL stop bevformer')" = 2 ] && ok "exactly one server start and one stop per profile (never a second start without a stop)" || bad "start/stop counts: $o"
   [ "$(nlines "$o" 'ENV TTSERVE_BOOT_TIMEOUT=1800')" = 2 ] && ok "ttserve.sh start gets TTSERVE_BOOT_TIMEOUT=1800 (its own boot bound follows --server-wait: the default 1500 s would end a slow cold boot early)" || bad "TTSERVE_BOOT_TIMEOUT: $o"
   hasnt "$o" "flock" && ok "ttserve.sh is never wrapped in flock" || bad "flock in calls"
@@ -317,6 +439,10 @@ run_flow() {
   running_ctr "$VIZ" && bad "the dummy RViz container is still running after --stop-viz" || ok "--stop-viz stopped the (dummy) RViz container and the script does not restart it"
   has "$(slog $s | tail -n 4)" "OWNER ACTION NEEDED: the RViz container $VIZ was stopped" && ok "the last log lines tell the owner what is left to do for RViz" || bad "no RViz note at the end: $(slog $s | tail -n 4)"
   [ -s "$TTAW_HOME/logs/phase3d/$s/owner_stopped.txt" ] && ok "owner_stopped.txt records what was stopped" || bad "owner_stopped.txt missing"
+  grep -q '^PASS chip_session' "$TTAW_HOME/logs/phase3d/$s/preflight.txt" && [ -s "$TTAW_HOME/logs/phase3d/$s/server/ttserve_preflight.txt" ] && ok "the chip preflight of the session is recorded: preflight.txt row chip_session PASS and server/ttserve_preflight.txt" || bad "chip_session row: $(cat "$TTAW_HOME/logs/phase3d/$s/preflight.txt" 2>&1)"
+  [ ! -e "$T/hold_ok" ] && [ "$(grep -c 'HOLDFILE present' "$FAKE_REPLAY_LOG")" -ge 7 ] && ! has "$(cat "$FAKE_REPLAY_LOG")" "HOLDFILE absent" && ok "HOLD_HEAVY (safety review C4): the file existed during every one of the 7 runs and is gone at the end" || bad "hold file: $(grep -c 'HOLDFILE present' "$FAKE_REPLAY_LOG") present, exists now: $([ -e "$T/hold_ok" ] && echo yes || echo no)"
+  has "$(slog $s)" "hold_ok created: heavy scripts of the other lanes refuse to start while it exists" && has "$(slog $s)" "hold_ok removed (the chip is released)" && has "$(slog $s)" "exclusive chip use lasted" && ok "the log says when the hold file was created, when it was removed and how long the exclusive chip use lasted" || bad "hold log lines: $(slog $s | grep -i hold)"
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["max_hold_min"] == 150' "$TTAW_HOME/logs/phase3d/$s/settings.json" && ok "settings.json records the hold limit (150)" || bad "settings.json max_hold_min"
   local sd="$TTAW_HOME/logs/phase3d/$s"
   [ -f "$sd/contract/accurate/contract.json" ] && [ -f "$sd/contract/fast/contract.json" ] && ok "one contract check per profile, kept under contract/<profile>/" || bad "contract files"
   python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert set(d) == {"accurate", "fast"} and d["accurate"]["jpeg_timeout_ms"] == 450 and d["accurate"]["lossless_timeout_ms"] == 3000' "$sd/contract/deadline_decision.json" && ok "contract/deadline_decision.json holds one decision per profile (450 / 3000 for the fake p99 of 120 ms)" || bad "deadline_decision.json"
@@ -373,6 +499,9 @@ run_flow() {
   { [ "$FRC" = 7 ] && hasnt "$(cat "$FAKE_REPLAY_LOG")" "REPLAY"; } && ok "the accurate profile (the gating one) never gets that exception: a C3 numeric FAIL stops its server run (exit 7)" || bad "accurate numeric contract failure (rc $FRC)"
 
   fresh; dummy "$PLANNER"
+  flow p3dt_chippf FAKE_PREFLIGHT_RC=1 -- ; o="$(calls)"
+  { [ "$FRC" = 5 ] && order_ok "CALL stop diffusion-planner" "CALL preflight bevformer accurate" "END start diffusion-planner" && hasnt "$o" "CALL start bevformer" && running_ctr "$PLANNER" && grep -q '^FAIL chip_session' "$TTAW_HOME/logs/phase3d/p3dt_chippf/preflight.txt"; } && ok "the chip preflight inside the session refuses: exit 5, no server is started, the owner's planner is restarted, row chip_session FAIL" || bad "chip preflight refusal (rc $FRC): $o"
+  fresh; dummy "$PLANNER"
   flow p3dt_attach FAKE_START_RC=4 -- ; o="$(calls)"
   { [ "$FRC" = 0 ] && has "$(slog p3dt_attach)" "READY but the network attach failed (exit 4)" && [ "$(runs_of p3dt_attach | wc -w)" = 7 ]; } && ok "ttserve.sh start exit 4 (READY, network attach failed): attached by hand, the session goes on" || bad "start exit 4 (rc $FRC): $(slog p3dt_attach | tail -n 3)"
   fresh; dummy "$PLANNER"
@@ -409,10 +538,22 @@ run_flow() {
   rc="$(env $(flowenv) FAKE_START_SLEEP=120 FAKE_PLANNER_START_SLEEP=6 python3 "$T/sigtest.py" --log "$FAKE_LOG" --wait "CALL start bevformer" --sig INT --wait "BEGIN start diffusion-planner" --sig INT -- bash "$MATRIX" --session p3dt_int --name-prefix "$PFX" --no-preflight --load-wait 0 --accept-load --allow-other-stacks --cells p019 --stop-dp-server --restart-dp-server replay | tail -n 1)"
   o="$(calls)"
   { [ "$rc" = 130 ] && order_ok "CALL start bevformer accurate" "CALL stop bevformer accurate" "END start diffusion-planner" && has "$(slog p3dt_int)" "signal ignored"; } && ok "SIGINT during the boot: exit 130, the server stopped, a SECOND SIGINT does not cut the planner restart" || bad "interrupt during the boot (rc $rc): $o"
-  fresh; dummy "$PLANNER"; SESSIONS+=(p3dt_term)
-  rc="$(env $(flowenv) FAKE_REPLAY_SLEEP=120 python3 "$T/sigtest.py" --log "$FAKE_REPLAY_LOG" --wait "REPLAY p019__tt_lossless_1" --sig TERM -- bash "$MATRIX" --session p3dt_term --name-prefix "$PFX" --no-preflight --load-wait 0 --accept-load --allow-other-stacks --cells p019 --stop-dp-server --restart-dp-server replay | tail -n 1)"
+  fresh; dummy "$PLANNER"; SESSIONS+=(p3dt_term); rm -f "$T/hold_term"
+  rc="$(env $(flowenv) TTAW_P3D_HOLD_FILE="$T/hold_term" FAKE_REPLAY_SLEEP=120 python3 "$T/sigtest.py" --log "$FAKE_REPLAY_LOG" --wait "REPLAY p019__tt_lossless_1" --sig TERM -- bash "$MATRIX" --session p3dt_term --name-prefix "$PFX" --no-preflight --load-wait 0 --accept-load --allow-other-stacks --cells p019 --stop-dp-server --restart-dp-server replay | tail -n 1)"
   o="$(calls)"
   { [ "$rc" = 143 ] && order_ok "CALL stop bevformer accurate" "END start diffusion-planner" && [ "$(runs_of p3dt_term)" = "p019.tt_lossless_1:interrupted:1" ]; } && ok "SIGTERM during a cell: exit 143, the run is recorded as interrupted, the server stopped and the planner restarted" || bad "SIGTERM in a cell (rc $rc): $(runs_of p3dt_term) $o"
+  { [ ! -e "$T/hold_term" ] && has "$(slog p3dt_term)" "hold_term removed (the chip is released)"; } && ok "SIGTERM during a cell removes the HOLD_HEAVY file as well (cleanup)" || bad "hold file after SIGTERM: exists $([ -e "$T/hold_term" ] && echo yes || echo no)"
+  # a signal that arrives while the final `ttserve.sh stop` runs in its own session (SERVER_UP=2; safety review C3): the stop finishes, then the trap acts. (a) the stop succeeds: the cleanup finds the container gone and
+  # does NOT stop a second time, the planner is restarted. (b) the stop FAILS and the container stays: the cleanup stops it once more, and with the chip possibly still held the planner is NOT restarted
+  fresh; dummy "$PLANNER"; SESSIONS+=(p3dt_stopsig)
+  rc="$(env $(flowenv) FAKE_STOP_SLEEP=6 python3 "$T/sigtest.py" --log "$FAKE_LOG" --wait "CALL stop bevformer" --sig TERM -- bash "$MATRIX" --session p3dt_stopsig --name-prefix "$PFX" --no-preflight --load-wait 0 --accept-load --allow-other-stacks --cells p019 --profiles fast --no-stock-cells --stop-dp-server --restart-dp-server --settle 0 --lossless-settle 0 --jpeg-settle 0 replay | tail -n 1)"
+  o="$(calls)"
+  { [ "$rc" = 143 ] && [ "$(nlines "$o" 'CALL stop bevformer')" = 1 ] && order_ok "CALL stop bevformer fast" "END start diffusion-planner" && ! dk inspect "$SERVER" >/dev/null 2>&1 && running_ctr "$PLANNER" && has "$(slog p3dt_stopsig)" "the stop that was in progress when the signal arrived did it"; } && ok "SIGTERM during the final ttserve.sh stop (SERVER_UP=2): exit 143, ONE stop only (the container was gone), the planner restarted" || bad "signal during the stop, success case (rc $rc): $o"
+  fresh; dummy "$PLANNER"; SESSIONS+=(p3dt_stopsig2)
+  rc="$(env $(flowenv) FAKE_STOP_SLEEP=6 FAKE_STOP_RC=1 python3 "$T/sigtest.py" --log "$FAKE_LOG" --wait "CALL stop bevformer" --sig TERM -- bash "$MATRIX" --session p3dt_stopsig2 --name-prefix "$PFX" --no-preflight --load-wait 0 --accept-load --allow-other-stacks --cells p019 --profiles fast --no-stock-cells --stop-dp-server --restart-dp-server --settle 0 --lossless-settle 0 --jpeg-settle 0 replay | tail -n 1)"
+  o="$(calls)"
+  { [ "$rc" = 143 ] && [ "$(nlines "$o" 'CALL stop bevformer')" = 2 ] && hasnt "$o" "CALL start diffusion-planner" && has "$(slog p3dt_stopsig2)" "cleanup: releasing the chip" && has "$(slog p3dt_stopsig2 | tail -n 3)" "OWNER ACTION NEEDED: the Diffusion Planner server is DOWN and the bevformer server may still hold the chip"; } && ok "SIGTERM during a final stop that FAILS (container still there): exit 143, the cleanup stops it a second time, the planner is NOT restarted, the manual commands come last" || bad "signal during the stop, failure case (rc $rc): $o"
+  dk rm -f "$SERVER" >/dev/null 2>&1
   fresh; dummy "$PLANNER"; SESSIONS+=(p3dt_hup)
   rc="$(env $(flowenv) FAKE_START_SLEEP=120 python3 "$T/sigtest.py" --log "$FAKE_LOG" --wait "CALL start bevformer" --sig HUP -- bash "$MATRIX" --session p3dt_hup --name-prefix "$PFX" --no-preflight --load-wait 0 --accept-load --allow-other-stacks --cells p019 --stop-dp-server --restart-dp-server replay | tail -n 1)"
   { [ "$rc" = 129 ] && order_ok "CALL stop bevformer accurate" "END start diffusion-planner"; } && ok "SIGHUP (a closed terminal): exit 129, server stopped, planner restarted" || bad "SIGHUP (rc $rc): $(calls)"
@@ -456,7 +597,26 @@ run_flow() {
   grep -q -- '--timeout-ms 600\|request_timeout_ms: 600' "$TTAW_HOME/logs/phase3d/p3dt_numeric/params/accurate__jpeg_front_stamp_p0_600.yaml" 2>/dev/null && ok "--jpeg-timeout-ms fixes the deadline (no rule): the parameter file carries 600" || bad "fixed deadline: $(ls "$TTAW_HOME/logs/phase3d/p3dt_numeric/params")"
   fresh; dummy "$PLANNER"
   flow p3dt_cap FAKE_P99=320 FAKE_PNG=900 -- ; o="$(cat "$TTAW_HOME/logs/phase3d/p3dt_cap/deviations.txt")"
-  { [ "$FRC" = 0 ] && has "$o" "the cap" && python3 -c 'import json, sys; d = json.load(open(sys.argv[1]))["accurate"]; assert d["jpeg_timeout_ms"] == 450 and d["lossless_timeout_ms"] == 4000 and "cap_binds" in d["notes"]' "$TTAW_HOME/logs/phase3d/p3dt_cap/contract/deadline_decision.json"; } && ok "the deadline rule on a slow server (p99 320 ms, PNG 900 ms): JPEG capped at 450 and recorded, lossless raised to 4000" || bad "deadline rule in the flow (rc $FRC): $o"
+  { [ "$FRC" = 0 ] && has "$o" "the JPEG deadline was raised above the start value" && python3 -c 'import json, sys; d = json.load(open(sys.argv[1]))["accurate"]; assert d["jpeg_timeout_ms"] == 500 and d["lossless_timeout_ms"] == 4000 and "raised" in d["notes"] and "cap_binds" not in d["notes"]' "$TTAW_HOME/logs/phase3d/p3dt_cap/contract/deadline_decision.json" && [ -f "$TTAW_HOME/logs/phase3d/p3dt_cap/params/accurate__jpeg_front_stamp_p0_500.yaml" ]; } && ok "the deadline rule on a slow server (p99 320 ms, PNG 900 ms), cap 700: JPEG raised to 500 and the parameter file carries 500, lossless raised to 4000" || bad "deadline rule in the flow (rc $FRC): $o"
+  fresh; dummy "$PLANNER"
+  flow p3dt_cap2 FAKE_P99=500 -- ; o="$(cat "$TTAW_HOME/logs/phase3d/p3dt_cap2/deviations.txt")"
+  { [ "$FRC" = 0 ] && has "$o" "above the cap: the JPEG deadline is the cap" && python3 -c 'import json, sys; d = json.load(open(sys.argv[1]))["accurate"]; assert d["jpeg_timeout_ms"] == 700 and "cap_binds" in d["notes"]' "$TTAW_HOME/logs/phase3d/p3dt_cap2/contract/deadline_decision.json"; } && ok "an idle p99 of 500 ms (1.5 x = 750 ms): the JPEG deadline is the cap, 700 ms, and the cap binding is a recorded deviation" || bad "deadline cap binds in the flow (rc $FRC): $o"
+  # the hold limit (decision O2), with the fake clock: the first replay moves the clock 9100 s ahead, the limit is 150 minutes = 9000 s
+  fresh; dummy "$PLANNER"; rm -f "$T/hold_extra" "$T/hold_lim"
+  flow p3dt_hold TTAW_P3D_HOLD_FILE="$T/hold_lim" TTAW_P3D_HOLD_EXTRA_S_FILE="$T/hold_extra" FAKE_REPLAY_ADVANCE_S=9100 -- ; o="$(calls)"
+  { [ "$FRC" = 2 ] && [ "$(runs_of p3dt_hold | tr ' ' '\n' | grep -c ':not_run:0$')" = 6 ] && has "$(runs_of p3dt_hold)" "p019.tt_lossless_1:ok:1" && hasnt "$o" "start bevformer fast" && [ "$(nlines "$o" 'CALL stop bevformer')" = 1 ] && order_ok "CALL stop bevformer accurate" "END start diffusion-planner"; } && ok "the hold limit: after the first run the 150 minutes are over: no new cell, no fast server run, 6 runs recorded NOT RUN (not_run, no attempt), the accurate server stopped, the planner restarted, exit 2" || bad "hold limit (rc $FRC): $(runs_of p3dt_hold) $o"
+  { has "$(slog p3dt_hold)" "HOLD LIMIT:" && has "$(slog p3dt_hold)" "EXIT 2: planned items without a completed result" && has "$(slog p3dt_hold)" "the hold limit --max-hold-min 150 was reached" && has "$(cat "$TTAW_HOME/logs/phase3d/p3dt_hold/deviations.txt")" "HOLD LIMIT (--max-hold-min 150) reached" && [ ! -e "$T/hold_lim" ]; } && ok "the hold limit is logged, recorded as a deviation, named in the exit-2 line, and the HOLD_HEAVY file is gone" || bad "hold limit log: $(slog p3dt_hold | grep -iE 'hold|EXIT 2')"
+  python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); st = [r["status"] for r in m["runs"]]; assert len(m["runs"]) == 7 and st.count("not_run") == 6 and st.count("ok") == 1 and all("NOT RUN" in r["reason"] for r in m["runs"] if r["status"] == "not_run")' "$TTAW_HOME/logs/phase3d/p3dt_hold/manifest.json" && ok "manifest.json lists the 6 NOT RUN runs next to the one that ran" || bad "manifest with not_run"
+  rm -f "$T/hold_extra"; : >"$FAKE_LOG"
+  flow p3dt_hold TTAW_P3D_HOLD_FILE="$T/hold_lim" -- --resume; o="$(runs_of p3dt_hold)"
+  { [ "$FRC" = 0 ] && has "$o" "p019.tt_lossless_2:ok:1" && has "$o" "p019.ttf_jpeg_1:ok:1" && ! has "$o" "interrupted" && [ "$(nlines "$(calls)" 'CALL start bevformer')" = 2 ]; } && ok "--resume after the hold limit runs the NOT RUN runs (a not_run record is no attempt: they are attempt 1), both profiles, exit 0" || bad "resume after the hold limit (rc $FRC): $o $(calls)"
+  fresh; dummy "$PLANNER"; : >"$T/hold_pre"
+  flow p3dt_holdpre TTAW_P3D_HOLD_FILE="$T/hold_pre" -- --profiles fast --no-stock-cells
+  { [ "$FRC" = 0 ] && [ -e "$T/hold_pre" ] && has "$(slog p3dt_holdpre)" "exists already (not this session's)"; } && ok "a HOLD_HEAVY file that exists already (the lead's) is left alone and is not removed at the end" || bad "pre-existing hold file (rc $FRC)"
+  rm -f "$T/hold_pre"
+  fresh; dummy "$PLANNER"
+  flow p3dt_nohold -- --profiles fast --no-stock-cells
+  { [ "$FRC" = 0 ] && hasnt "$(slog p3dt_nohold)" "heavy scripts of the other lanes refuse" && has "$(cat "$FAKE_REPLAY_LOG")" "HOLDFILE none"; } && ok "a session with a fake ttserve.sh and no hook creates no HOLD_HEAVY file at all (a rehearsal never holds the other lanes)" || bad "hold file without a hook (rc $FRC)"
   fresh; dummy "$PLANNER"
   flow p3dt_only -- --profiles fast --no-stock-cells --jpeg-settle 1 ; o="$(calls)"
   { [ "$FRC" = 0 ] && hasnt "$o" "bevformer accurate" && has "$o" "start bevformer fast" && [ "$(runs_of p3dt_only | wc -w)" = 2 ]; } && ok "--profiles fast starts the fast server run only and plans two runs for one cell" || bad "profiles fast (rc $FRC): $o $(runs_of p3dt_only)"
@@ -490,28 +650,32 @@ run_flow() {
   env $(flowenv) bash "$MATRIX" --session p3dt_pf --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells "p019 p090" --stop-dp-server --restart-dp-server preflight >"$T/p3dt_pf.console" 2>&1; rc=$?
   o="$(cat "$T/p3dt_pf.console")"
   local chk missing_chk=""
-  for chk in docker image_autoware image_tt patch_sha patched_worktree patched_lib onnx engine_fp16 engine_fp32 param_src manifest profiles weights_cached bag_p019 bag_p090 chain_committed file_pins freeze_tag load disk other_stacks network_ttaw replay_clear ports server_absent planner_server contract_frames selftests chip; do
+  for chk in docker image_autoware image_tt patch_sha patched_worktree patched_lib patched_client_lib onnx engine_fp16 engine_fp32 param_src manifest profiles weights_cached bag_p019 bag_p090 chain_committed file_pins crit_hash crit_consts baselines freeze_tag load disk other_stacks network_ttaw replay_clear ports server_absent planner_server contract_frames selftests chip; do
     grep -qE "^(PASS|WARN|FAIL|SKIP) $chk:" <<<"$o" || missing_chk="$missing_chk $chk"; done
   [ -z "$missing_chk" ] && ok "preflight prints every read-only check (pins, images, weights, bags, chain, ports, load, disk, stacks, pre-existing server, planner, selftests, chip)" || bad "preflight lacks:$missing_chk"
-  has "$(calls)" "CALL preflight bevformer accurate" && ok "preflight calls ttserve.sh preflight bevformer accurate (the fake here) and nothing else of ttserve.sh" || bad "preflight calls: $(calls)"
-  [ "$(grep -c 'CALL' "$FAKE_LOG")" = 1 ] && ok "preflight is read-only: no stop, no start" || bad "preflight made other calls: $(calls)"
+  { grep -q '^PASS selftests:' <<<"$o" && has "$o" "phase3d_report.py (selftest:" && has "$o" "test_phase3d_report.py (OK)" && has "$o" "compare_bevformer.py (" && has "$o" "bevformer_floors.py ("; } && ok "preflight: the selftests row covers the report tool, its 33 tests, the comparison tools and the floors" || bad "preflight selftests row: $(grep -E 'selftests' <<<"$o" | cut -c1-400)"
+  { grep -q '^PASS crit_hash:' <<<"$o" && grep -q '^PASS crit_consts:' <<<"$o" && grep -q '^PASS baselines:' <<<"$o" && grep -q '^PASS patched_client_lib:' <<<"$o" && grep -q '^PASS param_src:' <<<"$o" && grep -q '^PASS patched_worktree:.*autoware_tt_client tree' <<<"$o"; } && ok "preflight: crit_hash, crit_consts, baselines, the client library, the stock parameter file and the client tree all PASS on the real files" || bad "preflight new rows: $(grep -E 'crit_|baselines|client|param_src|patched_worktree' <<<"$o" | cut -c1-300)"
+  [ -z "$(tr -d '[:space:]' <"$FAKE_LOG")" ] && ok "a bare preflight makes NO ttserve.sh call at all: it cannot read the chip (decision O6 / O14, safety review C1)" || bad "preflight called ttserve.sh: $(calls)"
+  { grep -q '^PASS chip:' <<<"$o" && has "$o" "does not read the chip and does not call ttserve.sh" && hasnt "$o" "chip_session"; } && ok "preflight: the chip row is a docker-only holder check and says so; the chip preflight is not part of it" || bad "chip row: $(grep -E 'chip' <<<"$o")"
+  awk '/^preflight\(\) \{/ { p = 1 } p { print } p && /^}$/ { exit }' "$MATRIX" | grep -v '^ *#' >"$T/preflight.fn"
+  { [ -s "$T/preflight.fn" ] && ! grep -qE '"\$TTSERVE"|tt-smi|\$TTSERVE ' "$T/preflight.fn"; } && ok "the code of preflight() has no call of \$TTSERVE and no tt-smi (a regression guard for decision O6 / O14)" || bad "preflight() refers to TTSERVE or tt-smi: $(grep -nE 'TTSERVE|tt-smi' "$T/preflight.fn" | head -3)"
   grep -q '^PASS server_absent' <<<"$o" && ok "preflight: no pre-existing server (the dummy server is not there yet)" || bad "server_absent: $(grep server_absent <<<"$o")"
   grep -q '^PASS ports' <<<"$o" && has "$o" "port 20000 is not used" && ok "preflight checks the rehearsal's port and says port 20000 is not used" || bad "ports: $(grep ports <<<"$o")"
   dummy "$SERVER"
   SESSIONS+=(p3dt_pf2 p3dt_pf3 p3dt_pf4 p3dt_pf5)
-  env $(flowenv) bash "$MATRIX" --session p3dt_pf2 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server --preflight >"$T/p3dt_pf2.console" 2>&1; rc=$?
+  env $(flowenv) TTAW_P3D_SKIP_REPORT_TEST=1 bash "$MATRIX" --session p3dt_pf2 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server --preflight >"$T/p3dt_pf2.console" 2>&1; rc=$?
   { [ "$rc" = 5 ] && grep -q '^FAIL server_absent' "$T/p3dt_pf2.console"; } && ok "preflight with a bevformer server container present: FAIL server_absent, exit 5 (--preflight is the subcommand preflight)" || bad "preflight with a pre-existing server (rc $rc): $(grep -E 'server_absent|chip' "$T/p3dt_pf2.console")"
   dk rm -f "$SERVER" >/dev/null 2>&1
-  env $(flowenv) bash "$MATRIX" --session p3dt_pf3 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server --load-limit 0.01 --load-wait 0 preflight >"$T/p3dt_pf3.console" 2>&1; rc=$?
+  env $(flowenv) TTAW_P3D_SKIP_REPORT_TEST=1 bash "$MATRIX" --session p3dt_pf3 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server --load-limit 0.01 --load-wait 0 preflight >"$T/p3dt_pf3.console" 2>&1; rc=$?
   { [ "$rc" = 5 ] && grep -q '^FAIL load' "$T/p3dt_pf3.console"; } && ok "preflight with the load above the limit: FAIL load, exit 5 (the gate of 3.0 before the start)" || bad "preflight load (rc $rc)"
   dummy "$OTHER"
-  env $(flowenv) TTAW_P3D_HOLDER_RE="^$OTHER\$" bash "$MATRIX" --session p3dt_pf4 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server preflight >"$T/p3dt_pf4.console" 2>&1; rc=$?
+  env $(flowenv) TTAW_P3D_SKIP_REPORT_TEST=1 TTAW_P3D_HOLDER_RE="^$OTHER\$" bash "$MATRIX" --session p3dt_pf4 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server preflight >"$T/p3dt_pf4.console" 2>&1; rc=$?
   { [ "$rc" = 5 ] && grep -q "^FAIL chip: a container other than the planner server holds" "$T/p3dt_pf4.console"; } && ok "preflight with another chip holder: FAIL chip, exit 5" || bad "preflight holder (rc $rc)"
   dk rm -f "$OTHER" >/dev/null 2>&1
   python3 -c 'import socket, sys, time
 s = socket.socket(); s.bind(("127.0.0.1", 29998)); s.listen(1); time.sleep(8)' &
   local lp=$!; sleep 1
-  env $(flowenv) TTAW_P3D_HOST_URL=http://127.0.0.1:29998 bash "$MATRIX" --session p3dt_pf5 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server preflight >"$T/p3dt_pf5.console" 2>&1; rc=$?
+  env $(flowenv) TTAW_P3D_SKIP_REPORT_TEST=1 TTAW_P3D_HOST_URL=http://127.0.0.1:29998 bash "$MATRIX" --session p3dt_pf5 --name-prefix "$PFX" --allow-other-stacks --allow-uncommitted --cells p019 --stop-dp-server preflight >"$T/p3dt_pf5.console" 2>&1; rc=$?
   { [ "$rc" = 5 ] && grep -q '^FAIL ports' "$T/p3dt_pf5.console"; } && ok "preflight with the fake server's port in use: FAIL ports, exit 5" || bad "preflight ports (rc $rc)"
   kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null
   # pins
@@ -520,12 +684,29 @@ s = socket.socket(); s.bind(("127.0.0.1", 29998)); s.listen(1); time.sleep(8)' &
   local nf; nf="$(bash "$MATRIX" --print-files | wc -l)"
   [ "$(grep -c '^  \["' <<<"$o")" = "$nf" ] && ok "the pins file has one hash for every chain file ($nf)" || bad "pins entries $(grep -c '^  \["' <<<"$o") against $nf chain files"
   ! grep -q '=""$' <<<"$(grep '^  \["' <<<"$o")" && ok "no chain file is missing from the working tree (no empty hash)" || bad "an empty hash in the pins"
+  # PIN_BASELINE_DB3 and the other new pins against what the criteria document says (appendix A: the same replay_bag_0.db3 files, 100 files in all are verified by the report)
+  local appx; appx="$(python3 - "$REPO/docs/phase3/bevformer-criteria.md" "$o" <<'PY'
+import re, sys
+doc, pins = open(sys.argv[1]).read(), sys.argv[2]
+roles = {"b32": "fs_fp32_r1", "b16": "fs_fp16_r1", "trt_now": "now_fp32_r3"}
+n, bad = 0, []
+for m in re.finditer(r'\[(\d{3}):(\w+)\]="([0-9a-f]{64})"', pins):
+    seq, role, h = m.groups(); n += 1
+    row = re.search(r"`trt_front/p%s_%s/replay_bag/replay_bag_0.db3` \| `([0-9a-f]{64})`" % (seq, roles[role]), doc)
+    if not row or row.group(1) != h:
+        bad.append("%s:%s" % (seq, role))
+print("%d %s" % (n, " ".join(bad) or "OK"))
+PY
+)"
+  [ "$appx" = "6 OK" ] && ok "--print-pins: the six PIN_BASELINE_DB3 hashes (B32, B16, stock-timing cell; both bags) are the replay_bag_0.db3 rows of appendix A of the criteria document" || bad "PIN_BASELINE_DB3 against appendix A: $appx"
+  local pn; for pn in PIN_CLIENT_LIB_SHA PIN_CLIENT_TREE_SHA PIN_PARAM_SRC_SHA; do grep -qE "^$pn=\"[0-9a-f]{64}\"" <<<"$o" || { bad "--print-pins: $pn is empty or missing"; pn=""; break; }; done
+  [ -z "$pn" ] || ok "--print-pins: the install identity pins (client library, client tree, stock parameter file) are present and are sha256 values"
 }
 
 # ------------------------------------------------------------------------------------------------------------------ the rehearsal (real replays against the real server application with a stand-in model)
 run_rehearsal() {
-  local sess=p3d_rehearsal1 sd="$TTAW_HOME/logs/phase3d/p3d_rehearsal1"
-  [ ! -e "$sd" ] || { echo "REFUSED: $sd exists (the rehearsal needs a fresh session name; remove the directory and $TTAW_HOME/tmp/frozen_p3d_$sess by hand if it is yours)"; exit 2; }
+  local sess="${TTAW_P3D_REHEARSAL_SESSION:-p3d_rehearsal1}" sd; sd="$TTAW_HOME/logs/phase3d/$sess"      # TTAW_P3D_REHEARSAL_SESSION: another name, so that the session of an earlier rehearsal stays as evidence
+  [ ! -e "$sd" ] || { echo "REFUSED: $sd exists (the rehearsal needs a fresh session name: set TTAW_P3D_REHEARSAL_SESSION, or remove the directory and $TTAW_HOME/tmp/frozen_p3d_$sess by hand if it is yours)"; exit 2; }
   mk_fakes; rm_dummies; : >"$FAKE_LOG"; : >"$FAKE_REPLAY_LOG"      # (the rehearsal session is NOT in SESSIONS: it is evidence and is kept)
   dk run -d --name p3drh-planner ubuntu:22.04 sleep 3600 >/dev/null; dk run -d --name p3drh-viz ubuntu:22.04 sleep 3600 >/dev/null
   dk network inspect ttaw >/dev/null 2>&1 || dk network create ttaw >/dev/null
@@ -563,8 +744,8 @@ PY
   local ob; ob="$(dk inspect -f '{{.Name}} {{.State.StartedAt}} {{.RestartCount}}' ttaw-aw-viz tt-model-diffusion-planner-p150-default 2>&1)"
   [ "$ob" = "$owner_before" ] && ok "REHEARSAL: the owner's ttaw-aw-viz and tt-model-diffusion-planner-p150-default containers have the same StartedAt and RestartCount as before" || bad "REHEARSAL: owner containers changed: before $owner_before / after $ob"
   # the owner's running simulator (ttaw-aw-viz) mounts aw_ws_tt at /ws with ROS_LOG_DIR=/ws/ros_log and writes its own node logs there (the first version of this check flagged exactly those files): they are not ours and are
-  # left out; our replays log to /ttaw_out/ros_log and bind install/ read-only. What must not change: install/, src/, build/ and the top level of the workspace.
-  local newer; newer="$(find "$TTAW_HOME/aw_ws_tt/install" "$TTAW_HOME/aw_ws_tt/src" "$TTAW_HOME/aw_ws_tt/build" -newer "$marker" 2>/dev/null | head -n 5; find "$TTAW_HOME/aw_ws_tt" -maxdepth 1 -newer "$marker" -not -name ros_log -not -name log -not -path "$TTAW_HOME/aw_ws_tt" 2>/dev/null | head -n 5)"
+  # left out; our replays log to /ttaw_out/ros_log and bind install/ read-only. What must not change: install/, src/, build/ and the top level of the workspace. The check is ws_changed_since (above), tested in `quick`.
+  local newer; newer="$(ws_changed_since "$marker")"
   [ -z "$newer" ] && ok "REHEARSAL: nothing under aw_ws_tt/install, src, build or at the top of the workspace is newer than the start of the rehearsal (the owner's simulator writes aw_ws_tt/ros_log itself)" || bad "REHEARSAL: aw_ws_tt changed: $newer"
   echo "REHEARSAL end $(date -u +%FT%TZ); session $sd"
 }

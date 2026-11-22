@@ -8,6 +8,7 @@
 #      `--ref-latency-s front_stamp` of bevformer_contract_check.sh is used as a label only, the export never runs because the directory exists)
 #   2. THE TT WORK in ONE clearly separated MEASUREMENT SESSION (exclusive chip use): [stop the owner's RViz and Diffusion Planner server, only with --stop-viz / --stop-dp-server] and then, per serve profile
 #      (ACCURATE first = the gating profile, then FAST = reported; one profile per server start, decision L7):
+#        ttserve.sh preflight bevformer <first profile>   (ONCE, right after the owner's holders are stopped: the only place where the chip is checked with ttserve.sh; a bare `preflight` never reads the chip)
 #        ttserve.sh start bevformer <profile> --wait 1800 --attach-net ttaw     (ttserve takes the chip flock itself: NEVER wrapped in flock; cold JIT, unmeasured on this host)
 #        the serve profile is read back from the container's environment (docker inspect: BEVFORMER_PRECISION against the pulled manifest): the HTTP /info does not show it; a mismatch stops the server run
 #        bevformer_contract_check.sh --first --kind chip   (the FIRST client of the server: health, /info, the shipped sample, the node's own request, streams, the 400 / 422 contract, transports,
@@ -25,13 +26,18 @@
 #   Every replay records, next to the output topic, the node's per-request debug topics (encode_ms, roundtrip_ms, server_total_ms, request_bytes: debug.jsonl, decision L12) and, captured at the end of the
 #   cell, the server container's log with timestamps (server_access.log) so that a late output can be located.
 #   THE CHIP IS TOUCHED ONLY IN STEP 2 and only by ttserve.sh; --fake-server never touches it (a fake server container instead), --dry-run starts nothing and writes nothing.
+#   A bare `preflight` (and --dry-run) NEVER calls ttserve.sh or tt-smi or anything that reads the chip (decision O6 / O14 of docs/phase3/bevformer-matrix.md): it reads files, hashes and docker state only. The chip
+#   checks (ttserve.sh preflight, then start, whose own post-stop checks read the chip) happen inside the session, after the owner's holders are stopped.
+#   HOLD TIME: --max-hold-min N (default 150): N minutes after the exclusive chip use began (the owner's holders are stopped) no NEW cell and no NEW profile is started; what is left is recorded as NOT RUN
+#   (runs.jsonl status not_run), the running server is stopped and the owner's stacks are restored as usual. While a real session runs, $TTAW_HOME/tmp/HOLD_HEAVY exists (removed again when the chip is released)
+#   so that the other lanes' heavy scripts do not start on the shared host.
 #
-# SUBCOMMANDS   preflight | replay | all (= preflight, replay)        (--preflight is the same as the subcommand `preflight`). The report is written by the report tool of the next wave (phase3d_report.py,
-#                                                                       not in this task); this script only produces the session directory it reads (docs/phase3/bevformer-matrix.md).
-#   preflight  read-only checks (replay / all run it first unless --no-preflight): the PINS (images, patch, installed library, ONNX, engines, weights blob and revision, the pulled manifest, bag db3 hashes,
-#              the per-file hashes of the measurement chain), that the chain files are COMMITTED (a real session is refused while one is dirty or untracked; --allow-uncommitted turns that into a recorded
-#              deviation, for rehearsals), the selftests, the load, the disk, the ports, the other stacks, no pre-existing server, no other chip holder, the weights in the Hugging Face cache. Never starts a
-#              container; never touches the chip except `ttserve.sh preflight bevformer <profile>` (read-only by its own account, it can read the chip with tt-smi under a momentary lock) for a real session
+# SUBCOMMANDS   preflight | replay | all (= preflight, replay)        (--preflight is the same as the subcommand `preflight`). The report is written by phase3d_report.py (docs/phase3/bevformer-criteria.md);
+#                                                                       this script only produces the session directory it reads (docs/phase3/bevformer-matrix.md).
+#   preflight  read-only checks (replay / all run it first unless --no-preflight): the PINS (images, patch, installed libraries, ONNX, engines, weights blob and revision, the pulled manifest, the stock parameter file, bag db3 hashes,
+#              the TensorRT baseline runs, the per-file hashes of the measurement chain), the report tool's pre-registered fingerprints (phase3d_report.py --crit-hash) and numbers (--print-crit against the D_* constants), that the chain files are COMMITTED (a real session is refused while one is dirty or untracked; --allow-uncommitted turns that into a recorded
+#              deviation, for rehearsals), the selftests, the load, the disk, the ports, the other stacks, no pre-existing server, no other chip holder (docker only), the weights in the Hugging Face cache. Never starts a
+#              container; NEVER touches the chip: it does not call ttserve.sh (whose preflight reads the chip with tt-smi): that check runs inside the session (row chip_session of preflight.txt)
 #   replay     steps 1 and 2
 #
 # FROZEN COPY  The first thing it does is to copy scripts/ to $TTAW_HOME/tmp/frozen_p3d_<session>/scripts and to re-run ITSELF from that copy (replay_bevformer.sh, ttserve.sh, the tools are the frozen ones;
@@ -47,8 +53,9 @@
 #
 # THE DEADLINE RULE (decided once per profile, from that profile's contract check, BEFORE any replay; the numbers are the D_* constants below and are meant to move into the criteria of the next wave)
 #   JPEG pass   tt.request_timeout_ms = 450 (the start value: the period 500.1 ms minus about 50 ms of host work, bevformer-backend.md section 3) while 1.5 x the idle round trip p99 of the contract check is within
-#               it; above that it is raised in steps of 50 ms to 1.5 x p99, but never above the cap D_JPEG_CAP (default 450: the cap and the start are the same unless --jpeg-cap-ms raises it: decision L10
-#               allows an output period of 750 ms, which a 450 ms deadline cannot deliver: OPEN DECISION O1 of docs/phase3/bevformer-matrix.md). A p99 whose 1.5 x exceeds the cap is logged and recorded as a deviation.
+#               it; above that it is raised in steps of 50 ms to 1.5 x p99, but never above the cap D_JPEG_CAP (default 700, decision O1 of the lead: decision L10 accepts an output period p99 of 750 ms, which a
+#               450 ms deadline cannot deliver: a request of 500 to 700 ms would be refused although the output would still be inside the budget; 700 ms + about 50 ms of host work = 750 ms). A p99 whose
+#               1.5 x exceeds the cap is logged and recorded as a deviation (cap_binds). --jpeg-cap-ms 450 gives the older rule.
 #   lossless    tt.request_timeout_ms = 3000 (start value) or, when larger, 4 x the PNG level 1 round trip of the contract check rounded up to 500 ms
 #   --jpeg-timeout-ms / --lossless-timeout-ms fix the deadline: no rule applied, a numeric deviation.
 #
@@ -64,9 +71,11 @@
 #   --fast-repeats N (1)   runs per pass and bag of the fast profile (1 = the reduced set)       --no-stock-cells   leave out the reported stock-timing cells (a recorded deviation)
 #   --bags-dir DIR         default $TTAW_HOME/data/bags          --ws DIR   the PATCHED workspace the node runs from (default $TTAW_HOME/aw_ws_tt, bound READ-ONLY: --ws-install-ro; the owner's simulator reads it)
 #   --lossless-rate R (0.2)  --lossless-timeout-ms N  --lossless-settle S (15)  --png-level N (1)  --parity-tensor-frames N (2: frames that also get the 68 MB float tensor)
-#   --jpeg-rate R (1.0)    --jpeg-timeout-ms N   --jpeg-cap-ms N (450)   --jpeg-settle S (10)    (another rate for the JPEG pass is a REHEARSAL option: a recorded deviation)
+#   --jpeg-rate R (1.0)    --jpeg-timeout-ms N   --jpeg-cap-ms N (700; at least the start value 450)   --jpeg-settle S (10)    (another rate for the JPEG pass is a REHEARSAL option: a recorded deviation)
 #   --run-timeout S (900)  --settle S (5: between runs)  --load-limit L (3.0)  --load-wait S (180: waits for the 1-minute load to fall below the limit, before every server run AND before every run)
 #   --min-disk-gb G (20)  --infra-retries N (1)  --max-infra-failures N (2)
+#   --max-hold-min N (150)  minutes of exclusive chip use after which no NEW cell or profile is started (0 = no limit): the rest is recorded as NOT RUN (runs.jsonl status not_run; exit 2), cleanup runs as usual;
+#                          the clock starts when the owner's holders are stopped, and each invocation (a --resume too) has its own
 #   Every option that differs from its default is written to deviations.txt; the ones that change a number, a deadline, a rate, an instrument or the way a result is chosen carry the prefix "[numeric] ".
 #   --server-wait S (1800) ttserve.sh start --wait       --use-running-server  do not start/stop the TT server: one is running (checked, never stopped; needs exactly one --profiles value; the profile is then UNVERIFIED)
 #   --stop-viz             docker stop -t 30 ttaw-aw-viz (the owner's RViz stack) before the session: recorded, never done without the flag
@@ -87,6 +96,9 @@
 #                          owner's RViz container; the node's URL is http://<TTAW_P3D_SERVER_CTR>:20000
 #   TTAW_P3D_HOLDER_RE=<regex>   a further name pattern that counts as a TT holder (the owner's tt-model-* containers are never judged in a rehearsal)
 #   TTAW_P3D_REPLAY_SH / TTAW_P3D_CONTRACT_SH=<script>   stand-ins for replay_bevformer.sh and bevformer_contract_check.sh (control-flow tests only)
+#   TTAW_P3D_HOLD_FILE=<file>   the file this session creates instead of $TTAW_HOME/tmp/HOLD_HEAVY (a session with a fake ttserve.sh or a fake server sets no HOLD_HEAVY at all unless this names a file)
+#   TTAW_P3D_HOLD_EXTRA_S_FILE=<file>   a FAKE CLOCK: the number of seconds in this file is added to the elapsed hold time (tests of --max-hold-min without waiting)
+#   TTAW_P3D_SKIP_REPORT_TEST=1   the preflight does not run test_phase3d_report.py (about 2.5 minutes; the tests of this script call preflight several times); honoured only with a fake ttserve.sh, so a real session always runs it
 #   The path of the ttserve.sh in use is the second line of orchestrator.log.
 # EXAMPLES  (the session: the owner's stacks stopped by the lead, or pass --stop-viz --stop-dp-server --restart-dp-server)
 #   scripts/autoware/phase3d_matrix.sh --dry-run all
@@ -94,8 +106,8 @@
 #   scripts/autoware/phase3d_matrix.sh --session p3d_w1 --stop-viz --stop-dp-server --restart-dp-server --load-wait 300 all
 #   scripts/autoware/phase3d_matrix.sh --session p3d_w1 --resume --stop-viz --stop-dp-server --restart-dp-server all          (continue: items with a result are skipped)
 #   scripts/autoware/phase3d_matrix.sh --session p3d_rehearsal --fake-server stub --allow-other-stacks --allow-uncommitted all      (the chip-free rehearsal)
-# EXIT  0 every planned item has a result; 1 usage; 2 some planned item has no completed result at the end (infrastructure; listed in the log); 4 a gate refused (load, server, other stack, a replay container in
-#   the way, the owner's RViz still running after --stop-viz); 5 preflight failed; 6 stage stopped after repeated infrastructure failures (or a request-material export that could not be made);
+# EXIT  0 every planned item has a result; 1 usage; 2 some planned item has no completed result at the end (infrastructure, or --max-hold-min reached: NOT RUN; listed in the log); 4 a gate refused (load, server, other stack, a replay container in
+#   the way, the owner's RViz still running after --stop-viz); 5 preflight failed (the chip preflight inside the session included: the owner's stacks are restored); 6 stage stopped after repeated infrastructure failures (or a request-material export that could not be made);
 #   7 the contract check or the serve-profile check failed (the server run is stopped, the server stopped); 8 `ttserve.sh stop bevformer <profile>` failed (also at the second try) and the server container still exists:
 #   THE CHIP MAY STILL BE HELD, the planner server was NOT restarted (the log says what to do); 9 everything else went well but the restart of the Diffusion Planner server FAILED or was cut: THE OWNER'S
 #   PLANNER IS DOWN (the last lines of the log and owner_stopped.txt give the command; any other failure keeps its own exit code and the same last lines);
@@ -117,7 +129,8 @@ D_LOSSLESS_TIMEOUT=3000        # tt.request_timeout_ms of the accuracy pass: sta
 D_LOSSLESS_MARGIN=4            # ... raised to this many times the PNG level 1 round trip of the contract check (rounded up to 500 ms) when that is larger
 D_JPEG_RATE=1.0                # replay rate of the rate pass: the 2 Hz of the bag
 D_JPEG_TIMEOUT=450             # tt.request_timeout_ms of the rate pass: start value
-D_JPEG_CAP=450                 # the deadline rule never goes above this
+D_JPEG_CAP=700                 # the deadline rule never goes above this: decision O1 of the lead (L10 accepts an output period p99 of 750 ms = this + about 50 ms of host work); --jpeg-cap-ms 450 = the older rule
+D_MAX_HOLD_MIN=150             # --max-hold-min: no NEW cell or profile after this many minutes of exclusive chip use (decision O2 of the lead; the estimate is 41 to 77 minutes, 47 to 91 with slow boots)
 D_JPEG_MARGIN=1.5              # deadline >= this x the idle round trip p99 of the contract check (the 3c margin: 300 ms for an idle p99 of 200 ms)
 D_DEADLINE_STEP=50             # rounding of the rule, ms
 D_PNG_LEVEL=1                  # decision L8
@@ -136,13 +149,13 @@ E_RUN_BASE_LOW=40; E_RUN_BASE_HIGH=90     # seconds per replay besides the bag i
 E_OWNER_STOP=1; E_OWNER_RESTART=3
 
 # ---------------------------------------------------------------------------------------------------------------------------------------- PINS and the MEASUREMENT CHAIN
-# The pins live in scripts/autoware/phase3d_pins.sh (committed with the criteria of the next wave). They name the exact patch, library, images, weights, engines, bags and chain files under test and must be
+# The pins live in scripts/autoware/phase3d_pins.sh (committed with the criteria). They name the exact patch, libraries, images, weights, engines, bags, baseline runs and chain files under test and must be
 # REGENERATED after the last change to the patch, a rebuild or a chain file and BEFORE the commit that freezes the session:
 #     scripts/autoware/phase3d_matrix.sh --print-pins > scripts/autoware/phase3d_pins.sh
 # Preflight refuses a real session when anything observed differs from the pins file.
 declare -A PIN_FILE_SHA=()      # (an older pins file has none: preflight then FAILs file_pins; declared BEFORE the pins file is sourced)
 declare -A PIN_BAG_DB3=()
-declare -A PIN_BASELINE_DB3=()  # filled by the next wave: the TensorRT baseline runs of docs/phase3/bevformer-baseline.md (their replay_bag_0.db3 hashes); empty now, not checked
+declare -A PIN_BASELINE_DB3=()  # <seq>:<role> -> sha256 of replay_bag/replay_bag_0.db3 of the pinned TensorRT baseline runs (BASELINE_DB3_RUNS below; the same files as appendix A of docs/phase3/bevformer-criteria.md); checked by prereg_checks
 PIN_TT_IMAGE="tt-model/bevformer-p150:1d6a797b9128"          # the image TAG is a constant of the harness (its id is a pin)
 if [ -f "$SELF/phase3d_pins.sh" ]; then
   # shellcheck source=phase3d_pins.sh
@@ -151,15 +164,18 @@ else
   case " $* " in *" --print-pins "*|*" --print-files "*|*" --decide-deadlines "*|*" --dry-run "*|*" --help "*|*" -h "*) ;; *) echo "phase3d_matrix.sh: $SELF/phase3d_pins.sh is missing (phase3d_matrix.sh --print-pins > scripts/autoware/phase3d_pins.sh)" >&2; exit 1 ;; esac
 fi
 # THE MEASUREMENT CHAIN: every file the session's result depends on. ONE list: the commit check, the per-file pins (PIN_FILE_SHA) and --print-files read it. Paths are relative to the repository root.
-# EXTEND IT HERE (and regenerate the pins). THE NEXT WAVE ADDS (not written in this task, so not listed): scripts/autoware/phase3d_report.py (the report tool and the criteria's CRIT / FROZEN LOGIC blocks),
-# scripts/autoware/test_phase3d_report.py, scripts/autoware/compare_bevformer.py, scripts/autoware/compare_detections.py, scripts/autoware/bevformer_compare.sh, scripts/autoware/bevformer_jpeg_sensitivity.py
-# (the floors), and the documents docs/phase3/bevformer-criteria.md (documents are commit-checked, never hash-pinned). The matrix then reads its numbers (deadlines, rates, threads) from the report tool.
+# EXTEND IT HERE (and regenerate the pins). The second block is the REPORT SIDE: the files of `phase3d_report.py --print-files` (the report tool with the criteria's CRIT / FROZEN LOGIC blocks, its tests, the comparison
+# tools and the floors' provenance) and the tests that preflight runs (their results are part of a go / no-go). Documents are commit-checked, never hash-pinned. NOT in the chain on purpose: bevformer_stub_server.py and
+# bevformer_contract_server.py (rehearsals and `bevformer_contract_check.sh --rehearse` only; a chip session never runs them), bevformer_synth_pub.py, the TensorRT scripts (bevformer_trt_*.sh, bevformer_export_onnx.sh: the
+# baselines are pinned by their run files, PIN_BASELINE_DB3 and appendix A of the criteria) and the node plumbing and ABI checks (build time).
 CHAIN_FILES=(
   scripts/autoware/phase3d_matrix.sh
   scripts/autoware/test_phase3d_matrix.sh
   scripts/autoware/make_tt_bevformer_param.py
+  scripts/autoware/test_make_tt_bevformer_param.py
   scripts/autoware/replay_bevformer.sh
   scripts/autoware/replay_bevformer_inside.sh
+  scripts/autoware/replay_bevformer_test.sh
   scripts/autoware/replay_bevformer.launch.xml
   scripts/autoware/bevdet_recorder.py
   scripts/autoware/bevformer_debug_recorder.py
@@ -176,8 +192,19 @@ CHAIN_FILES=(
   scripts/autoware/run.sh
   scripts/env.sh
   scripts/autoware/cyclonedds_ttaw_unicast.xml
+  scripts/autoware/phase3d_report.py
+  scripts/autoware/test_phase3d_report.py
+  scripts/autoware/compare_bevformer.py
+  scripts/autoware/test_compare_bevformer.py
+  scripts/autoware/compare_detections.py
+  scripts/autoware/bevformer_compare.sh
+  scripts/autoware/bevformer_floors.py
+  scripts/autoware/test_bevformer_floors.py
+  scripts/autoware/bevformer_jpeg_sensitivity.py
 )
-DOC_FILES=(docs/phase3/bevformer-matrix.md docs/phase3/bevformer-decisions.md)      # commit-checked with the chain, not hash-pinned
+DOC_FILES=(docs/phase3/bevformer-matrix.md docs/phase3/bevformer-decisions.md docs/phase3/bevformer-criteria.md docs/phase3/bevformer-floors.md docs/phase3/bevformer-baseline.md scripts/autoware/phase3d_pins.sh)      # commit-checked with the chain, not hash-pinned (the pins file cannot pin itself)
+# The pinned TensorRT baseline runs whose replay_bag_0.db3 hashes are PIN_BASELINE_DB3 (role:directory under $TTAW_HOME/logs/phase3d/trt_front/p<seq>_): B32 and B16 (decision L2) and the stock-timing cell; appendix A of the criteria
+BASELINE_DB3_RUNS=(b32:fs_fp32_r1 b16:fs_fp16_r1 trt_now:now_fp32_r3)
 AW_IMAGE="ghcr.io/autowarefoundation/autoware:universe-devel-cuda-humble-2.0.0"
 PROFILE_ORDER="accurate fast"
 HF_REPO_DIR="models--changh95--bevformer-small-weights"
@@ -188,7 +215,7 @@ D_BAGS_DIR="$TTAW_HOME/data/bags"; D_WS="$TTAW_HOME/aw_ws_tt"
 CELLS="p019 p090"; BAGS_DIR="$D_BAGS_DIR"; WS_TT="$D_WS"; PROFILES="$PROFILE_ORDER"; FAST_REPEATS=1; STOCK_CELLS=1; GPU_NEG=0
 LOSSLESS_RATE="$D_LOSSLESS_RATE"; LOSSLESS_TIMEOUT="$D_LOSSLESS_TIMEOUT"; LOSSLESS_TIMEOUT_SET=0; LOSSLESS_SETTLE=15; PNG_LEVEL="$D_PNG_LEVEL"; PARITY_FRAMES="$D_PARITY_FRAMES"
 JPEG_TIMEOUT="$D_JPEG_TIMEOUT"; JPEG_TIMEOUT_SET=0; JPEG_CAP="$D_JPEG_CAP"; JPEG_RATE="$D_JPEG_RATE"; JPEG_RATE_SET=0; JPEG_SETTLE=10
-RUN_TIMEOUT=900; SETTLE=5; LOAD_LIMIT=3.0; LOAD_WAIT=180; MIN_DISK_GB=20; INFRA_RETRIES=1; MAX_INFRA_FAIL=2
+RUN_TIMEOUT=900; SETTLE=5; LOAD_LIMIT=3.0; LOAD_WAIT=180; MIN_DISK_GB=20; INFRA_RETRIES=1; MAX_INFRA_FAIL=2; MAX_HOLD_MIN="$D_MAX_HOLD_MIN"
 SERVER_WAIT="$D_SERVER_WAIT"; USE_RUNNING=0; STOP_VIZ=0; STOP_DP=0; RESTART_DP=0; ALLOW_OTHER=0; ALLOW_UNCOMMITTED=0; PFX=ttaw-p3dm; FAKE=""; FAKE_PORT=20011
 ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
@@ -228,6 +255,7 @@ while [ $# -gt 0 ]; do
     --min-disk-gb) MIN_DISK_GB="${2:?}"; shift 2 ;;
     --infra-retries) INFRA_RETRIES="${2:?}"; shift 2 ;;
     --max-infra-failures) MAX_INFRA_FAIL="${2:?}"; shift 2 ;;
+    --max-hold-min) MAX_HOLD_MIN="${2:?}"; shift 2 ;;
     --server-wait) SERVER_WAIT="${2:?}"; shift 2 ;;
     --use-running-server) USE_RUNNING=1; shift ;;
     --stop-viz) STOP_VIZ=1; shift ;;
@@ -257,7 +285,7 @@ case "$FAKE" in ""|stub) ;; *) die "--fake-server stub" ;; esac
 [ "$RESTART_DP" = 0 ] || [ "$STOP_DP" = 1 ] || die "--restart-dp-server restarts only a planner server that THIS session stops: it needs --stop-dp-server (alone it would restart nothing)"
 HOOK=0; [ -z "${TTAW_P3D_TTSERVE:-}" ] || HOOK=1
 if [ "$HOOK" = 0 ]; then
-  for _v in TTAW_P3D_HOST_URL TTAW_P3D_CONTRACT_KIND TTAW_P3D_PLANNER_CTR TTAW_P3D_SERVER_CTR TTAW_P3D_VIZ_CTR TTAW_P3D_HOLDER_RE TTAW_P3D_REPLAY_SH TTAW_P3D_CONTRACT_SH; do
+  for _v in TTAW_P3D_HOST_URL TTAW_P3D_CONTRACT_KIND TTAW_P3D_PLANNER_CTR TTAW_P3D_SERVER_CTR TTAW_P3D_VIZ_CTR TTAW_P3D_HOLDER_RE TTAW_P3D_REPLAY_SH TTAW_P3D_CONTRACT_SH TTAW_P3D_HOLD_FILE TTAW_P3D_HOLD_EXTRA_S_FILE TTAW_P3D_SKIP_REPORT_TEST; do
     [ -z "${!_v:-}" ] || die "$_v is set but TTAW_P3D_TTSERVE is not: these test hooks are honoured only together with a fake ttserve.sh (unset it)"; done
 else
   # a rehearsal with a fake ttserve.sh must never talk to port 20000: the owner's Diffusion Planner server listens there (the 3c session's contract check sent read-only GETs to it once)
@@ -267,11 +295,15 @@ else
   # with a fake ttserve.sh --stop-viz would still `docker stop` the REAL RViz container: it needs a dummy one named by TTAW_P3D_VIZ_CTR
   if [ "$STOP_VIZ" = 1 ]; then case "${TTAW_P3D_VIZ_CTR:-ttaw-aw-viz}" in ttaw-aw-*) die "TTAW_P3D_TTSERVE (a rehearsal) with --stop-viz needs TTAW_P3D_VIZ_CTR=<a dummy container name outside ttaw-aw-*>: --stop-viz would stop the owner's real RViz container" ;; esac; fi
 fi
+# the file that tells the other lanes' heavy scripts to wait while the exclusive chip use lasts (their HOLD_HEAVY convention): a REAL session creates $TTAW_HOME/tmp/HOLD_HEAVY; a rehearsal (a fake server or a fake ttserve.sh)
+# creates nothing, unless the test hook TTAW_P3D_HOLD_FILE names a file
+HOLD_FILE=""
+if [ "$HOOK" = 1 ]; then HOLD_FILE="${TTAW_P3D_HOLD_FILE:-}"; elif [ -z "$FAKE" ]; then HOLD_FILE="$TTAW_HOME/tmp/HOLD_HEAVY"; fi
 env --default-signal=PIPE true >/dev/null 2>&1 || die "GNU env with --default-signal (coreutils 8.31 or newer) is needed: the children of this script must get SIGPIPE back at its default"
 command -v setsid >/dev/null 2>&1 || die "setsid (util-linux) is needed: the chip release and the planner restart run in their own session so that a terminal Ctrl-C cannot cut them in half"
 [ -z "$FAKE" ] || [ "$USE_RUNNING" = 0 ] || die "--fake-server and --use-running-server exclude each other"
 [ "$USE_RUNNING" = 0 ] || [ "$(wc -w <<<"$PROFILES")" = 1 ] || die "--use-running-server needs exactly one --profiles value (one running server is one profile, and which one it is cannot be verified)"
-for n in "$RUN_TIMEOUT" "$SETTLE" "$LOSSLESS_TIMEOUT" "$LOSSLESS_SETTLE" "$JPEG_TIMEOUT" "$JPEG_CAP" "$JPEG_SETTLE" "$PNG_LEVEL" "$PARITY_FRAMES" "$SERVER_WAIT" "$FAKE_PORT" "$LOAD_WAIT" "$MIN_DISK_GB" "$INFRA_RETRIES" "$MAX_INFRA_FAIL"; do
+for n in "$RUN_TIMEOUT" "$SETTLE" "$LOSSLESS_TIMEOUT" "$LOSSLESS_SETTLE" "$JPEG_TIMEOUT" "$JPEG_CAP" "$JPEG_SETTLE" "$PNG_LEVEL" "$PARITY_FRAMES" "$SERVER_WAIT" "$FAKE_PORT" "$LOAD_WAIT" "$MIN_DISK_GB" "$INFRA_RETRIES" "$MAX_INFRA_FAIL" "$MAX_HOLD_MIN"; do
   [[ "$n" =~ ^[0-9]+$ ]] || die "numbers (timeouts, settle, levels, ports, counts) must be non-negative integers"; done
 for n in "$LOSSLESS_RATE" "$JPEG_RATE" "$LOAD_LIMIT"; do [[ "$n" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "rates and the load limit must be positive numbers"; done
 [ "$PNG_LEVEL" -le 9 ] || die "--png-level is 0..9"
@@ -434,14 +466,17 @@ plan() {
   echo "# plan (nothing is started and nothing is written by --dry-run)"
   echo "session: ${SESSION:-p3d_<UTC>}   cells: $CELLS (both GATED)   profiles: $PROFILES   fake server: ${FAKE:-no (the real chip session)}   host URL: $HOST_URL   frozen copy: \$TTAW_HOME/tmp/frozen_p3d_<session>"
   for p in $PROFILES; do echo "   node URL of $p: $(tt_url "$p")   (the node's own default tt.server_url names -default, which does not exist: the parameter file always carries this URL)"; done
-  echo "criteria: written in the next wave (docs/phase3/bevformer-criteria.md, phase3d_report.py); numbers of this script: the D_* constants at its top; chain: ${#CHAIN_FILES[@]} files (--print-files), pins: scripts/autoware/phase3d_pins.sh"
-  echo "0. PREFLIGHT (read-only; also in 'all'): pins of the images, patch, installed library, ONNX, engines, weights blob and revision, the pulled manifest, bags, the ${#CHAIN_FILES[@]} chain files (frozen copy against the pins), the commit check, the selftests, the load, the disk, the ports, the other stacks, no pre-existing server, no other chip holder, no replay container in the way, the weights in the Hugging Face cache, the tt-model resolver (container names), the planner server state"
+  echo "criteria: docs/phase3/bevformer-criteria.md; report: phase3d_report.py (fingerprints: phase3d_report.py --crit-hash; the report stage is run by hand after the session: see docs/phase3/bevformer-matrix.md, Go / no-go checklist); numbers of this script: the D_* constants at its top (preflight compares them with phase3d_report.py --print-crit); chain: ${#CHAIN_FILES[@]} files (--print-files), pins: scripts/autoware/phase3d_pins.sh"
+  echo "0. PREFLIGHT (read-only; also in 'all'): pins of the images, patch, installed library, ONNX, engines, weights blob and revision, the pulled manifest, bags, the pinned TensorRT baseline runs (PIN_BASELINE_DB3 and the report's own verification of its 100 files), the ${#CHAIN_FILES[@]} chain files (frozen copy against the pins), the commit check, the report tool's pre-registered fingerprints (CRIT, FROZEN LOGIC, runtime digest against the tool's constants and the criteria document) and its numbers against the D_* constants of this script, the selftests (the report tool, the comparison tools and their tests included), the load, the disk, the ports, the other stacks, no pre-existing server, no other chip holder (docker only), no replay container in the way, the weights in the Hugging Face cache, the tt-model resolver (container names), the planner server state. It never calls ttserve.sh and never reads the chip (decision O6 / O14): the chip is checked inside the session, step 2"
   echo "   load gate: 1-minute load average <= $LOAD_LIMIT, waits up to $LOAD_WAIT s, before every server run and before every run (the load is logged at every gate); $([ "$ACCEPT_LOAD" = 1 ] && echo "--accept-load given: a load above the limit is accepted and recorded as a numeric deviation" || echo "a load above the limit after the wait refuses (exit 4)")"
   echo "1. PREPARE (no chip): contract-check request material with ref_time_source=front_stamp -> \$TTAW_HOME/tmp/p3d/contract_frames/<bag>/{npy,jpeg95,jpeg95_first3}-lat$REQ_LABEL (docker run $TT_IMAGE ref_bevformer_cpu.py --export-frames --ref-time-source front_stamp; skipped when present)"
   [ "$GPU_NEG" = 0 ] || echo "   NEGATIVE CONTROL (--gpu-neg-control, no chip): replay_bevformer.sh $(bag_of "${CELLS%% *}") --backend tensorrt --stack patched --no-gpu: the stock path in a container without GPU must fail on CUDA -> replay/${CELLS%% *}__gpu_neg"
   if [ -z "$FAKE" ]; then
     echo "2. CHIP SESSION (exclusive chip use): $([ "$STOP_VIZ" = 1 ] && echo "docker stop -t 30 ttaw-aw-viz (only if it is running); ")$([ "$STOP_DP" = 1 ] && echo "ttserve.sh stop diffusion-planner (only if its container is RUNNING; the stop and the restart command are written to <session>/owner_stopped.txt first); ")$([ "$USE_RUNNING" = 1 ] && echo "(use the running server)")"
   else echo "2. REHEARSAL server: a fake container $PFX-fake (bevformer_stub_server.py, the real server application with a stand-in model) on 127.0.0.1:$FAKE_PORT, no chip, started and removed once per profile"; fi
+  echo "   hold time: --max-hold-min $MAX_HOLD_MIN$([ "$MAX_HOLD_MIN" != 0 ] || echo " (0 = no limit)"): that many minutes after the exclusive chip use began (the owner's holders are stopped) no NEW cell and no NEW profile is started; the rest is recorded as NOT RUN (runs.jsonl status not_run, exit 2), the server is stopped and the owner's stacks are restored as usual"
+  if [ -n "$HOLD_FILE" ]; then echo "   $HOLD_FILE is created when the exclusive chip use begins and removed when the chip is released (the other lanes' heavy scripts refuse to start while it exists; one that exists already is left alone)"; fi
+  if [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ]; then echo "   [chip check, once, after the owner's holders are stopped] ttserve.sh preflight bevformer ${PROFILES%% *}   (refused: exit 5, the owner's stacks are restored, no server is started)"; fi
   for p in $PROFILES; do
     if [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ]; then echo "   [$p] ttserve.sh start bevformer $p --wait $SERVER_WAIT --attach-net ttaw      (never wrapped in flock; stopped only by ttserve.sh stop bevformer $p, SIGTERM)"; fi
     [ -n "$FAKE" ] || [ "$USE_RUNNING" = 1 ] || echo "   [$p] profile check: docker inspect $(server_ctr "$p") -> BEVFORMER_PRECISION against the pulled manifest's serve profile $p (a mismatch stops the server run, exit 7)"
@@ -469,13 +504,16 @@ if [ "$PRINT_PINS" = 1 ]; then      # read-only: docker inspect and file hashes;
   rev="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["weights"]["revision"])' "$MANIFEST_PULLED" 2>/dev/null)"
   echo "#!/usr/bin/env bash"
   echo "# phase3d_pins.sh - what the Phase 3d measurement session is run against (sourced by phase3d_matrix.sh). Generated by: phase3d_matrix.sh --print-pins, $(date -u +%FT%TZ), git HEAD $(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null)."
-  echo "# NOT FROZEN: the criteria and the report tool are written in the next wave and add their files to CHAIN_FILES (see the comment above the list in phase3d_matrix.sh); REGENERATE after the last change to patch 0005,"
-  echo "# the last rebuild of aw_ws_tt or any chain file, BEFORE the commit that freezes the session; preflight refuses a real session when anything observed differs."
+  echo "# REGENERATE after the last change to patch 0005, the last rebuild of aw_ws_tt or any chain file (CHAIN_FILES of phase3d_matrix.sh: the measurement chain and the report side), BEFORE the commit that freezes the session;"
+  echo "# preflight refuses a real session when anything observed differs. The criteria's own fingerprints (CRIT, FROZEN LOGIC, runtime digest) are constants of phase3d_report.py and lines of docs/phase3/bevformer-criteria.md, not pins of this file."
   echo "PIN_AW_IMAGE_ID=\"$(docker image inspect "$AW_IMAGE" -f '{{.Id}}' 2>/dev/null)\"        # $AW_IMAGE"
   echo "PIN_TT_IMAGE=\"$PIN_TT_IMAGE\""
   echo "PIN_TT_IMAGE_ID=\"$(docker image inspect "$PIN_TT_IMAGE" -f '{{.Id}}' 2>/dev/null)\""
   echo "PIN_PATCH_SHA=\"$(sha256sum "$REPO_ROOT/overlay/patches/0005-bevformer-tt-backend.patch" 2>/dev/null | cut -d' ' -f1)\"                 # overlay/patches/0005-bevformer-tt-backend.patch"
   echo "PIN_LIB_SHA=\"$(sha256sum "$D_WS/install/autoware_tensorrt_bevformer/lib/libautoware_tensorrt_bevformer.so" 2>/dev/null | cut -d' ' -f1)\"                   # installed libautoware_tensorrt_bevformer.so of aw_ws_tt (a rebuild with the same patch is a WARN)"
+  echo "PIN_CLIENT_LIB_SHA=\"$(sha256sum "$D_WS/install/autoware_tt_client/lib/libautoware_tt_client.so" 2>/dev/null | cut -d' ' -f1)\"                   # installed libautoware_tt_client.so of aw_ws_tt (the node's HTTP client; a rebuild of the same tree is a WARN)"
+  echo "PIN_CLIENT_TREE_SHA=\"$(awk '/autoware_tt_client \(tree\)/ { print $1 }' "$D_WS/overlay_patch.sha256" 2>/dev/null)\"      # the tree hash of autoware_tt_client that overlay_sync.sh recorded in aw_ws_tt/overlay_patch.sha256"
+  echo "PIN_PARAM_SRC_SHA=\"$(sha256sum "$D_WS/src/universe/autoware_universe/perception/autoware_tensorrt_bevformer/config/bevformer.param.yaml" 2>/dev/null | cut -d' ' -f1)\"      # the stock bevformer.param.yaml of aw_ws_tt that every parameter file of the session is derived from"
   echo "PIN_ONNX_SHA=\"$(sha256sum "$md/bevformer_small.onnx" 2>/dev/null | cut -d' ' -f1)\"      # the RECONSTRUCTED onnx (decision L1), the baseline's identity"
   echo "PIN_ENGINE_FP16_MD5=\"$(md5sum "$md/bevformer_small.engine" 2>/dev/null | cut -d' ' -f1)\"      # B16 (decision L2): the engine files are never rebuilt"
   echo "PIN_ENGINE_FP32_MD5=\"$(md5sum "$md/bevformer_small_fp32.engine" 2>/dev/null | cut -d' ' -f1)\"      # B32"
@@ -483,7 +521,12 @@ if [ "$PRINT_PINS" = 1 ]; then      # read-only: docker inspect and file hashes;
   echo "PIN_WEIGHTS_SHA=\"$(sha256sum "$hfs/snapshots/$rev/bevformer_small_epoch_24.safetensors" 2>/dev/null | cut -d' ' -f1)\"      # bevformer_small_epoch_24.safetensors of that revision in the Hugging Face cache"
   echo "PIN_MANIFEST_SHA=\"$(sha256sum "$MANIFEST_PULLED" 2>/dev/null | cut -d' ' -f1)\"      # tt_kernel_manifest.json of the pulled package: the two serve profiles' environments"
   printf 'declare -A PIN_BAG_DB3=('; for q in 019 090; do printf ' [%s]="%s"' "$q" "$(sha256sum "$BAGS_DIR/pandaset_${q}_bevformer/pandaset_${q}_bevformer.db3" 2>/dev/null | cut -d' ' -f1)"; done; echo ' )'
-  echo "declare -A PIN_BASELINE_DB3=(  # <seq>:<role> -> sha256 of replay_bag/replay_bag_0.db3 of the TensorRT baseline runs: EMPTY, the next wave (report tool) fills it from docs/phase3/bevformer-baseline.md"
+  echo "declare -A PIN_BASELINE_DB3=(  # <seq>:<role> -> sha256 of replay_bag/replay_bag_0.db3 of the pinned TensorRT baseline runs under \$TTAW_HOME/logs/phase3d/trt_front (appendix A of docs/phase3/bevformer-criteria.md; the report verifies all 100 pinned files itself)"
+  bq=""; br=""
+  for q in 019 090; do for br in "${BASELINE_DB3_RUNS[@]}"; do
+    bq="$TTAW_HOME/logs/phase3d/trt_front/p${q}_${br#*:}/replay_bag/replay_bag_0.db3"
+    echo "  [$q:${br%%:*}]=\"$(sha256sum "$bq" 2>/dev/null | cut -d' ' -f1)\""
+  done; done
   echo ")"
   echo "declare -A PIN_FILE_SHA=(      # sha256 of every file of the measurement chain (phase3d_matrix.sh --print-files; this pins file itself and the docs excluded): preflight compares the FROZEN copy against these"
   for f in "${CHAIN_FILES[@]}"; do
@@ -530,7 +573,8 @@ same_num "$JPEG_RATE" "$D_JPEG_RATE" || devn "JPEG pass at --rate $JPEG_RATE ins
 same_num "$LOSSLESS_RATE" "$D_LOSSLESS_RATE" || devn "lossless pass at --rate $LOSSLESS_RATE instead of $D_LOSSLESS_RATE (option)"
 [ "$LOSSLESS_TIMEOUT_SET" = 0 ] || devn "lossless deadline fixed to $LOSSLESS_TIMEOUT ms by option (the deadline rule was not applied)"
 [ "$JPEG_TIMEOUT_SET" = 0 ] || devn "JPEG deadline fixed to $JPEG_TIMEOUT ms by option (the deadline rule was not applied)"
-same_num "$JPEG_CAP" "$D_JPEG_CAP" || devn "--jpeg-cap-ms $JPEG_CAP instead of $D_JPEG_CAP: the deadline rule may raise the JPEG deadline above the period-based cap"
+same_num "$JPEG_CAP" "$D_JPEG_CAP" || devn "--jpeg-cap-ms $JPEG_CAP instead of $D_JPEG_CAP: the cap of the JPEG deadline rule is not the lead's (decision O1: 700 ms, so that the 750 ms output period budget of L10 is reachable)"
+same_num "$MAX_HOLD_MIN" "$D_MAX_HOLD_MIN" || devi "--max-hold-min $MAX_HOLD_MIN instead of $D_MAX_HOLD_MIN$([ "$MAX_HOLD_MIN" != 0 ] || echo " (no limit on the hold time)")"
 same_num "$PNG_LEVEL" "$D_PNG_LEVEL" || devn "--png-level $PNG_LEVEL instead of $D_PNG_LEVEL"
 same_num "$PARITY_FRAMES" "$D_PARITY_FRAMES" || devi "--parity-tensor-frames $PARITY_FRAMES instead of $D_PARITY_FRAMES"
 [ "$NO_PREFLIGHT" = 0 ] || devn "--no-preflight: this invocation ran NO preflight (no pin, no commit check, no selftest, no hash check): every pin is unchecked"
@@ -575,7 +619,7 @@ out_for() {   # ID BASE_DIR -> where this attempt writes: the base directory, or
   if have_result "$1" && is_rerun "$1"; then echo "$2.rerun$(( $(attempts "$1") + 1 ))"; else echo "$2"; fi
 }
 attempts() { python3 -I -c 'import json, sys
-print(sum(1 for line in open(sys.argv[1]) if json.loads(line)["id"] == sys.argv[2]))' "$RUNS" "$1"; }
+print(sum(1 for line in open(sys.argv[1]) if json.loads(line)["id"] == sys.argv[2] and json.loads(line)["status"] != "not_run"))' "$RUNS" "$1"; }      # (a record "not_run" = the hold limit stopped the run before it started: it is not an attempt)
 decision_get() {   # PROFILE KEY -> the stored value (empty when none)
   python3 -I -c 'import json, sys
 try:
@@ -600,13 +644,13 @@ settings_json() {   # the numbers this session ran with (read by the report tool
 a = sys.argv[1:]
 cfg = {"session": a[0], "profiles": a[1].split(), "cells": a[2].split(), "lossless_rate": float(a[3]), "jpeg_rate": float(a[4]), "png_level": int(a[5]), "jpeg_quality": int(a[6]), "score_thre": float(a[7]),
        "parity_tensor_frames": int(a[8]), "fast_repeats": int(a[9]), "stock_cells": a[10] == "1", "fake_server": a[11] or None, "cpu_model": a[12] or None, "workspace": a[13],
-       "lossless_timeout_fixed_ms": int(a[14]) if a[15] == "1" else None, "jpeg_timeout_fixed_ms": int(a[16]) if a[17] == "1" else None}
+       "lossless_timeout_fixed_ms": int(a[14]) if a[15] == "1" else None, "jpeg_timeout_fixed_ms": int(a[16]) if a[17] == "1" else None, "max_hold_min": int(a[19])}
 try:
     cfg["deadlines"] = json.load(open(a[18]))
 except (OSError, ValueError):
     cfg["deadlines"] = {}
-json.dump(cfg, open(a[19], "w"), indent=1)' "$SESSION" "$PROFILES" "$CELLS" "$LOSSLESS_RATE" "$JPEG_RATE" "$PNG_LEVEL" "$D_JPEG_QUALITY" "$D_SCORE_THRE" "$PARITY_FRAMES" "$FAST_REPEATS" "$STOCK_CELLS" "${FAKE_LABEL:-}" "${CPU_MODEL:-}" "$WS_TT" \
-    "$LOSSLESS_TIMEOUT" "$LOSSLESS_TIMEOUT_SET" "$JPEG_TIMEOUT" "$JPEG_TIMEOUT_SET" "$DECISION" "$SDIR/settings.json"
+json.dump(cfg, open(a[20], "w"), indent=1)' "$SESSION" "$PROFILES" "$CELLS" "$LOSSLESS_RATE" "$JPEG_RATE" "$PNG_LEVEL" "$D_JPEG_QUALITY" "$D_SCORE_THRE" "$PARITY_FRAMES" "$FAST_REPEATS" "$STOCK_CELLS" "${FAKE_LABEL:-}" "${CPU_MODEL:-}" "$WS_TT" \
+    "$LOSSLESS_TIMEOUT" "$LOSSLESS_TIMEOUT_SET" "$JPEG_TIMEOUT" "$JPEG_TIMEOUT_SET" "$DECISION" "$MAX_HOLD_MIN" "$SDIR/settings.json"
 }
 finalize_manifest() {
   python3 -I - "$RUNS" "$DEVS" "$SDIR" "$SESSION" "${FAKE_LABEL:-}" <<'PY'
@@ -662,6 +706,7 @@ else:
 }
 CUR_ID=""; CUR_CELL=""; CUR_ROLE=""; CUR_KIND=""; CUR_ATT=0; CUR_OUT=""
 SERVER_UP=0; SRV_PROFILE=""; SERVER_CTR=""; DP_STOPPED=0; VIZ_STOPPED=0; FAKE_OWNED=0; STOPPING=0; CHILD=""; INFRA_STREAK=0; HAS_RUNS=0; OWNER_RESTORED=0; PLANNER_FAILED=0; PLANNER_DOWN_AT_START=0; NOTES_DONE=0
+HOLD_T0=""; HOLD_SET=0; HOLD_EXPIRED=0      # the hold time of the exclusive chip use (--max-hold-min) and the HOLD_HEAVY file
 run_detached() {   # CMD... : run in its OWN SESSION (setsid -w), stdin closed. A terminal Ctrl-C goes to the foreground process group; a ttserve.sh stop / start that must run to the end (the chip release, the planner restart) is
   env --default-signal=PIPE setsid -w "$@" </dev/null 3>&-      # not in it, so it cannot be cut in half. Not `trap ''` for INT: an ignored signal would be inherited and ttserve's holder could no longer trap INT.
 }      # this script ignores SIGPIPE (below); the children get the default back (`env --default-signal=PIPE`, which leaves every other signal as it was)
@@ -747,6 +792,7 @@ cleanup() {
   if [ "$SERVER_UP" = 1 ] || [ "$OWNER_RESTORED" = 0 ]; then NOTES_DONE=0; fi      # the cleanup is about to log something again (a stop that is tried once more): the notes must be the LAST lines
   if [ "$SERVER_UP" = 1 ]; then log "cleanup: releasing the chip: stopping the TT server we started"; server_stop interrupted; fi
   if [ "$FAKE_OWNED" = 1 ]; then server_stop interrupted; run_detached docker rm -f "$PFX-fake" >/dev/null 2>&1 || true; fi
+  release_hold       # HOLD_HEAVY goes with the chip
   restore_owner      # after the chip is released: restart the planner server (--restart-dp-server) and print the NOTE lines, also when we were interrupted
   final_notes
 }
@@ -769,6 +815,53 @@ load_gate() {   # WHERE: logs the 1-minute load at every gate; waits up to --loa
   while [ "$t" -lt "$LOAD_WAIT" ]; do sleep 10; t=$((t + 10)); l="$(cut -d' ' -f1 /proc/loadavg)"; under "$l" && { log "load gate ${1:-}: load fell to $l after $t s"; return 0; }; done
   if [ "$ACCEPT_LOAD" = 1 ]; then devn "host load $l above the limit $LOAD_LIMIT accepted with --accept-load at ${1:-a gate} ($(date -u +%FT%TZ))"; return 0; fi
   log "GATE: 1-minute load average $l is above $LOAD_LIMIT after $LOAD_WAIT s (--load-wait S to wait longer, or --accept-load)"; return 1
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------------------- hold time (decision O2) and HOLD_HEAVY (safety review C4)
+# The exclusive chip use begins when the owner's holders are about to be stopped (hold_begin, in stage_tt) and ends when the chip is released (release_hold). --max-hold-min N: N minutes after it began no NEW cell and no
+# NEW profile is started (hold_gate); the planned runs that did not start are recorded as NOT RUN (runs.jsonl status not_run: no attempt, `--resume` runs them later), the server that is up is stopped and the owner's stacks
+# are restored on the usual paths. A run that is under way is never cut by the limit, and neither is the retry of an infrastructure failure of such a run.
+hold_elapsed_s() {   # seconds since hold_begin (plus the test hook's fake clock: TTAW_P3D_HOLD_EXTRA_S_FILE, honoured only with a fake ttserve.sh)
+  local extra=0
+  if [ "$HOOK" = 1 ] && [ -n "${TTAW_P3D_HOLD_EXTRA_S_FILE:-}" ] && [ -f "$TTAW_P3D_HOLD_EXTRA_S_FILE" ]; then extra="$(tr -dc 0-9 <"$TTAW_P3D_HOLD_EXTRA_S_FILE")"; fi
+  awk -v t0="${HOLD_T0:-0}" -v t1="$(now)" -v x="${extra:-0}" 'BEGIN { printf "%.0f", t1 - t0 + x }'
+}
+hold_begin() {
+  HOLD_T0="$(now)"
+  log "== EXCLUSIVE CHIP USE begins (the owner's holders are stopped next): hold limit $([ "$MAX_HOLD_MIN" = 0 ] && echo "none (--max-hold-min 0)" || echo "$MAX_HOLD_MIN minutes (--max-hold-min)")"
+  [ -n "$HOLD_FILE" ] || return 0
+  if [ -e "$HOLD_FILE" ]; then log "NOTE: $HOLD_FILE exists already (not this session's): it is left alone and not removed at the end"; return 0; fi
+  mkdir -p "$(dirname "$HOLD_FILE")" 2>/dev/null
+  if echo "phase3d_matrix.sh session $SESSION pid $$ since $(date -u +%FT%TZ): exclusive chip use; remove this file only when that process is gone" >"$HOLD_FILE" 2>/dev/null; then
+    HOLD_SET=1; log "$HOLD_FILE created: heavy scripts of the other lanes refuse to start while it exists; removed again when the chip is released (if this script is killed: rm $HOLD_FILE)"
+  else log "WARNING: could not create $HOLD_FILE: the other lanes' heavy scripts are not held off"; fi
+}
+hold_gate() {   # WHAT: 0 = a NEW cell or profile may start, 1 = the hold limit is reached (logged and recorded once)
+  [ "$MAX_HOLD_MIN" != 0 ] && [ -n "$HOLD_T0" ] || return 0
+  [ "$(hold_elapsed_s)" -ge $((MAX_HOLD_MIN * 60)) ] || return 0
+  if [ "$HOLD_EXPIRED" = 0 ]; then
+    HOLD_EXPIRED=1
+    log "HOLD LIMIT: $(awk -v s="$(hold_elapsed_s)" 'BEGIN { printf "%.1f", s / 60 }') minutes of exclusive chip use (--max-hold-min $MAX_HOLD_MIN) at ${1:-a gate}: no new cell or profile is started, the rest is recorded as NOT RUN"
+    devi "HOLD LIMIT (--max-hold-min $MAX_HOLD_MIN) reached at $(date -u +%FT%TZ) before ${1:-a gate}: the planned runs that had not started are recorded as NOT RUN (runs.jsonl status not_run)"
+  fi
+  return 1
+}
+mark_not_run() {   # PROFILE ID... : the planned runs of that profile that the hold limit kept from starting (a run that has a result already is not touched)
+  local p="$1" id n=0; shift
+  CUR_PROFILE_REC="$p"
+  for id in "$@"; do
+    have_result "$id" && continue
+    record "$id" "${id%%.*}" "${id#*.}" tt not_run 0 0 "" "NOT RUN: the hold limit (--max-hold-min $MAX_HOLD_MIN) was reached before it started"
+    n=$((n + 1))
+  done
+  [ "$n" = 0 ] || log "NOT RUN ($p): $n planned run(s): $*"
+}
+release_hold() {   # idempotent (the normal end and cleanup() both call it); logs before the NOTE lines that must stay the last ones
+  [ -n "$HOLD_T0" ] || return 0
+  local el; el="$(awk -v s="$(hold_elapsed_s)" 'BEGIN { printf "%.1f", s / 60 }')"
+  if [ "$HOLD_SET" = 1 ]; then rm -f "$HOLD_FILE" 2>/dev/null; HOLD_SET=0; log "$HOLD_FILE removed (the chip is released)"; fi
+  log "exclusive chip use lasted $el minutes (hold limit $([ "$MAX_HOLD_MIN" = 0 ] && echo none || echo "$MAX_HOLD_MIN minutes"))"
+  HOLD_T0=""
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------------------- one run (with retry on infrastructure failures)
@@ -922,20 +1015,20 @@ running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = tru
 release_owner() {
   [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ] || return 0
   if [ "$STOP_VIZ" = 1 ]; then
-    if running $VIZ_CTR; then
+    if running "$VIZ_CTR"; then
       log "--stop-viz: docker stop -t 30 $VIZ_CTR"; devi "stopped the owner's RViz container $VIZ_CTR at $(date -u +%FT%TZ) on request (--stop-viz)"
       # the container is `sleep infinity`; the planning simulator, the helpers and a host-side rviz_mouse watcher were started by docker exec / run_rviz_sim.sh and `docker start` would bring back only the sleep.
       # What it was running is recorded BEFORE the stop (read-only docker and ps commands), so that the owner's stack can be started again as it was.
       {
         echo "$(date -u +%FT%TZ) RViz container $VIZ_CTR is being stopped by this session; it is NOT restarted by the script. Restart: scripts/autoware/run_rviz_sim.sh --backend tt (with the flags the owner used; they are not stored anywhere), NOT docker start (the container is 'sleep infinity')."
         echo "== docker inspect (Config.Cmd, Env, Mounts, Networks, Devices)"
-        docker inspect $VIZ_CTR -f 'Cmd={{json .Config.Cmd}} Entrypoint={{json .Config.Entrypoint}}{{"\n"}}Env={{json .Config.Env}}{{"\n"}}Mounts={{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}{{"\n"}}Networks={{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}{{"\n"}}Devices={{json .HostConfig.Devices}} DeviceRequests={{json .HostConfig.DeviceRequests}}' 2>&1 | cut -c1-1500
-        echo "== docker top $VIZ_CTR"; docker top $VIZ_CTR -eo pid,args 2>&1 | cut -c1-400
+        docker inspect "$VIZ_CTR" -f 'Cmd={{json .Config.Cmd}} Entrypoint={{json .Config.Entrypoint}}{{"\n"}}Env={{json .Config.Env}}{{"\n"}}Mounts={{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}{{"\n"}}Networks={{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}{{"\n"}}Devices={{json .HostConfig.Devices}} DeviceRequests={{json .HostConfig.DeviceRequests}}' 2>&1 | cut -c1-1500
+        echo "== docker top $VIZ_CTR"; docker top "$VIZ_CTR" -eo pid,args 2>&1 | cut -c1-400
         echo "== host processes of the RViz helpers"; ps -eo pid,args | awk '/rviz_mouse|run_rviz_sim/ && !/awk/' | cut -c1-300
       } >>"$SDIR/owner_stopped.txt" 2>&1
       VIZ_STOPPED=1      # set BEFORE the stop: an interrupt in the middle of it still gets its NOTE
-      run_detached docker stop -t 30 $VIZ_CTR >/dev/null 2>&1
-      if running $VIZ_CTR; then log "FAIL: $VIZ_CTR is still running after docker stop: nothing else is touched (the planner server is not stopped)"; VIZ_STOPPED=0; return 1; fi
+      run_detached docker stop -t 30 "$VIZ_CTR" >/dev/null 2>&1
+      if running "$VIZ_CTR"; then log "FAIL: $VIZ_CTR is still running after docker stop: nothing else is touched (the planner server is not stopped)"; VIZ_STOPPED=0; return 1; fi
     else log "--stop-viz: $VIZ_CTR is not running: nothing to stop"; fi
   fi
   if [ "$STOP_DP" = 1 ]; then
@@ -974,6 +1067,20 @@ release_owner() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------------------- gates and preflight
+# chip_preflight PROFILE: `ttserve.sh preflight bevformer PROFILE`, the only chip check by ttserve.sh before the first start. It runs INSIDE the session, after release_owner: the owner's holders are stopped, so the
+# checks `containers`, `fuser` and `port` are no longer expected to refuse. It can read the chip (tt-smi under a momentary lock): that is why a bare preflight never calls it (decision O6 / O14). Returns 0 = passed,
+# 5 = refused (nothing is started; the caller returns 5 and the exit path restores the owner's stacks). Skipped for a fake server and for --use-running-server.
+chip_preflight() {
+  [ -z "$FAKE" ] && [ "$USE_RUNNING" = 0 ] || return 0
+  local p="$1" f="$SDIR/server/ttserve_preflight.txt"
+  mkdir -p "$SDIR/server"
+  log "== chip preflight (inside the session, the owner's holders are stopped): ttserve.sh preflight bevformer $p"
+  run_child "$f" timeout -s TERM 120 "$TTSERVE" preflight bevformer "$p"
+  if [ "$RC" = 0 ]; then pf chip_session PASS "ttserve.sh preflight bevformer $p rc=0 inside the session, after the owner's holders were stopped ($f)"; return 0; fi
+  pf chip_session FAIL "ttserve.sh preflight bevformer $p rc=$RC inside the session: $(tail -n 3 "$f" | tr '\n' ' ' | cut -c1-240)"
+  log "FAIL: the chip preflight refused (rc $RC, $f): no server is started; the owner's stacks are restored as far as the flags say"
+  return 5
+}
 HOLDER_RE='^tt-model-'
 [ "$HOOK" = 0 ] || HOLDER_RE="^(${PLANNER_CTR}|$(server_ctr accurate)|$(server_ctr fast))\$|${TTAW_P3D_HOLDER_RE:-^\$}"      # TEST HOOK: with a fake ttserve.sh only the dummy planner / server containers (and an optional dummy pattern) count as TT holders, never the owner's real ones
 other_chip_holders() {   # the running containers that hold or may hold the chip and that this session may NOT stop: every tt-model-* container (the planner server is excluded only when --stop-dp-server says it is this session's to stop),
@@ -1030,12 +1137,48 @@ replay_blockers() {   # what makes replay_bevformer.sh REFUSE (exit 3, which the
   echo "${out# }"
 }
 port_busy() { local o; o="$(ss -ltnH "sport = :$1" 2>/dev/null)"; [ -n "$o" ]; }
+frames_missing() {   # -> the request-material directories of the contract check (ref_time_source=front_stamp, step 1) that are not cached, space separated; empty when all exist
+  local cf="$TTAW_HOME/tmp/p3d/contract_frames" first="${CELLS%% *}" second="" d c miss=""
+  for c in $CELLS; do [ "$c" = "$first" ] || { second="$c"; break; }; done
+  for d in "$(basename "$(bag_of "$first")")/npy-lat$REQ_LABEL" "$(basename "$(bag_of "$first")")/jpeg95-lat$REQ_LABEL" ${second:+"$(basename "$(bag_of "$second")")/jpeg95_first3-lat$REQ_LABEL"}; do [ -f "$cf/$d/frames.json" ] || miss="$miss $d"; done
+  echo "${miss# }"
+}
 PF_FAIL=0
 pf() { echo "$2 $1: $3" | tee -a "$SDIR/preflight.txt" >&2; [ "$2" != FAIL ] || PF_FAIL=1; }
 pins_line() { echo "$1" >>"$SDIR/pins.txt"; }
+prereg_checks() {   # rows crit_hash, crit_consts and baselines: the PRE-REGISTRATION of the report tool (docs/phase3/bevformer-criteria.md section 7) and what this script shares with it. Read-only (python and hashes).
+  local out rc k want have crit_kv bad="" pair br q key got c lroot="$TTAW_HOME/logs/phase3d"      # $SD = the scripts the session runs (the frozen copy), $REPO_ROOT = where the criteria document is read
+  # 1. the three fingerprints (CRIT block, FROZEN LOGIC block, runtime digest) of the report tool against the constants written in it and the three lines of the criteria document (exit 3 when any differs)
+  out="$(TTAW_P3D_REPO="$REPO_ROOT" python3 -I "$SD/phase3d_report.py" --crit-hash 2>&1)"; rc=$?
+  printf '%s\n' "$out" >"$SDIR/console/crit_hash.txt"
+  if [ "$rc" = 0 ]; then pf crit_hash PASS "CRIT $(awk '/^CRIT block sha256 prefix:/ { print $NF }' <<<"$out"), FROZEN LOGIC $(awk '/^FROZEN LOGIC block sha256 prefix:/ { print $NF }' <<<"$out"), runtime digest $(awk '/^runtime digest in force:/ { print $NF }' <<<"$out"): equal to the constants of phase3d_report.py and to the three lines of docs/phase3/bevformer-criteria.md"
+  else pf crit_hash FAIL "phase3d_report.py --crit-hash exit $rc: $(tail -n 1 <<<"$out" | cut -c1-400) (console/crit_hash.txt has the three fingerprints now, pre-registered and in the document)"; fi
+  # 2. the numbers this script runs with (the D_* constants) are the numbers of the pre-registration (phase3d_report.py --print-crit): a drift would make the session a departure from its own criteria
+  crit_kv="$(TTAW_P3D_REPO="$REPO_ROOT" python3 -I "$SD/phase3d_report.py" --print-crit 2>/dev/null)"
+  for pair in "jpeg_timeout_start_ms:$D_JPEG_TIMEOUT" "jpeg_timeout_cap_ms:$D_JPEG_CAP" "jpeg_timeout_margin:$D_JPEG_MARGIN" "deadline_step_ms:$D_DEADLINE_STEP" "lossless_timeout_start_ms:$D_LOSSLESS_TIMEOUT" \
+              "lossless_timeout_margin:$D_LOSSLESS_MARGIN" "lossless_rate:$D_LOSSLESS_RATE" "jpeg_rate:$D_JPEG_RATE" "png_level:$D_PNG_LEVEL" "jpeg_quality:$D_JPEG_QUALITY" "score_thre:$D_SCORE_THRE" "p_tensor_frames:$D_PARITY_FRAMES"; do
+    k="${pair%%:*}"; want="${pair#*:}"; have="$(sed -n "s/^$k=//p" <<<"$crit_kv")"
+    { [ -n "$have" ] && same_num "$have" "$want"; } || bad="$bad $k(report ${have:-none}, this script $want)"
+  done
+  [ -z "$bad" ] && pf crit_consts PASS "the D_* constants of this script (deadline rule, rates, PNG level, JPEG quality, score threshold, parity frames) equal phase3d_report.py --print-crit" || pf crit_consts FAIL "the constants of this script differ from the pre-registered numbers:$bad"
+  # 3. the TensorRT baselines the criteria were written against: the report verifies all of its pinned run files (appendix A), and the replay_bag_0.db3 of B32, B16 and the stock-timing cell are PIN_BASELINE_DB3
+  out="$(TTAW_P3D_REPO="$REPO_ROOT" python3 -I "$SD/phase3d_report.py" --verify-baselines --logs-root "$lroot" 2>&1)"; rc=$?
+  printf '%s\n' "$out" >"$SDIR/console/verify_baselines.txt"
+  bad=""; c=0
+  for q in $CELLS; do q="$(seq_of "$q")"
+    for br in "${BASELINE_DB3_RUNS[@]}"; do
+      key="$q:${br%%:*}"; got="$(sha256sum "$lroot/trt_front/p${q}_${br#*:}/replay_bag/replay_bag_0.db3" 2>/dev/null | cut -d' ' -f1)"; c=$((c + 1))
+      pins_line "baseline $key replay_bag_0.db3 sha256: ${got:-missing}"
+      [ -n "$got" ] && [ "$got" = "${PIN_BASELINE_DB3[$key]:-}" ] || bad="$bad $key"
+    done
+  done
+  if [ "$rc" = 0 ] && [ -z "$bad" ]; then pf baselines PASS "$(head -n 1 <<<"$out"); the $c replay_bag_0.db3 of B32, B16 and the stock-timing cell equal PIN_BASELINE_DB3"
+  else pf baselines FAIL "phase3d_report.py --verify-baselines exit $rc: $(tr '\n' ' ' <<<"$out" | cut -c1-420); replay_bag_0.db3 that differ from PIN_BASELINE_DB3 (or are missing):${bad:- none}"; fi
+  return 0
+}
 preflight() {
   : >"$SDIR/preflight.txt"; : >"$SDIR/pins.txt"
-  local c seq dv got want d f fp bad npin rev hfs wblob
+  local c seq dv got want d f fp bad npin rev hfs wblob tree
   dv="$(docker --version 2>&1)"; case "$dv" in *[Pp]odman*) pf docker FAIL "the podman shim: source scripts/env.sh" ;; *) pf docker PASS "$dv" ;; esac
   got="$(docker image inspect "$AW_IMAGE" -f '{{.Id}}' 2>/dev/null)"; pins_line "autoware image id: ${got:-missing}"
   [ "$got" = "${PIN_AW_IMAGE_ID:-}" ] && pf image_autoware PASS "$got" || pf image_autoware FAIL "image id ${got:-missing}, pinned ${PIN_AW_IMAGE_ID:-none}"
@@ -1043,16 +1186,26 @@ preflight() {
   [ "$got" = "${PIN_TT_IMAGE_ID:-}" ] && pf image_tt PASS "$PIN_TT_IMAGE $got" || pf image_tt FAIL "$PIN_TT_IMAGE id ${got:-missing}, pinned ${PIN_TT_IMAGE_ID:-none} (scripts/tt/install_tt_tooling.sh --models changh95/bevformer-p150)"
   got="$(sha256sum "$REPO_ROOT/overlay/patches/0005-bevformer-tt-backend.patch" 2>/dev/null | cut -d' ' -f1)"; pins_line "patch 0005 sha256: ${got:-missing}"
   [ "$got" = "${PIN_PATCH_SHA:-}" ] && pf patch_sha PASS "$got" || pf patch_sha FAIL "patch 0005 sha256 ${got:-missing}, pinned ${PIN_PATCH_SHA:-none}"
-  grep -q "^${PIN_PATCH_SHA:-x}  0005-bevformer-tt-backend.patch" "$WS_TT/overlay_patch.sha256" 2>/dev/null && pf patched_worktree PASS "$WS_TT/overlay_patch.sha256 records the pinned patch as the worktree's" || pf patched_worktree FAIL "$WS_TT/overlay_patch.sha256 does not list the pinned 0005 sha256 (overlay_sync.sh apply / build_bevformer_node.sh)"
+  tree="$(awk '/autoware_tt_client \(tree\)/ { print $1 }' "$WS_TT/overlay_patch.sha256" 2>/dev/null)"; pins_line "autoware_tt_client tree sha256 (overlay_patch.sha256): ${tree:-missing}"
+  if ! grep -q "^${PIN_PATCH_SHA:-x}  0005-bevformer-tt-backend.patch" "$WS_TT/overlay_patch.sha256" 2>/dev/null; then pf patched_worktree FAIL "$WS_TT/overlay_patch.sha256 does not list the pinned 0005 sha256 (overlay_sync.sh apply / build_bevformer_node.sh)"
+  elif [ -z "$tree" ] || [ "$tree" != "${PIN_CLIENT_TREE_SHA:-x}" ]; then pf patched_worktree FAIL "$WS_TT/overlay_patch.sha256 records the autoware_tt_client tree ${tree:-none}, pinned ${PIN_CLIENT_TREE_SHA:-none}: the TT client of the node is not the pinned one"
+  else pf patched_worktree PASS "$WS_TT/overlay_patch.sha256 records the pinned patch as the worktree's and the pinned autoware_tt_client tree ${tree:0:16}..."; fi
   local lib="$WS_TT/install/autoware_tensorrt_bevformer/lib/libautoware_tensorrt_bevformer.so"
   if [ -f "$lib" ]; then got="$(sha256sum "$lib" | cut -d' ' -f1)"; pins_line "installed component library sha256: $got"
     [ "$got" = "${PIN_LIB_SHA:-}" ] && pf patched_lib PASS "$got" || pf patched_lib WARN "installed library sha256 $got differs from the pinned ${PIN_LIB_SHA:-none} (a rebuild; the patch is the pinned one): recorded"
   else pf patched_lib FAIL "$lib is missing (scripts/autoware/build_bevformer_node.sh --ws $WS_TT)"; fi
+  lib="$WS_TT/install/autoware_tt_client/lib/libautoware_tt_client.so"      # the node's HTTP client
+  if [ -f "$lib" ]; then got="$(sha256sum "$lib" | cut -d' ' -f1)"; pins_line "installed autoware_tt_client library sha256: $got"
+    [ "$got" = "${PIN_CLIENT_LIB_SHA:-}" ] && pf patched_client_lib PASS "$got" || pf patched_client_lib WARN "installed libautoware_tt_client.so sha256 $got differs from the pinned ${PIN_CLIENT_LIB_SHA:-none} (a rebuild; the tree is the pinned one when patched_worktree passes): recorded"
+  else pf patched_client_lib FAIL "$lib is missing (the node cannot reach the TT server without it)"; fi
   local md="$AUTOWARE_DATA/ml_models/tensorrt_bevformer"
   got="$(sha256sum "$md/bevformer_small.onnx" 2>/dev/null | cut -d' ' -f1)"; pins_line "onnx sha256: ${got:-missing}"; [ "$got" = "${PIN_ONNX_SHA:-}" ] && pf onnx PASS "$got (the reconstructed ONNX, decision L1)" || pf onnx FAIL "onnx sha256 ${got:-missing}, pinned ${PIN_ONNX_SHA:-none}"
   got="$(md5sum "$md/bevformer_small.engine" 2>/dev/null | cut -d' ' -f1)"; pins_line "engine fp16 md5: ${got:-missing}"; [ "$got" = "${PIN_ENGINE_FP16_MD5:-}" ] && pf engine_fp16 PASS "$got" || pf engine_fp16 FAIL "fp16 engine md5 ${got:-missing}, pinned ${PIN_ENGINE_FP16_MD5:-none} (the engines are never rebuilt)"
   got="$(md5sum "$md/bevformer_small_fp32.engine" 2>/dev/null | cut -d' ' -f1)"; pins_line "engine fp32 md5: ${got:-missing}"; [ "$got" = "${PIN_ENGINE_FP32_MD5:-}" ] && pf engine_fp32 PASS "$got" || pf engine_fp32 FAIL "fp32 engine md5 ${got:-missing}, pinned ${PIN_ENGINE_FP32_MD5:-none}"
-  [ -f "$PARAM_SRC" ] && pf param_src PASS "$PARAM_SRC" || pf param_src FAIL "the stock parameter file is missing: $PARAM_SRC"
+  got="$(sha256sum "$PARAM_SRC" 2>/dev/null | cut -d' ' -f1)"; pins_line "stock parameter file sha256: ${got:-missing}"
+  if [ -z "$got" ]; then pf param_src FAIL "the stock parameter file is missing: $PARAM_SRC"
+  elif [ "$got" = "${PIN_PARAM_SRC_SHA:-}" ]; then pf param_src PASS "$PARAM_SRC (sha256 ${got:0:16}... equals the pin)"
+  else pf param_src FAIL "the stock parameter file $PARAM_SRC has sha256 $got, pinned ${PIN_PARAM_SRC_SHA:-none}: every parameter file of the session is derived from it"; fi
   # the manifest of the pulled package: both serve profiles, the weights revision; the weights the server loads must already be in the Hugging Face cache (a download inside the session would run with the chip lock held and the planner stopped)
   got="$(sha256sum "$MANIFEST_PULLED" 2>/dev/null | cut -d' ' -f1)"; pins_line "pulled manifest sha256: ${got:-missing}"
   [ "$got" = "${PIN_MANIFEST_SHA:-}" ] && pf manifest PASS "$got" || pf manifest FAIL "tt_kernel_manifest.json sha256 ${got:-missing}, pinned ${PIN_MANIFEST_SHA:-none} (the package was pulled again?)"
@@ -1093,9 +1246,10 @@ preflight() {
     if [ -z "$bad" ]; then pf file_pins PASS "$npin measurement-chain files of the frozen copy ($SD) equal their pins"
     else pf file_pins FAIL "files that differ from the pins (or are missing):$bad -- regenerate the pins (phase3d_matrix.sh --print-pins > scripts/autoware/phase3d_pins.sh) only after a REVISION, and commit"; fi
   fi
+  prereg_checks
   # the freeze tag: what changed in the chain since the commit that froze it (the lead tags the freeze commit p3d-freeze)
   if git -C "$REPO_ROOT" rev-parse -q --verify refs/tags/p3d-freeze >/dev/null 2>&1; then
-    git -C "$REPO_ROOT" diff --stat p3d-freeze -- "${CHAIN_FILES[@]}" >"$SDIR/chain_diff_vs_freeze_tag.txt" 2>&1
+    git -C "$REPO_ROOT" diff --stat p3d-freeze -- "${CHAIN_FILES[@]}" scripts/autoware/phase3d_pins.sh >"$SDIR/chain_diff_vs_freeze_tag.txt" 2>&1
     if [ -s "$SDIR/chain_diff_vs_freeze_tag.txt" ]; then pf freeze_tag WARN "the chain files differ from the tag p3d-freeze ($(tail -n 1 "$SDIR/chain_diff_vs_freeze_tag.txt")): a post-freeze change must be a REVISION and re-tag"
     else pf freeze_tag PASS "no difference from the tag p3d-freeze"; fi
   else echo "no tag p3d-freeze in $REPO_ROOT (the lead tags the freeze commit)" >"$SDIR/chain_diff_vs_freeze_tag.txt"; pf freeze_tag WARN "no tag p3d-freeze: the freeze commit is not tagged, nothing to diff against"; fi
@@ -1140,34 +1294,34 @@ print(container.container_name(m, p))' changh95/bevformer-p150 "$p" 2>/dev/null)
     if running "$PLANNER_CTR"; then pf planner_server PASS "the planner server $PLANNER_CTR is running: --stop-dp-server stops it$([ "$RESTART_DP" = 1 ] && echo " and --restart-dp-server restarts it")"
     else pf planner_server WARN "the planner server $PLANNER_CTR is NOT running (stopped by hand?): nothing will be stopped and it will NOT be restarted by this session"; fi
   fi
-  local cf="$TTAW_HOME/tmp/p3d/contract_frames" first="${CELLS%% *}" second="" miss=""
-  for c in $CELLS; do [ "$c" = "$first" ] || { second="$c"; break; }; done
-  for d in "$(basename "$(bag_of "$first")")/npy-lat$REQ_LABEL" "$(basename "$(bag_of "$first")")/jpeg95-lat$REQ_LABEL" ${second:+"$(basename "$(bag_of "$second")")/jpeg95_first3-lat$REQ_LABEL"}; do [ -f "$cf/$d/frames.json" ] || miss="$miss $d"; done
-  [ -z "$miss" ] && pf contract_frames PASS "request material (ref_time_source=front_stamp) is cached" || pf contract_frames WARN "request material not cached:$miss: step 1 exports it (before the measurement session starts; no chip needed)"
+  local miss; miss="$(frames_missing)"
+  [ -z "$miss" ] && pf contract_frames PASS "request material (ref_time_source=front_stamp) is cached" || pf contract_frames WARN "request material not cached: $miss: step 1 exports it (before the measurement session starts; no chip needed)"
   # the selftests and the offline tests of the chain (no ROS, no docker, no chip)
   local st_ok=1 st_msg=""
   python3 "$SD/bevformer_contract_check.py" --selftest >"$SDIR/console/selftest_contract.txt" 2>&1 || { st_ok=0; st_msg="$st_msg bevformer_contract_check.py"; }
   python3 -I "$SD/bevformer_debug_recorder.py" --selftest >"$SDIR/console/selftest_recorder.txt" 2>&1 || { st_ok=0; st_msg="$st_msg bevformer_debug_recorder.py"; }
+  # the report side (the criteria's own tests and the tools whose numbers the criteria read): no ROS, no docker, no chip. Two of the comparison tools skip the tests that need numpy on this host (the TT image has it): the skips are in the console file
+  TTAW_P3D_REPO="$REPO_ROOT" python3 -I "$SD/phase3d_report.py" --selftest >"$SDIR/console/selftest_report.txt" 2>&1 || { st_ok=0; st_msg="$st_msg phase3d_report.py"; }
+  if [ "$HOOK" = 1 ] && [ "${TTAW_P3D_SKIP_REPORT_TEST:-0}" = 1 ]; then echo "skipped (test hook TTAW_P3D_SKIP_REPORT_TEST, only with a fake ttserve.sh)" >"$SDIR/console/test_report.txt"
+  else (cd /tmp && TTAW_P3D_REPO="$REPO_ROOT" python3 "$SD/test_phase3d_report.py") >"$SDIR/console/test_report.txt" 2>&1 || { st_ok=0; st_msg="$st_msg test_phase3d_report.py"; }; fi
+  python3 -I "$SD/compare_bevformer.py" --selftest >"$SDIR/console/selftest_compare_bevformer.txt" 2>&1 || { st_ok=0; st_msg="$st_msg compare_bevformer.py"; }
+  (cd /tmp && python3 "$SD/compare_detections.py" --selftest --no-ros) >"$SDIR/console/selftest_compare_detections.txt" 2>&1 || { st_ok=0; st_msg="$st_msg compare_detections.py"; }
+  python3 -I "$SD/bevformer_floors.py" --selftest >"$SDIR/console/selftest_floors.txt" 2>&1 || { st_ok=0; st_msg="$st_msg bevformer_floors.py"; }
+  python3 -I "$SD/bevformer_jpeg_sensitivity.py" --selftest >"$SDIR/console/selftest_jpeg_sensitivity.txt" 2>&1 || { st_ok=0; st_msg="$st_msg bevformer_jpeg_sensitivity.py"; }
+  python3 -I "$SD/bevformer_trt_guard.py" selftest >"$SDIR/console/selftest_trt_guard.txt" 2>&1 || { st_ok=0; st_msg="$st_msg bevformer_trt_guard.py"; }
   (cd /tmp && python3 "$SD/test_make_tt_bevformer_param.py") >"$SDIR/console/test_param.txt" 2>&1 || { st_ok=0; st_msg="$st_msg test_make_tt_bevformer_param.py"; }
   bash "$SD/replay_bevformer_test.sh" >"$SDIR/console/test_replay.txt" 2>&1 || { st_ok=0; st_msg="$st_msg replay_bevformer_test.sh"; }
-  for f in phase3d_matrix.sh replay_bevformer.sh replay_bevformer_inside.sh bevformer_contract_check.sh p3d_common.sh; do bash -n "$SD/$f" 2>>"$SDIR/console/bash_n.txt" || { st_ok=0; st_msg="$st_msg bash-n:$f"; }; done
-  [ "$st_ok" = 1 ] && pf selftests PASS "bevformer_contract_check.py; bevformer_debug_recorder.py; test_make_tt_bevformer_param.py ($(tail -1 "$SDIR/console/test_param.txt")); replay_bevformer_test.sh ($(tail -1 "$SDIR/console/test_replay.txt")); bash -n" || pf selftests FAIL "a self-test or offline test failed:$st_msg (console/selftest_*.txt, test_*.txt)"
-  if { has_cmd replay || has_cmd preflight; }; then
-    if [ -n "$FAKE" ]; then pf chip SKIP "--fake-server: the chip is not touched"
-    elif [ "$USE_RUNNING" = 1 ]; then pf chip SKIP "--use-running-server: the running server is used and never stopped"
-    else
-      # a holder that is not the planner this session stops (another lane's server, any other tt-model-* or a container with the device mapped) is NOT explained away as "the planner"
-      local holders="" other; other="$(other_chip_holders)"
-      [ "$STOP_DP" = 1 ] && running "$PLANNER_CTR" && holders="$PLANNER_CTR"
-      if [ -n "$other" ]; then pf chip FAIL "a container other than the planner server holds or may hold the chip: $other (stop it with $TTSERVE_ABS stop <model>$([ "$STOP_DP" = 0 ] && echo ", or pass --stop-dp-server for the planner server")); the session would be refused before anything is stopped"
-      else
-        env --default-signal=PIPE "$TTSERVE" preflight bevformer "${PROFILES%% *}" </dev/null 3>&- >"$SDIR/server/ttserve_preflight.txt" 2>&1; local rc=$?
-        # while the planner runs, ttserve's refusal is EXPECTED but only for the checks the planner causes (a container holds the chip, the device is in use, the port is taken); any other [FAIL] is a real problem
-        local unexpected; unexpected="$(awk '/^  \[FAIL\]/ { print $2 }' "$SDIR/server/ttserve_preflight.txt" | { grep -vxE 'containers|fuser|port' || true; } | paste -sd' ' -)"
-        if [ "$rc" = 0 ] || { [ -n "$holders" ] && [ -z "$unexpected" ] && grep -q '^  \[FAIL\]' "$SDIR/server/ttserve_preflight.txt"; }; then pf chip PASS "ttserve.sh preflight bevformer ${PROFILES%% *} rc=$rc ($([ -n "$holders" ] && echo "the planner server is stopped by --stop-dp-server first, so its refusal (containers, fuser, port) is expected" || echo "no other holder"))"
-        else pf chip FAIL "ttserve.sh preflight bevformer ${PROFILES%% *} rc=$rc, failing checks that the planner does not explain: ${unexpected:-none (no [FAIL] line)}: $(tail -n 3 "$SDIR/server/ttserve_preflight.txt" | tr '\n' ' ' | cut -c1-240)"; fi
-      fi
-    fi
+  for f in phase3d_matrix.sh replay_bevformer.sh replay_bevformer_inside.sh bevformer_contract_check.sh bevformer_compare.sh p3d_common.sh; do bash -n "$SD/$f" 2>>"$SDIR/console/bash_n.txt" || { st_ok=0; st_msg="$st_msg bash-n:$f"; }; done
+  [ "$st_ok" = 1 ] && pf selftests PASS "bevformer_contract_check.py; bevformer_debug_recorder.py; test_make_tt_bevformer_param.py ($(tail -1 "$SDIR/console/test_param.txt")); replay_bevformer_test.sh ($(tail -1 "$SDIR/console/test_replay.txt")); phase3d_report.py ($(tail -1 "$SDIR/console/selftest_report.txt")); test_phase3d_report.py ($(tail -1 "$SDIR/console/test_report.txt")); compare_bevformer.py ($(tail -1 "$SDIR/console/selftest_compare_bevformer.txt")); compare_detections.py; bevformer_floors.py ($(tail -1 "$SDIR/console/selftest_floors.txt")); bevformer_jpeg_sensitivity.py; bevformer_trt_guard.py; bash -n" || pf selftests FAIL "a self-test or offline test failed:$st_msg (console/selftest_*.txt, test_*.txt)"
+  # the row `chip` is DOCKER ONLY (decision O6 / O14 of the lead, safety review C1): a preflight, a bare one above all, never calls ttserve.sh and never reads the chip. `ttserve.sh preflight` runs tt-smi under a momentary
+  # lock; it is called ONCE, inside the session, after the owner's holders are stopped (chip_preflight, row chip_session)
+  if [ -n "$FAKE" ]; then pf chip SKIP "--fake-server: the chip is not touched"
+  elif [ "$USE_RUNNING" = 1 ]; then pf chip SKIP "--use-running-server: the running server is used and never stopped"
+  else
+    # a holder that is not the planner this session stops (another lane's server, any other tt-model-* or a container with the device mapped) is NOT explained away as "the planner"
+    local other; other="$(other_chip_holders)"
+    if [ -n "$other" ]; then pf chip FAIL "a container other than the planner server holds or may hold the chip: $other (stop it with $TTSERVE_ABS stop <model>$([ "$STOP_DP" = 0 ] && echo ", or pass --stop-dp-server for the planner server")); the session would be refused before anything is stopped"
+    else pf chip PASS "no container other than the planner server holds or may hold the chip (docker only: this preflight does not read the chip and does not call ttserve.sh; its preflight runs inside the session, after the owner's holders are stopped)"; fi
   fi
   return "$PF_FAIL"
 }
@@ -1215,12 +1369,13 @@ make_param() {   # OUT FORMAT(jpeg|png) TIMEOUT_MS REF(now|front_stamp) PARITY(0
 cell_epilogue() {   # ID OUT T0_EPOCH PROFILE ROLE FORMAT TIMEOUT RATE SETTLE PARAMFILE : at the END of the cell: the server container's log with timestamps from the cell's start (a late output can be located against it), and what the matrix knew
   local id="$1" out="$2" t0="$3" prof="$4" role="$5" fmt="$6" to="$7" rate="$8" settle="$9" pfile="${10}" t1; t1="$(date +%s)"
   mkdir -p "$out"
-  local tt_ready=0 warmfail=0
+  local tt_ready=0 warmfail=0 pressure=0
+  [ ! -f "$out/pressure.jsonl" ] || pressure="$(grep -c . "$out/pressure.jsonl" || true)"
   if [ -f "$out/node.log" ]; then tt_ready="$(grep -c 'bevformer tt: ready' "$out/node.log" || true)"; warmfail="$(grep -c 'bevformer tt: warm-up failed' "$out/node.log" || true)"; fi
   docker logs --timestamps --since "$(date -u -d "@$((t0 - 3))" +%Y-%m-%dT%H:%M:%SZ)" "$SERVER_CTR" >"$out/server_access.log" 2>&1 || true
   python3 -I -c 'import hashlib, json, subprocess, sys
 a = sys.argv[1:]
-(i, prof, role, fmt, to, rate, settle, ref, gated, parity, pfile, ctr, url, t0, t1, out, sdir, png, jq, tt_ready, warmfail) = a
+(i, prof, role, fmt, to, rate, settle, ref, gated, parity, pfile, ctr, url, t0, t1, out, sdir, png, jq, tt_ready, warmfail, pressure, rec_debug) = a
 try:
     started = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", ctr], capture_output=True, text=True, timeout=30).stdout.strip() or None
 except (OSError, subprocess.SubprocessError):
@@ -1233,11 +1388,13 @@ import os
 json.dump({"id": i, "cell": i.split(".")[0], "role": role, "profile": prof, "pass": "lossless" if fmt == "png" else "jpeg", "image_format": fmt, "png_compression": int(png) if fmt == "png" else None,
            "jpeg_quality": int(jq) if fmt == "jpeg" else None, "ref_time_source": ref, "gated": gated == "1", "parity_dump": parity == "1", "timeout_ms": int(to), "rate": float(rate), "settle_s": float(settle),
            "param_file": os.path.relpath(pfile, sdir), "param_sha256": psha, "server_container": ctr, "server_container_started_at": started, "tt_url": url,
-           "start_wall": float(t0), "end_wall": float(t1), "tt_ready_line_seen": int(tt_ready) > 0, "warmup_failed_lines": int(warmfail), "files_expected": ["bboxes.jsonl", "images.jsonl", "debug.jsonl", "replay_bag/replay_bag_0.db3", "replay_meta.json", "node.log", "env_check.txt", "gpu_apps_host.txt", "server_access.log"],
+           "start_wall": float(t0), "end_wall": float(t1), "tt_ready_line_seen": int(tt_ready) > 0, "warmup_failed_lines": int(warmfail), "pressure_lines": int(pressure),
+           "files_expected": ["bboxes.jsonl", "images.jsonl"] + (["debug.jsonl", "pressure.jsonl"] if rec_debug == "1" else []) + ["replay_bag/replay_bag_0.db3", "replay_meta.json", "node.log", "env_check.txt", "gpu_apps_host.txt", "server_access.log"],
            "files_present": sorted(f for f in os.listdir(out) if os.path.isfile(os.path.join(out, f)))[:60]}, open(os.path.join(out, "matrix_cell.json"), "w"), indent=1)' \
-    "$id" "$prof" "$role" "$fmt" "$to" "$rate" "$settle" "$R_REF" "$R_GATED" "$R_PARITY" "$pfile" "$SERVER_CTR" "$(tt_url "$prof")" "$t0" "$t1" "$out" "$SDIR" "$PNG_LEVEL" "$D_JPEG_QUALITY" "$tt_ready" "$warmfail" 2>>"$SDIR/console/cell_epilogue.err" || true
+    "$id" "$prof" "$role" "$fmt" "$to" "$rate" "$settle" "$R_REF" "$R_GATED" "$R_PARITY" "$pfile" "$SERVER_CTR" "$(tt_url "$prof")" "$t0" "$t1" "$out" "$SDIR" "$PNG_LEVEL" "$D_JPEG_QUALITY" "$tt_ready" "$warmfail" "$pressure" "$REC_DEBUG" 2>>"$SDIR/console/cell_epilogue.err" || true
 }
 EXEC_RAN=0
+REC_DEBUG=1      # every cell of the session records the node's debug topics and the host pressure samples (replay_bevformer.sh --record-debug)
 run_cell() {   # ID (<cell>.<role>), the server of its profile is up. Returns exec_run's code.
   local id="$1" c role out pf rate settle to fmt t0 rc
   c="${id%%.*}"; role="${id#*.}"
@@ -1251,7 +1408,7 @@ run_cell() {   # ID (<cell>.<role>), the server of its profile is up. Returns ex
   [ -f "$pf" ] || make_param "$pf" "$fmt" "$to" "$R_REF" "$R_PARITY" "$(tt_url "$R_PROFILE")" || { log "FAIL: make_tt_bevformer_param.py ($id), see $pf.log"; return 4; }
   t0="$(date +%s)"; CUR_PROFILE_REC="$R_PROFILE"; EXEC_RAN=0
   exec_run "$id" "$c" "$role" tt "$out" "$REPLAY_SH" "$(bag_of "$c")" --backend tt --stack patched --ws "$WS_TT" --ws-install-ro --param-file "$pf" --tt-url "$(tt_url "$R_PROFILE")" \
-    --rate "$rate" --settle "$settle" --name "$PFX-replay" --out "$out" --label "$c" --ready-regex "$TT_READY_RE" --record-debug
+    --rate "$rate" --settle "$settle" --name "$PFX-replay" --out "$out" --label "$c" --ready-regex "$TT_READY_RE" $([ "$REC_DEBUG" = 0 ] || echo --record-debug)
   rc=$?
   [ "$EXEC_RAN" = 1 ] || return "$rc"      # (the run did not start: the load gate refused; nothing to capture)
   cell_epilogue "$id" "$out" "$t0" "$R_PROFILE" "$role" "$fmt" "$to" "$rate" "$settle" "$pf"
@@ -1369,6 +1526,11 @@ run_profile() {   # PROFILE: server start, profile check, contract check (the FI
   ids="$(profile_ids "$p")"
   for id in $ids; do skip_item "$id" || todo=1; done
   [ "$todo" = 1 ] || { log "every run of the $p profile already has a result: no server run is started for it"; return 0; }
+  if ! hold_gate "the start of the $p profile"; then mark_not_run "$p" $ids; return 0; fi      # (decision O2: no NEW profile after the hold limit; the server is not started)
+  # the contract check's request material must exist BEFORE the chip is taken: stage_prep made it, and bevformer_contract_check.sh would otherwise export it itself with the label `front_stamp` where it expects a
+  # number (correctness review C1: a confusing failure after the server is up)
+  local miss; miss="$(frames_missing)"
+  [ -z "$miss" ] || { log "STOP: the contract check's request material is not cached: $miss (stage 1 exports it, console/export_*.txt): the $p server run is not started"; return 6; }
   if [ "$p" != "${PROFILES%% *}" ]; then load_gate "before the $p server run starts" || { log "the host is too loaded to start the $p server run (the chip is not taken while the host cannot serve it): --load-wait S, or --accept-load"; return 4; }; fi
   [ ! -f "$SDIR/server/boot.txt" ] || boots="$(grep -c "^start profile=$p " "$SDIR/server/boot.txt" || true)"
   [ "$boots" = 0 ] || devn "server run number $((boots + 1)) for the $p profile in this session (resumed): the contract check is repeated on a fresh server, the cold boot and the first requests are measured again, the deadlines of the first decision are kept"
@@ -1419,7 +1581,10 @@ run_profile() {   # PROFILE: server start, profile check, contract check (the FI
     [ "$RC" = 0 ] || log "WARNING: ttserve.sh smoke bevformer $p -n 1 exited $RC (warm-up only; see $sd/ttserve_smoke.log)"
   fi
   # --- the cells of this profile ---
+  local held=0
   for id in $ids; do
+    if [ "$held" = 0 ] && ! skip_item "$id" && ! hold_gate "the start of $id"; then held=1; fi      # decision O2: no NEW cell after the hold limit (a run under way is never cut)
+    if [ "$held" = 1 ]; then mark_not_run "$p" "$id"; continue; fi
     run_cell "$id"; rc=$?
     [ "$rc" = 0 ] || { server_stop "stage stopped ($rc)"; return "$rc"; }
   done
@@ -1446,7 +1611,11 @@ stage_tt() {
   if [ "$GPU_NEG" = 1 ]; then stage_negctl || return $?; fi
   [ "$todo" = 1 ] || return 0
   load_gate "before the session starts" || { log "the host is too loaded to start the session (the chip is not taken while the host cannot serve it): --load-wait S, or --accept-load"; return 4; }      # BEFORE the chip is taken
+  hold_begin
   release_owner || return 4
+  # the chip check by ttserve.sh: here, with the owner's holders stopped, and nowhere else (a bare preflight never reads the chip). The profile is the first one that still has a run to do
+  local fp=""; for p in $PROFILES; do for id in $(profile_ids "$p"); do skip_item "$id" || { fp="$p"; break; }; done; [ -z "$fp" ] || break; done
+  chip_preflight "${fp:-${PROFILES%% *}}" || return $?
   for p in $PROFILES; do
     run_profile "$p"; rc=$?
     [ "$rc" = 0 ] || return "$rc"
@@ -1473,10 +1642,11 @@ if has_cmd replay; then
       if [ "$EXITC" = 8 ]; then EXITC=0; log "the second try of ttserve.sh stop bevformer $SRV_PROFILE released the chip: exit 8 (the first stop failed) is withdrawn; the planner server is restarted below"; devi "ttserve.sh stop bevformer $SRV_PROFILE failed once and succeeded at the second try (the chip was released, nothing else was lost)"; fi
     else EXITC=8; fi
   fi
+  release_hold       # HOLD_HEAVY goes with the chip (cleanup() calls it too)
   restore_owner      # the planner server back (--restart-dp-server) and the NOTE lines; cleanup() calls it too, so an interrupt gets the same
   if [ "$EXITC" = 0 ]; then
     miss="$(missing_items)"
-    if [ -n "$miss" ]; then log "EXIT 2: planned items without a completed result: $miss"; EXITC=2; fi
+    if [ -n "$miss" ]; then log "EXIT 2: planned items without a completed result: $miss$([ "$HOLD_EXPIRED" = 0 ] || echo " (NOT RUN: the hold limit --max-hold-min $MAX_HOLD_MIN was reached; --resume continues)")"; EXITC=2; fi
   fi
   gpu_hidden_scan
   finalize_manifest >/dev/null

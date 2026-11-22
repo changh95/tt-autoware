@@ -14,9 +14,12 @@
 #   --param-file   a ready parameter file (HOOK for backend tt: made by lane D); it is used as it is. Without it the stock config/bevformer.param.yaml is copied and only
 #                  post_process_params.score_thre is set (when asked for); the precision goes through the launch argument
 #   --expect       outputs expected (default: front-camera images in the bag minus one, the ApproximateTime hold-back: 15 for the 16 key frames)
-#   --ready-regex  the node log line that says the model is loaded (default 'BEVFormer Node Initialization Complete'; for tt: 'bevformer tt: ready'). The bag is played only after it:
-#                  the engine load (fp32 0.6 s, fp16 0.35 s; a build would take 38 to 83 s and is refused: engines must exist) does not eat the bag's lead-in
-#   --ready-timeout  seconds to wait for it (default 300: the tt warm-up request can take 20 s)
+#   --ready-regex  the node log line that says the node is up (default, BOTH backends: 'BEVFormer Node Initialization Complete'). The bag is played only after it:
+#                  the engine load (fp32 0.6 s, fp16 0.35 s; a build would take 38 to 83 s and is refused: engines must exist) does not eat the bag's lead-in.
+#                  NOT 'bevformer tt: ready' for tt (the former default, decision O5 of docs/phase3/bevformer-matrix.md): the patched node prints it only after its warm-up request, which it sends only after it
+#                  has the six camera_info and the static TF, i.e. after the player has started the lead-in; waiting for it before the player starts is a deadlock (300 s, exit 4). With the default the warm-up
+#                  happens inside the bag's 10 s lead-in; the log says at the end of the play whether `bevformer tt: ready` was logged. An explicit --ready-regex still wins
+#   --ready-timeout  seconds to wait for it (default 300)
 #   --node-env     K=V extra environment variable of the node process (repeatable), e.g. MALLOC_PERTURB_=1
 #   --negative-control  tensorrt backend in a container WITHOUT a GPU: the node is expected to fail on CUDA (the GPU-free negative control); no GPU rule check
 #   --node-param   K=V a top-level parameter of the PATCHED node (repeatable; only ref_time_source=now|front_stamp and backend=tensorrt|trt): inserted as a key right below `ros__parameters:` in
@@ -81,7 +84,7 @@ for kv in ${NODE_PARAMS[@]+"${NODE_PARAMS[@]}"}; do
 done
 [ ${#NODE_PARAMS[@]} -eq 0 ] || [ -z "$PARAM_FILE" ] || { echo "replay_bevformer_inside.sh: --node-param cannot be combined with --param-file (that file is used as it is)" >&2; exit 2; }
 [ "$RECORD_DEBUG" = 0 ] || [ "$BACKEND" = tt ] || { echo "replay_bevformer_inside.sh: --record-debug needs --backend tt (the debug/tt topics exist only under the tt backend)" >&2; exit 2; }
-[ -n "$READY_RE" ] || { [ "$BACKEND" = tt ] && READY_RE='bevformer tt: ready' || READY_RE='BEVFormer Node Initialization Complete'; }
+[ -n "$READY_RE" ] || READY_RE='BEVFormer Node Initialization Complete'      # the same for both backends (decision O5: 'bevformer tt: ready' needs the player, see the header)
 
 P3D_NODE_PKG=autoware_tensorrt_bevformer
 NODE=/tensorrt_bevformer
@@ -333,6 +336,10 @@ stopbg probe
 stopbg rec
 [ "$RECORD_DEBUG" = 0 ] || DBG_LINES="$(grep -c . "$OUT/debug.jsonl" 2>/dev/null || true)"
 grep -qE "$READY_RE" "$OUT/node_log_at_end_of_play.txt" && READY_SEEN=1
+if [ "$BACKEND" = tt ]; then      # the warm-up line is no longer waited for (decision O5): say whether it came
+  if grep -qF 'bevformer tt: ready' "$OUT/node_log_at_end_of_play.txt"; then log "the tt warm-up line 'bevformer tt: ready' is in the node log at the end of the play"
+  else log "WARNING: the tt warm-up line 'bevformer tt: ready' is NOT in the node log at the end of the play: the warm-up request did not finish (see node.log)"; fi
+fi
 stopbg node
 trap - EXIT
 cp "$OUT/node.log" "$OUT/node_log_after_shutdown.txt"

@@ -44,9 +44,14 @@
 #                       Refused together with --param-file (that file is passed through unchanged: put the keys in it) and with --stack prebuilt
 #     --ws-install-ro   (--stack patched) bind the workspace's install/ read-only over /ws/install in the container, so that nothing a replay does can write into the installed packages of the
 #                       workspace (the owner's simulator runs from aw_ws_tt/install). Off by default (unchanged behaviour)
+#     --ready-regex RE  the node log line the replay waits for before it starts the bag player. Default (both backends): 'BEVFormer Node Initialization Complete', printed right after the node's start. The
+#                       former default for --backend tt, 'bevformer tt: ready', is printed only after the node's warm-up request, which the node sends only after it has the six camera_info and the static TF,
+#                       i.e. after the player has started the lead-in: waiting for it before starting the player is a DEADLOCK (300 s, then exit 4; decision O5 of docs/phase3/bevformer-matrix.md). With
+#                       the default the warm-up happens inside the bag's 10 s lead-in, and the inside script says at the end of the play whether `bevformer tt: ready` was logged. An explicit RE still wins
 #     --record-debug    (--backend tt; off by default = the behaviour before this option existed) also record the node's four per-request debug topics /tensorrt_bevformer/debug/tt/{encode_ms,
 #                       roundtrip_ms, server_total_ms, request_bytes} to debug.jsonl, with a receive time per value (bevformer_debug_recorder.py; decision L12 of docs/phase3/bevformer-decisions.md: the
-#                       evidence that was missing when a late output of the BEVDet session could not be located). replay_meta.json then has `debug_topic_lines`
+#                       evidence that was missing when a late output of the BEVDet session could not be located). replay_meta.json then has `debug_topic_lines`. It also starts a HOST pressure sampler (decision O8):
+#                       /proc/pressure/cpu and /proc/loadavg at 10 Hz into pressure.jsonl (bevformer_debug_recorder.py --pressure-out: its own process, nice 19, no ROS, off the measurement path)
 # Preflight (exit 3 and nothing started when it fails): no container of that name; tensorrt: no compute process on the GPU (TTAW_P3D_ALLOW_GPU_BUSY=1 overrides, recorded) and the ONNX and
 #   the engine of the precision exist; no other replay container; no other ttaw-aw-* container running unless TTAW_SIM_ALLOW_OTHER_STACKS=1 (the owner's RViz container is one: a
 #   recorded warning). The container is ALWAYS removed on exit (trap).
@@ -207,6 +212,7 @@ if [ "$DRY" = 1 ]; then
   echo "guard: $([ "$BACKEND" = tensorrt ] && [ "$NEG" = 0 ] && echo "on, max $MAXA attempts" || echo "off (no retry for tt / negative control)")"
   echo "node params: ${NODE_PARAMS[*]:-none}   workspace install read-only: $([ "$INSTALL_RO" = 1 ] && echo yes || echo no)"
   [ "$RECORD_DEBUG" = 0 ] || echo "debug topics: recorded to debug.jsonl (bevformer_debug_recorder.py)"
+  [ "$RECORD_DEBUG" = 0 ] || echo "host pressure sampler: /proc/pressure/cpu and /proc/loadavg at 10 Hz to pressure.jsonl (own process, nice 19)"
   q "${START[@]}"
   mapfile -d '' -t IC < <(inside_cmd a1)
   q TTAW_AW_QUIET=1 "$SD/run.sh" --name "$NAME" --exec "${ENV_ARGS[@]}" -- "${IC[@]}"
@@ -240,9 +246,10 @@ fi
 
 # ---- start
 mkdir -p "$OUT/attempts"
-CREATED=0; LOAD_PID=""
+CREATED=0; LOAD_PID=""; PRESS_PID=""
 cleanup() {
   [ -z "$LOAD_PID" ] || kill "$LOAD_PID" 2>/dev/null
+  [ -z "$PRESS_PID" ] || kill "$PRESS_PID" 2>/dev/null
   p3_gpu_sampler_stop
   if [ "$CREATED" = 1 ]; then docker stop -t 30 "$NAME" >/dev/null 2>&1 || true; docker rm "$NAME" >/dev/null 2>&1 || true; fi
 }
@@ -250,6 +257,10 @@ trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 { printf '%q ' "$0" "$@"; echo; } >"$OUT/command.txt"
 ( while :; do echo "$(date -u +%FT%TZ) $(cat /proc/loadavg)"; sleep 2; done ) >"$OUT/loadavg.txt" 2>/dev/null &
 LOAD_PID=$!
+if [ "$RECORD_DEBUG" = 1 ]; then      # --record-debug: the host pressure sampler (decision O8), host side only, its own process at nice 19; absent: nothing here runs
+  nice -n 19 python3 -I "$SD/bevformer_debug_recorder.py" --pressure-out "$OUT/pressure.jsonl" --pressure-hz 10 >"$OUT/pressure.log" 2>&1 </dev/null &
+  PRESS_PID=$!
+fi
 [ "$SIM_GPU" = 0 ] || nvidia-smi >"$OUT/nvidia_smi_start.txt" 2>&1
 log "starting container $NAME (backend $BACKEND $PREC, stack $STACK, ws $WS, gpu $SIM_GPU), output $OUT"
 CREATED=1
@@ -329,13 +340,14 @@ while [ "$ABORT" = 0 ]; do
 done
 [ "$SIM_GPU" = 0 ] || nvidia-smi >"$OUT/nvidia_smi_end.txt" 2>&1
 kill "$LOAD_PID" 2>/dev/null; wait "$LOAD_PID" 2>/dev/null; LOAD_PID=""
+[ -z "$PRESS_PID" ] || { kill -TERM "$PRESS_PID" 2>/dev/null; wait "$PRESS_PID" 2>/dev/null; PRESS_PID=""; }
 p3_gpu_sampler_stop
 
 # ---- result: copy the accepted (or last) attempt's files up, the retry record, the summary
 python3 -I "$SD/bevformer_trt_guard.py" retries --run "$OUT" --out "$OUT/retries.json" >/dev/null 2>&1
 SRC="${ACC:-a$N}"
 [ -d "$OUT/attempts/$SRC" ] || SRC=""
-READY_DEF='BEVFormer Node Initialization Complete'; [ "$BACKEND" = tt ] && READY_DEF="$P3D_TT_READY_RE"
+READY_DEF='BEVFormer Node Initialization Complete'      # (the line the replay waited for, both backends; decision O5: the tt warm-up line P3D_TT_READY_RE needs the player and cannot be waited for)
 if [ -n "$SRC" ]; then
   cp -a "$OUT/attempts/$SRC"/. "$OUT"/ 2>/dev/null
   [ -n "$ACC" ] || log "no attempt accepted: the files of the LAST attempt ($SRC) were copied up for inspection"
