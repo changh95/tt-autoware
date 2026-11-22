@@ -6,6 +6,7 @@ made by compare_detections.py) and writes report.md and report.json next to the 
 
     phase3_report.py SESSION_DIR [--compare] [--compare-name NAME] [--force-compare] [--out-md F] [--out-json F]
     phase3_report.py --selftest
+    phase3_report.py --crit-hash        sha256 prefix of the CRIT blocks of THIS file against the recorded ones (REVISION 1 and REVISION 2)
       --compare   first run compare_detections.py for every group of runs that has no (or an out-of-date) compare/<group>/compare.json, through
                   `replay_cp.sh --compare` (one --no-gpu container, removed afterwards; no chip, no GPU), then report
       groups      replay_<input>_<profile>   trt1 trt2 tt1 tt2 of one input and profile: tt1 vs trt1 (CROSS), tt1 vs trt2 (CROSS, second view),
@@ -14,7 +15,30 @@ made by compare_detections.py) and writes report.md and report.json next to the 
                   logging_<profile>          the integrated logging-simulator runs: tt1 vs trt1, tt1 vs trt2, trt2 vs trt1
 
 =======================================================================================================================================================
-PRE-REGISTERED CRITERIA
+REVISION 2 (2026-11-22): THE RATE CRITERIA a1 AND a3 WERE RELAXED AFTER THE RESULTS WERE KNOWN, BY DECISION OF THE OWNER. READ THIS FIRST.
+  What had happened: the criteria of REVISION 1 (the text from "PRE-REGISTERED CRITERIA" below, the code constants CRIT_R1) were measured on the chip measurement session p3_w1
+  (2026-11-21, session $TTAW_HOME/logs/phase3/p3_w1). a1 failed in two cells (sample bag: output period p99 128.2 ms against 120, while the INPUT itself has 131.8 ms and TensorRT 132.1;
+  integrated run: 131.9 ms against 130, TensorRT 122), a3 failed in one (one frame lost in the start-up backlog of the sample bag); PandaSet 019 / 090 passed. REVISION 1 verdict: FAIL.
+  The owner's decision, after seeing these results, on 2026-11-22, verbatim: 'CenterPoint에서 우리의 구현은 RTX 5090의 TensorRT 보다 느릴 수 밖에 없다. 기준을 완화해라'
+  (the TT path on a p150a cannot be as fast as TensorRT on an RTX 5090; relax the criteria). THIS IS A DECISION MADE AFTER THE DATA WERE KNOWN. It is not a pre-registered
+  criterion, the revised verdict is not evidence that the backend became better, and the original verdict (FAIL) and the original numbers stay in the record: this tool evaluates BOTH
+  rule sets on every session and prints both verdicts side by side (report.md: "Rate criteria: original and revised", the exit condition lines; report.json: exit_condition,
+  exit_condition_original, rate_table).
+  The revised rule (the lead's concrete rule, implemented as written; given by the lead after the results were known; the numbers 1.5 and 2 were set with the failing values in view and no calibration or independent data stand behind them; the implementer did not adjust them):
+    a1'  the output period p99 <= 1.5 x the NOMINAL input period (CRIT["a_period_p99_factor_of_nominal"] x CRIT["a_nominal_input_period_ms"] = 150 ms for the 10 Hz lidar), the same limit in
+         every cell (it replaces the absolute limits 120 ms and, for the integrated run, 130 ms). The latency of the TT output relative to TensorRT is NOT part of it.
+    a3'  missing frames are counted only AFTER the first 2 outputs of the run (CRIT["a_startup_outputs_excused"]): of the TensorRT run r1's published stamps from the common start on,
+         the first 2 are excused when TT lacks them (start-up backlog), any later one that TT lacks fails. The start-skew rule of a3 (TT starts at most 5 frames after TensorRT) is unchanged.
+    a2 (no client failure), a4 (mean rate >= 95 % of TensorRT; integrated run also >= 9.5 Hz) and every non-rate criterion (b, c, d) are UNCHANGED.
+  Also REPORTED, never gated: the delay of the TT output relative to the TensorRT output (median and p95, per cell; computed from the recorded bags, see output_delay()), and the margin of every
+  rate value to its original and its revised limit.
+  The CRIT block is hashed (crit_block_hash(), --crit-hash). The REVISION 1 block was NOT hashed when it was written (this file had no hash then); its hash was computed on 2026-11-22 from
+  the committed file (commit 84450b3, byte-identical to the copy the window ran from, sha256 f3590639377a8f4e...) and is recorded below as CRIT_SHA16_RECORDED[1]. The hash method is
+  "sha256 of the BODY of the dict: the lines after the line that opens it, up to and including the closing } line"; the body of CRIT_R1 is byte-identical to the body of the old CRIT, hash 98f6051607053ad9
+  (phase3b_report.py's method, which also hashes the opening line, would give 151da5196b3f3d9e for the old block). The hash of the current CRIT (REVISION 2) is b888e18a29328523.
+  Old values kept (REVISION 1): a_period_p99_ms 120.0, a_period_p99_ms_logging 130.0, a3 = zero frames missing from the common start on (no excused outputs), everything else as below.
+=======================================================================================================================================================
+PRE-REGISTERED CRITERIA (REVISION 1, the original criteria; superseded for the exit verdict by REVISION 2 above, still evaluated and printed as the "original" verdict)
 These criteria were CHOSEN BY US (the author of the Phase 3 tooling, 2026-11-21). The PLAN (Phase 3) has no numeric target: it asks for "object matching rate,
 identical topic and message format, rate kept, GPU hidden". The numbers below were written into this file BEFORE any Phase 3 data existed (no TT or TensorRT replay of
 a Phase 3 input had been run when this was written) and are the code constants CRIT below. They are not tuned afterwards: if the data show they were badly chosen, the
@@ -72,20 +96,39 @@ server timing breakdown (decode, preprocess, device, postprocess), first request
 """
 import argparse
 import collections
+import glob
+import hashlib
 import json
 import math
 import os
 import re
 import subprocess
+import sqlite3
+import struct
 import sys
 import tempfile
 import time
 
-CRIT = {   # pre-registered (see the header)
+# ---- REVISION 1: the ORIGINAL criteria (pre-registered 2026-11-21 before any Phase 3 data; the window p3_w1 ran from exactly these numbers). Kept, unchanged, so that the original verdict can
+# still be computed and printed next to the revised one. The body of this dict is byte-identical to the body of the old `CRIT` (body hash 98f6051607053ad9 = CRIT_SHA16_RECORDED[1]; the phase3b-style hash of the WHOLE old block including its opening line `CRIT = {   # pre-registered (see the header)` was 151da5196b3f3d9e).
+CRIT_R1 = {   # REVISION 1, original, do not change
     "a_period_p99_ms": 120.0, "a_period_p99_ms_logging": 130.0, "a_rate_fraction_of_trt": 0.95, "a_logging_rate_hz_min": 9.5, "a_start_skew_frames_max": 5,
     "c_score_band": "ge0.5", "c_dist_m": "0.5", "c_recall_min": 0.95, "c_precision_min": 0.95, "c_score_err_p95_max": 0.05, "c_noise_margin": 0.02,
     "deadline_rtt_p99_ms": 100.0, "deadline_default_ms": 150.0,
 }
+# ---- REVISION 2: the CURRENT criteria (2026-11-22, AFTER the results were known, by decision of the owner; see the header). a1' and a3' replace a1 and a3; nothing else changed.
+CRIT = {   # REVISION 2, relaxed rate criteria a1', a3'
+    "a_period_p99_factor_of_nominal": 1.5, "a_nominal_input_period_ms": 100.0, "a_startup_outputs_excused": 2, "a_rate_fraction_of_trt": 0.95, "a_logging_rate_hz_min": 9.5, "a_start_skew_frames_max": 5,
+    "c_score_band": "ge0.5", "c_dist_m": "0.5", "c_recall_min": 0.95, "c_precision_min": 0.95, "c_score_err_p95_max": 0.05, "c_noise_margin": 0.02,
+    "deadline_rtt_p99_ms": 100.0, "deadline_default_ms": 150.0,
+}
+REVISIONS = 2
+# sha256 prefix (16 hex characters) of the BODY of each CRIT dict (see crit_block_hash). [1] was computed retroactively on 2026-11-22 (REVISION 1 had no hash); [2] was recorded when REVISION 2 was written.
+# only [1] was written down BEFORE the data (and even that one retroactively: see the header); [2] belongs to the post-hoc REVISION 2
+CRIT_SHA16_RECORDED = {1: "98f6051607053ad9", 2: "b888e18a29328523"}
+OWNER_DECISION_KO = "CenterPoint에서 우리의 구현은 RTX 5090의 TensorRT 보다 느릴 수 밖에 없다. 기준을 완화해라"
+REVISION_2_NOTE = ("REVISION 2 (2026-11-22): the rate criteria a1 and a3 were RELAXED AFTER THE RESULTS WERE KNOWN, by decision of the owner (verbatim: '%s'). "
+                   "The original criteria (REVISION 1) and their verdict are printed next to the revised ones." % OWNER_DECISION_KO)
 ALLOWED = ("PASS", "FAIL", "UNDETERMINED")
 
 
@@ -369,6 +412,154 @@ def server_counts(run_dir):
     return {"post_predict": sum(post.values()), "status_codes": dict(post), "non_200": sum(v for k, v in post.items() if k != "200")}
 
 
+# ================================================================================================================ CRIT hash (REVISION 2)
+def crit_block_hash(source_text, name="CRIT"):
+    """sha256 (hex, first 16 characters) of the BODY of the dict `name`: the lines after the line `NAME = {` up to and including the first line that is just `}`.
+    Hashing the body (not the opening line) keeps the hash of the unchanged REVISION 1 numbers when the dict is renamed CRIT -> CRIT_R1."""
+    a = source_text.index("\n%s = {" % name) + 1
+    a = source_text.index("\n", a) + 1
+    b = source_text.index("\n}\n", a) + 3
+    return hashlib.sha256(source_text[a:b].encode("utf-8")).hexdigest()[:16]
+
+
+def own_crit_hashes():
+    """{1: hash of CRIT_R1, 2: hash of CRIT} of this file, None for a block that cannot be read"""
+    try:
+        with open(os.path.abspath(__file__), encoding="utf-8") as fh:
+            src = fh.read()
+        return {1: crit_block_hash(src, "CRIT_R1"), 2: crit_block_hash(src, "CRIT")}
+    except (OSError, ValueError):
+        return {1: None, 2: None}
+
+
+def crit_check():
+    now = own_crit_hashes()
+    return {"revisions": REVISIONS, "sha256_16_now": now, "sha256_16_recorded": CRIT_SHA16_RECORDED, "unchanged": all(now[k] == CRIT_SHA16_RECORDED[k] for k in (1, 2))}
+
+
+# ================================================================================================================ recorded bags (host side, stdlib only)
+OBJ_TOPIC_DEFAULT = "/perception/object_recognition/detection/centerpoint/objects"
+LATENCY_TOPIC_SUFFIX = "/lidar_centerpoint/debug/pipeline_latency_ms"
+
+
+def find_db3(bag_dir):
+    fs = sorted(glob.glob(os.path.join(bag_dir, "*.db3")))
+    return fs[0] if fs else None
+
+
+def read_bag_topics(bag_dir, wanted):
+    """{topic name: [(recv_ns, data bytes)] in recorded order} for the topics in `wanted` (a predicate on the topic name) from the sqlite3 storage of a rosbag2 directory, read-only; None if unreadable"""
+    path = find_db3(bag_dir) if bag_dir else None
+    if path is None:
+        return None
+    try:
+        con = sqlite3.connect("file:%s?mode=ro&immutable=1" % path, uri=True)
+        try:
+            tp = {i: n for i, n in con.execute("select id, name from topics") if wanted(n)}
+            out = {n: [] for n in tp.values()}
+            for tid, ts, data in con.execute("select topic_id, timestamp, data from messages order by id"):
+                if tid in tp:
+                    out[tp[tid]].append((ts, bytes(data)))
+            return out
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
+def cdr_stamp_ns(data):
+    """header.stamp (ns) of a little-endian CDR message that starts with a std_msgs/Header (autoware_perception_msgs/DetectedObjects): after the 4-byte encapsulation header: int32 sec, uint32 nanosec"""
+    sec, nsec = struct.unpack_from("<iI", data, 4)
+    return sec * 10**9 + nsec
+
+
+def cdr_float64_stamped(data):
+    """autoware_internal_debug_msgs/Float64Stamped: builtin_interfaces/Time stamp (int32 sec, uint32 nanosec), float64 data -> (stamp ns, data)"""
+    sec, nsec, val = struct.unpack_from("<iId", data, 4)
+    return sec * 10**9 + nsec, val
+
+
+def read_outputs(bag_dir, topic=OBJ_TOPIC_DEFAULT):
+    """The detection lists of a recorded run: {"outputs": [(recv_ns, stamp_ns)] in recorded order, "latency": [(recv_ns, pipeline_latency_ms)]}; None if the bag cannot be read"""
+    got = read_bag_topics(bag_dir, lambda n: n == topic or n.endswith(LATENCY_TOPIC_SUFFIX))
+    if got is None or not got.get(topic):
+        return None
+    try:
+        outs = [(t, cdr_stamp_ns(d)) for t, d in got[topic]]
+        lat = []
+        for n, msgs in got.items():
+            if n.endswith(LATENCY_TOPIC_SUFFIX):
+                lat = [(t, cdr_float64_stamped(d)[1]) for t, d in msgs]
+    except struct.error:
+        return None
+    return {"outputs": outs, "latency": lat}
+
+
+def pct(v, q):
+    """the repository convention (compare_detections.py): the sorted value at index round(q * (n - 1))"""
+    v = sorted(v)
+    return v[min(len(v) - 1, int(round(q * (len(v) - 1))))] if v else None
+
+
+def stat3(v, nd=1):
+    if not v:
+        return None
+    return {"n": len(v), "p50": round(pct(v, .5), nd), "p95": round(pct(v, .95), nd), "max": round(max(v), nd)}
+
+
+def stamp_set_missing(trt_stamps, tt_stamps, excused):
+    """a3' (REVISION 2) from the published stamps of the TensorRT run r1 and of the TT run. The common start is the later of the two first stamps (as in compare_detections.py); of the TensorRT
+    stamps from there on, the first `excused` are the start-up outputs: TT lacking one of them is reported but not counted; every later one that TT lacks is counted.
+    Returns {"from_common_start": n of TensorRT stamps from the common start, "missing_total": all missing from the common start, "missing_excused": [indices], "missing_counted": [indices], ...}"""
+    if not trt_stamps or not tt_stamps:
+        return None
+    a, b = sorted(set(trt_stamps)), set(tt_stamps)
+    start = max(a[0], min(b))
+    a_cs = [x for x in a if x >= start]
+    miss = [i for i, x in enumerate(a_cs) if x not in b]
+    return {"from_common_start": len(a_cs), "missing_total": len(miss), "missing_excused": [i for i in miss if i < excused], "missing_counted": [i for i in miss if i >= excused]}
+
+
+def output_delays(rec, kind):
+    """{header stamp ns: delay ms of the output after the cloud stamp} of one run, from its recorded bag.
+    integrated run (kind 'logging'): receive time minus header.stamp; both are on the SIMULATION clock (the bag's /clock), so the difference is the delay of the output after the cloud.
+    standalone replay (kind 'replay'): the recorded receive time is WALL clock, with an unknown offset to the 2020 stamps of the input bag, so recv - stamp cannot be formed; the node's own
+    debug/pipeline_latency_ms (its sim-clock time at publish minus the cloud stamp, published in the same callback right after the list) is paired with the list by receive time (the nearest
+    latency message after the list, within 50 ms; the first list has none: the node creates the debug topics lazily)."""
+    if not rec:
+        return None
+    outs = rec["outputs"]
+    if kind == "logging":
+        return {st: (t - st) / 1e6 for t, st in outs}
+    lat, res, j = rec["latency"], {}, 0
+    for t, st in outs:
+        while j < len(lat) and lat[j][0] < t:
+            j += 1
+        if j < len(lat) and lat[j][0] - t <= 50_000_000:
+            res[st] = lat[j][1]
+            j += 1
+    return res
+
+
+def delay_report(tt, trt, skip=40):
+    """The delay of the TT output relative to the TensorRT output (NOT gated). tt, trt: {stamp: delay ms after the cloud stamp}. Reported: the paired per-stamp difference TT minus TensorRT (median,
+    p95, max; all common stamps, and from the `skip`-th common stamp on, i.e. without the start-up backlog), and the difference of the two runs' own median delays (what the write-up of the
+    chip measurement session quotes as 'about 89 ms': medians of the delay after the cloud stamp, from list index 40 on)."""
+    if not tt or not trt:
+        return None
+    common = sorted(set(tt) & set(trt))
+    if not common:
+        return None
+    d_all = [tt[s] - trt[s] for s in common]
+    late = common[skip:]
+    d_late = [tt[s] - trt[s] for s in late]
+    return {"n_common": len(common), "skip": skip, "tt_delay_ms": stat3([tt[s] for s in common]), "trt_delay_ms": stat3([trt[s] for s in common]),
+            "paired_diff_all_ms": stat3(d_all), "paired_diff_after_start_ms": stat3(d_late),
+            "tt_delay_after_start_ms": stat3([tt[s] for s in late]), "trt_delay_after_start_ms": stat3([trt[s] for s in late]),
+            "median_diff_all_ms": None if not d_all else round(pct([tt[s] for s in common], .5) - pct([trt[s] for s in common], .5), 1),
+            "median_diff_after_start_ms": None if not d_late else round(pct([tt[s] for s in late], .5) - pct([trt[s] for s in late], .5), 1)}
+
+
 # ================================================================================================================ criteria
 def series_stat(run, key, which="after_first"):
     s = ((run or {}).get("debug_series") or {}).get(key)
@@ -383,13 +574,17 @@ def diag_errors(run):
     return int((d.get("levels") or {}).get("ERROR", 0))
 
 
-def eval_a(tt_run, trt_run, cross, counts, logging=False):
-    """(a) output rate for one TT run. tt_run / trt_run: run summaries of compare.json; cross: the 'tt vs trt' comparison; counts: node/launch log counts"""
+def eval_a(tt_run, trt_run, cross, counts, logging=False, stamps=None):
+    """(a) output rate for one TT run, under BOTH rule sets. The returned dict is the REVISION 2 evaluation (a1', a3'; the verdict that feeds the exit condition); its "original" entry is the
+    REVISION 1 evaluation (a1, a3) of the same data. tt_run / trt_run: run summaries of compare.json; cross: the 'tt vs trt' comparison; counts: node/launch log counts;
+    stamps: {"trt": [published stamps of TensorRT r1], "tt": [published stamps of the TT run]} read from the recorded bags (None: not readable; a3' is then decided only when no frame is missing)."""
     rp = (tt_run or {}).get("receive_period") or {}
     tr = (trt_run or {}).get("receive_period") or {}
     p99 = rp.get("period_ms_p99")
-    lim = CRIT["a_period_p99_ms_logging"] if logging else CRIT["a_period_p99_ms"]
-    a1 = None if p99 is None else p99 <= lim
+    lim_o = CRIT_R1["a_period_p99_ms_logging"] if logging else CRIT_R1["a_period_p99_ms"]
+    lim_r = CRIT["a_period_p99_factor_of_nominal"] * CRIT["a_nominal_input_period_ms"]
+    a1_o = None if p99 is None else p99 <= lim_o
+    a1_r = None if p99 is None else p99 <= lim_r
     de, de_trt = diag_errors(tt_run), diag_errors(trt_run)
     if counts is None:
         a2, c_detail = (False if (de or 0) > 0 else None), {}
@@ -399,24 +594,49 @@ def eval_a(tt_run, trt_run, cross, counts, logging=False):
         log_n = c_detail["no_reply"] + c_detail["inference_failed"] + c_detail["to_down"] + c_detail["probation_failed"]
         a2 = False if (log_n > 0 or (de or 0) > 0) else (None if de is None else True)
     c_detail["diag_errors"] = de
-    if cross is None:
-        a3 = None
-    else:
+    a3_o = a3_r = None
+    a3_info, a3_note = None, None
+    n_missing_cs = None
+    if cross is not None:
         fr = cross["frames"]
         skew = fr.get("start_skew_frames_b_minus_a")
-        a3 = (fr.get("a_only_from_common_start", fr["a_only"]) == 0) and (skew is None or skew <= CRIT["a_start_skew_frames_max"])
+        n_missing_cs = fr.get("a_only_from_common_start", fr["a_only"])
+        skew_ok = skew is None or skew <= CRIT["a_start_skew_frames_max"]
+        a3_o = (n_missing_cs == 0) and (skew is None or skew <= CRIT_R1["a_start_skew_frames_max"])
+        if not skew_ok:
+            a3_r = False
+        elif stamps and stamps.get("trt") and stamps.get("tt"):
+            a3_info = stamp_set_missing(stamps["trt"], stamps["tt"], CRIT["a_startup_outputs_excused"])
+            if a3_info is None or a3_info["missing_total"] != n_missing_cs:
+                a3_note = "the stamps read from the bags (%s missing from the common start) disagree with compare.json (%s): a3' not decided" % (None if a3_info is None else a3_info["missing_total"], n_missing_cs)
+                a3_info = None
+            else:
+                a3_r = len(a3_info["missing_counted"]) == 0
+        elif n_missing_cs == 0:
+            a3_r = True                  # nothing is missing from the common start on, so nothing is missing after the start-up outputs either
+        else:
+            a3_note = "frames are missing from the common start on and the bags that say at which output index could not be read: a3' not decided"
     rate, rate_trt = rp.get("mean_rate_hz"), tr.get("mean_rate_hz")
-    a4 = None if rate is None or rate_trt is None else rate >= CRIT["a_rate_fraction_of_trt"] * rate_trt
-    parts = [a1, a2, a3, a4]
+    a4_limit = None if rate_trt is None else CRIT["a_rate_fraction_of_trt"] * rate_trt
+    a4 = None if rate is None or rate_trt is None else rate >= a4_limit
     a5 = None
     if logging:
         a5 = None if rate is None else rate >= CRIT["a_logging_rate_hz_min"]
-        parts.append(a5)
-    return {"verdict": verdict_of(parts), "a1_period_p99_ok": a1, "a1_limit_ms": lim, "period_ms_p50_p95_p99_max": [rp.get(k) for k in ("period_ms_p50", "period_ms_p95", "period_ms_p99", "period_ms_max")],
+    parts_r, parts_o = [a1_r, a2, a3_r, a4], [a1_o, a2, a3_o, a4]
+    if logging:
+        parts_r.append(a5)
+        parts_o.append(a5)
+    margin = lambda lim, v: None if lim is None or v is None else lim - v        # >= 0: inside the limit (headroom), < 0: beyond it
+    orig = {"verdict": verdict_of(parts_o), "a1_period_p99_ok": a1_o, "a1_limit_ms": lim_o, "a1_margin_ms": margin(lim_o, p99), "a3_no_missing_frames": a3_o, "frames_a_only_from_common_start": n_missing_cs}
+    return {"verdict": verdict_of(parts_r), "revision": 2, "a1_period_p99_ok": a1_r, "a1_limit_ms": lim_r, "a1_margin_ms": margin(lim_r, p99), "period_ms_p99": p99,
+            "period_ms_p50_p95_p99_max": [rp.get(k) for k in ("period_ms_p50", "period_ms_p95", "period_ms_p99", "period_ms_max")],
             "gaps_over_120ms": rp.get("gaps_over_120ms"), "gaps_over_150ms": rp.get("gaps_over_150ms"), "a2_no_timeouts": a2, "log_counts": c_detail, "diag_errors_tt": de, "diag_errors_trt": de_trt,
-            "a3_no_missing_frames": a3, "frames_a_only": None if cross is None else cross["frames"]["a_only"], "frames_b_only": None if cross is None else cross["frames"]["b_only"],
-            "frames_a_only_from_common_start": None if cross is None else cross["frames"].get("a_only_from_common_start"), "start_skew_frames": None if cross is None else cross["frames"].get("start_skew_frames_b_minus_a"),
-            "a4_rate_ok": a4, "rate_hz_tt": rate, "rate_hz_trt": rate_trt, "a5_logging_rate_ok": a5}
+            "a3_no_missing_frames": a3_r, "a3_info": a3_info, "a3_note": a3_note, "a3_excused_outputs": CRIT["a_startup_outputs_excused"],
+            "frames_a_only": None if cross is None else cross["frames"]["a_only"], "frames_b_only": None if cross is None else cross["frames"]["b_only"],
+            "frames_a_only_from_common_start": n_missing_cs, "start_skew_frames": None if cross is None else cross["frames"].get("start_skew_frames_b_minus_a"),
+            "a4_rate_ok": a4, "rate_hz_tt": rate, "rate_hz_trt": rate_trt, "a4_limit_hz": a4_limit, "a4_margin_hz": margin(rate, a4_limit),
+            "a5_logging_rate_ok": a5, "a5_limit_hz": CRIT["a_logging_rate_hz_min"] if logging else None, "a5_margin_hz": margin(rate, CRIT["a_logging_rate_hz_min"]) if logging else None,
+            "original": orig}
 
 
 def eval_b(cross, tt_run, trt_run):
@@ -488,7 +708,8 @@ def build_report(sdir):
     backends = st.get("backends", "tensorrt tt").split()
     groups = plan_groups(manifest)
     cmps = {g["id"]: load_compare(sdir, g["id"]) for g in groups}
-    rep = {"session": manifest.get("session"), "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "criteria": CRIT, "settings": st,
+    rep = {"session": manifest.get("session"), "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "revision": REVISIONS, "revision_note": REVISION_2_NOTE, "owner_decision": OWNER_DECISION_KO,
+           "criteria": CRIT, "criteria_original": CRIT_R1, "crit_check": crit_check(), "output_delay": {}, "rate_table": [], "settings": st,
            "deviations": manifest.get("deviations", []), "actions": manifest.get("actions", []), "server_sessions": manifest.get("server_sessions", []), "host": manifest.get("host"),
            "runs": [], "replay": {}, "logging": {}, "tinybase": {}, "probes": {}, "problems": [], "not_run": []}
     for r in sorted(final_runs(manifest).values(), key=lambda r: r["id"]):
@@ -501,7 +722,12 @@ def build_report(sdir):
             lmeta = read_json(os.path.join(r["run_dir"], "run_meta.json")) or {}
             if (lmeta.get("attempts") or 1) > 1:
                 rep["logging_restarts"].append({"id": r["id"], "attempts": lmeta["attempts"], "retry_reasons": lmeta.get("retry_reasons") or ["(not recorded)"]})
-    cells = []     # exit-condition cells: (name, verdict, required)
+    cells = []     # exit-condition cells: (name, verdict under REVISION 2, required)
+    cells_o = []   # the same cells under REVISION 1 (the original criteria): (name, verdict, required)
+
+    def add_cell(name, v2, required, v1=None):
+        cells.append((name, v2, required))
+        cells_o.append((name, v2 if v1 is None else v1, required))
     # ---- standalone replays
     for g in groups:
         if g["kind"] != "replay":
@@ -514,7 +740,7 @@ def build_report(sdir):
             cell["missing"] = "compare/%s/compare.json missing (run: phase3_report.py --compare)" % g["id"]
             rep["replay"][g["id"]] = cell
             if prof == "base" and inp in inputs:
-                cells.append(("replay %s %s" % (inp, prof), "UNDETERMINED", True))
+                add_cell("replay %s %s" % (inp, prof), "UNDETERMINED", True)
             continue
         for p in g["pairs"]:
             b, a, kind = p.split(":")
@@ -528,7 +754,14 @@ def build_report(sdir):
         tt_rec = labels.get("tt1")
         meta = read_json(os.path.join(tt_rec["run_dir"], "replay_meta.json")) if tt_rec else None
         counts = (meta or {}).get("node_log_counts")
-        cell["a"] = eval_a(tt_run, trt_run, cross, counts) if tt_run else {"verdict": "UNDETERMINED", "notes": ["no TT run in the group"]}
+        trt_rec = labels.get("trt1")
+        topic = cmp.get("topic") or OBJ_TOPIC_DEFAULT
+        tt_bag = read_outputs(run_bag_path(g, tt_rec), topic) if tt_rec else None
+        trt_bag = read_outputs(run_bag_path(g, trt_rec), topic) if trt_rec else None
+        stamps = {"trt": [st_ for _, st_ in trt_bag["outputs"]], "tt": [st_ for _, st_ in tt_bag["outputs"]]} if tt_bag and trt_bag else None
+        cell["a"] = eval_a(tt_run, trt_run, cross, counts, stamps=stamps) if tt_run else {"verdict": "UNDETERMINED", "notes": ["no TT run in the group"]}
+        cell["output_delay"] = delay_report(output_delays(tt_bag, "replay"), output_delays(trt_bag, "replay")) if tt_bag and trt_bag else None
+        cell["output_delay_method"] = "replay: the node's own debug/pipeline_latency_ms paired with each list (the replay's receive times are wall clock, see output_delays())"
         cell["b"] = eval_b(cross, tt_run, trt_run)
         cell["c"] = eval_c(cross, noise)
         cell["d"] = gpu_hidden(tt_rec["run_dir"], "rp") if tt_rec else {"verdict": "UNDETERMINED", "notes": ["no TT run"]}
@@ -541,12 +774,15 @@ def build_report(sdir):
         cell["first"] = {lab: {k: (((cmp["runs"].get(lab) or {}).get("debug_series") or {}).get(k) or {}).get("first") for k in ("processing_time_ms", "tt/roundtrip_ms", "tt/server_total_ms")}
                          for lab in ("tt1", "tt2") if cmp["runs"].get(lab)}
         cell["verdict"] = {k: cell[k]["verdict"] for k in ("a", "b", "c", "d")}
+        cell["verdict_original"] = dict(cell["verdict"], a=cell["a"].get("original", {}).get("verdict", cell["a"]["verdict"]))
         rep["replay"][g["id"]] = cell
-        cv = verdict_of_cell(cell) if ("tt1" in labels and "trt1" in labels) else "INCOMPLETE"      # no TT run or no TensorRT run r1: nothing to compare
+        have_pair = "tt1" in labels and "trt1" in labels
+        cv = verdict_of_cell(cell) if have_pair else "INCOMPLETE"      # no TT run or no TensorRT run r1: nothing to compare
+        cv_o = verdict_of_cell(cell, "verdict_original") if have_pair else "INCOMPLETE"
         if prof == "base" and inp in inputs:
-            cells.append(("replay %s base" % inp, cv, True))
+            add_cell("replay %s base" % inp, cv, True, cv_o)
         elif prof == "tiny":
-            cells.append(("replay %s tiny" % inp, cv, False))
+            add_cell("replay %s tiny" % inp, cv, False, cv_o)
     # ---- logging
     for g in groups:
         if g["kind"] != "logging":
@@ -561,16 +797,23 @@ def build_report(sdir):
             tt_run, trt_run = cmp["runs"].get("tt1"), cmp["runs"].get("trt1")
             cross, noise = find_pair(cmp, "tt1", "trt1"), find_pair(cmp, "trt2", "trt1")
             meta = cell["runs"]["tt1"]["meta"] or {}
-            cell["a"] = eval_a(tt_run, trt_run, cross, meta.get("launch_log_counts"), logging=True)
+            topic = cmp.get("topic") or OBJ_TOPIC_DEFAULT
+            tt_bag = read_outputs(run_bag_path(g, labels["tt1"]), topic)
+            trt_bag = read_outputs(run_bag_path(g, labels["trt1"]), topic)
+            stamps = {"trt": [st_ for _, st_ in trt_bag["outputs"]], "tt": [st_ for _, st_ in tt_bag["outputs"]]} if tt_bag and trt_bag else None
+            cell["a"] = eval_a(tt_run, trt_run, cross, meta.get("launch_log_counts"), logging=True, stamps=stamps)
+            cell["output_delay"] = delay_report(output_delays(tt_bag, "logging"), output_delays(trt_bag, "logging")) if tt_bag and trt_bag else None
+            cell["output_delay_method"] = "integrated run: recorded receive time minus header.stamp, both on the simulation clock"
             cell["b"] = eval_b(cross, tt_run, trt_run)
             cell["c"] = eval_c(cross, noise)
             cell["d"] = gpu_hidden(labels["tt1"]["run_dir"], "lg")
             cell["pairs"] = {p: {"summary": find_pair(cmp, p.split(":")[0], p.split(":")[1])} for p in g["pairs"] if find_pair(cmp, p.split(":")[0], p.split(":")[1])}
             cell["verdict"] = {k: cell[k]["verdict"] for k in ("a", "b", "c", "d")}
+            cell["verdict_original"] = dict(cell["verdict"], a=cell["a"]["original"]["verdict"])
             if g["profile"] == "base":
-                cells.append(("integrated logging simulator base", verdict_of_cell(cell), True))
+                add_cell("integrated logging simulator base", verdict_of_cell(cell), True, verdict_of_cell(cell, "verdict_original"))
         elif g["profile"] == "base":
-            cells.append(("integrated logging simulator base", "INCOMPLETE" if ("tt1" not in labels or "trt1" not in labels) else "UNDETERMINED", True))
+            add_cell("integrated logging simulator base", "INCOMPLETE" if ("tt1" not in labels or "trt1" not in labels) else "UNDETERMINED", True)
         rep["logging"][g["id"]] = cell
     # ---- tiny against base
     for g in groups:
@@ -630,28 +873,81 @@ def build_report(sdir):
         d = gpu_hidden(r["run_dir"], r["kind"]) if r.get("run_dir") and os.path.isdir(r["run_dir"]) else {"verdict": "UNDETERMINED", "notes": ["no run directory"]}
         rep["tt_run_failures"].append({"id": r["id"], "cell": name, "reason": r.get("reason"), "exit_code": r.get("exit_code"), "d_verdict": d["verdict"], "d_notes": d.get("notes", [])})
         cells = [c for c in cells if c[0] != name] + [(name, "FAIL", r.get("profile") == "base")]
-    # ---- exit condition
-    required_missing = [c for c in cells if c[2] and c[1] == "INCOMPLETE"]
+        cells_o = [c for c in cells_o if c[0] != name] + [(name, "FAIL", r.get("profile") == "base")]
+    # ---- exit condition, under REVISION 2 (the current criteria) and under REVISION 1 (the original ones)
     need_cells = []
     for inp in inputs:
         if "base" in profiles and "tt" in backends and "tensorrt" in backends:
             need_cells.append("replay %s base" % inp)
     if logging_profiles and "base" in logging_profiles and "tt" in backends and "tensorrt" in backends:
         need_cells.append("integrated logging simulator base")
-    have = {c[0]: c[1] for c in cells}
-    final_cells = []
-    for name in need_cells:
-        v = have.get(name)
-        final_cells.append((name, v if v else "INCOMPLETE"))
-    vs = [v for _, v in final_cells]
-    ec = "FAIL" if "FAIL" in vs else "INCOMPLETE" if ("INCOMPLETE" in vs or not vs) else "UNDETERMINED" if "UNDETERMINED" in vs else "PASS"
-    rep["exit_condition"] = {"verdict": ec, "cells": [{"cell": n, "verdict": v} for n, v in final_cells],
-                             "tiny_cells": [{"cell": c[0], "verdict": c[1]} for c in cells if not c[2]], "rule": "profile base, every planned input and the integrated run: a, b, c, d PASS; FAIL > INCOMPLETE > UNDETERMINED > PASS"}
+
+    def exit_of(cell_list):
+        have = {c[0]: c[1] for c in cell_list}
+        final_cells = []
+        for name in need_cells:
+            v = have.get(name)
+            final_cells.append((name, v if v else "INCOMPLETE"))
+        vs = [v for _, v in final_cells]
+        ec = "FAIL" if "FAIL" in vs else "INCOMPLETE" if ("INCOMPLETE" in vs or not vs) else "UNDETERMINED" if "UNDETERMINED" in vs else "PASS"
+        return {"verdict": ec, "cells": [{"cell": n, "verdict": v} for n, v in final_cells],
+                "tiny_cells": [{"cell": c[0], "verdict": c[1]} for c in cell_list if not c[2]],
+                "rule": "profile base, every planned input and the integrated run: a, b, c, d PASS; FAIL > INCOMPLETE > UNDETERMINED > PASS"}
+    rep["exit_condition"] = dict(exit_of(cells), revision=2, criteria="REVISION 2: the relaxed rate criteria a1', a3' (decided by the owner after the results were known)")
+    rep["exit_condition_original"] = dict(exit_of(cells_o), revision=1, criteria="REVISION 1: the original pre-registered criteria")
+    rep["rate_table"] = rate_table(rep)
+    for gid, cell in list(rep["replay"].items()) + list(rep["logging"].items()):
+        if cell.get("output_delay"):
+            rep["output_delay"][gid] = {"method": cell.get("output_delay_method"), **cell["output_delay"]}
     return rep
 
 
-def verdict_of_cell(cell):
-    vs = [cell["verdict"][k] for k in ("a", "b", "c", "d")]
+def vtxt(ok):
+    return "-" if ok is None else ("PASS" if ok else "FAIL")
+
+
+def rate_table(rep):
+    """Per cell and rate criterion: value, original limit / margin / verdict (REVISION 1), revised limit / margin / verdict (REVISION 2); and, ungated, the delay of TT behind TensorRT. margin = headroom to the
+    limit in the unit of the value (>= 0 inside the limit, < 0 beyond it)."""
+    rows = []
+    cells = [(gid, c, "replay") for gid, c in sorted(rep["replay"].items(), key=lambda kv: (kv[0].rsplit("_", 1)[-1] != "base", kv[0]))] + [(gid, c, "logging") for gid, c in sorted(rep["logging"].items())]
+    for gid, cell, kind in cells:
+        a = cell.get("a")
+        if not a or "original" not in a:
+            continue
+        o = a["original"]
+        gated = gid.endswith("_base")
+        name = gid + (" (integrated)" if kind == "logging" else "") + ("" if gated else " (tiny, not gated)")
+
+        def row(crit, value, lim_o, mar_o, v_o, lim_r, mar_r, v_r):
+            rows.append({"cell": name, "criterion": crit, "value": value, "original_limit": lim_o, "original_margin": mar_o, "original_verdict": v_o, "revised_limit": lim_r, "revised_margin": mar_r, "revised_verdict": v_r})
+        p99 = a.get("period_ms_p99")
+        row("a1 output period p99 [ms]", p99, "<= %g" % o["a1_limit_ms"], o["a1_margin_ms"], vtxt(o["a1_period_p99_ok"]), "<= %g" % a["a1_limit_ms"], a["a1_margin_ms"], vtxt(a["a1_period_p99_ok"]))
+        lc = a.get("log_counts") or {}
+        nfail = sum(lc.get(k, 0) for k in ("no_reply", "inference_failed", "to_down", "probation_failed"))
+        row("a2 client failures (log lines + ERROR diagnostics)", "%s + %s" % (nfail, a.get("diag_errors_tt")), "0", None, vtxt(a["a2_no_timeouts"]), "0 (unchanged)", None, vtxt(a["a2_no_timeouts"]))
+        info = a.get("a3_info")
+        v3 = "%s missing from the common start on" % o["frames_a_only_from_common_start"]
+        if info is not None and (info["missing_excused"] or info["missing_counted"]):
+            v3 += " (at output index %s)" % ",".join(str(i) for i in info["missing_excused"] + info["missing_counted"])
+        v3_r = "%s counted after the first %d outputs" % (len(info["missing_counted"]) if info is not None else ("0" if a.get("frames_a_only_from_common_start") == 0 else "?"), a.get("a3_excused_outputs", 0))
+        row("a3 TensorRT frames missing in TT", v3 + "; " + v3_r, "0 from the common start on", None, vtxt(o["a3_no_missing_frames"]), "0 after the first %d outputs" % a.get("a3_excused_outputs", 0), None, vtxt(a["a3_no_missing_frames"]))
+        row("a4 mean output rate TT [Hz] (TensorRT %s)" % fnum(a.get("rate_hz_trt"), 3), a.get("rate_hz_tt"), ">= 0.95 x TensorRT = %s" % fnum(a.get("a4_limit_hz"), 3), a.get("a4_margin_hz"), vtxt(a["a4_rate_ok"]),
+            ">= 0.95 x TensorRT (unchanged)", a.get("a4_margin_hz"), vtxt(a["a4_rate_ok"]))
+        if a.get("a5_logging_rate_ok") is not None:
+            row("a5 detection-list mean rate [Hz]", a.get("rate_hz_tt"), ">= %g" % a["a5_limit_hz"], a.get("a5_margin_hz"), vtxt(a["a5_logging_rate_ok"]), ">= %g (unchanged)" % a["a5_limit_hz"], a.get("a5_margin_hz"), vtxt(a["a5_logging_rate_ok"]))
+        d = cell.get("output_delay")
+        if d:
+            def pd(k):
+                x = d.get(k)
+                return "-" if not x else "%s / %s" % (fnum(x["p50"], 1), fnum(x["p95"], 1))
+            row("TT output delay behind TensorRT r1 [ms], p50 / p95, paired by stamp (NOT a criterion)", "all %d outputs %s; after the first %d %s; difference of the medians %s / %s" % (
+                d["n_common"], pd("paired_diff_all_ms"), d["skip"], pd("paired_diff_after_start_ms"), fnum(d.get("median_diff_all_ms"), 1), fnum(d.get("median_diff_after_start_ms"), 1)), "-", None, "not gated", "-", None, "not gated")
+    return rows
+
+
+def verdict_of_cell(cell, key="verdict"):
+    vs = [cell[key][k] for k in ("a", "b", "c", "d")]
     return "FAIL" if "FAIL" in vs else "UNDETERMINED" if "UNDETERMINED" in vs else "PASS"
 
 
@@ -672,16 +968,26 @@ def summarize_monitor(m):
 def crit_block(cell):
     L = []
     a, b, c = cell["a"], cell["b"], cell["c"]
-    L.append("- **(a) output rate: %s**" % a["verdict"])
+    o = a.get("original") or {}
+    L.append("- **(a) output rate: %s under the revised criteria (REVISION 2, decided after the results were known); %s under the original criteria (REVISION 1)**" % (a["verdict"], o.get("verdict", "-")))
     if "a1_period_p99_ok" in a:
-        L += ["  - a1 period p50/p95/p99/max ms %s, p99 <= %g: %s; gaps over 120 / 150 ms: %s / %s" % ("/".join(fnum(x, 1) for x in a["period_ms_p50_p95_p99_max"]), a["a1_limit_ms"], fnum(a["a1_period_p99_ok"]), a["gaps_over_120ms"], a["gaps_over_150ms"]),
+        L += ["  - a1' period p50/p95/p99/max ms %s; p99 <= %g (1.5 x the nominal %g ms): %s, margin %s ms; ORIGINAL a1 p99 <= %g: %s, margin %s ms; gaps over 120 / 150 ms: %s / %s" % (
+                "/".join(fnum(x, 1) for x in a["period_ms_p50_p95_p99_max"]), a["a1_limit_ms"], CRIT["a_nominal_input_period_ms"], fnum(a["a1_period_p99_ok"]), fnum(a["a1_margin_ms"], 1),
+                o.get("a1_limit_ms", 0), fnum(o.get("a1_period_p99_ok")), fnum(o.get("a1_margin_ms"), 1), a["gaps_over_120ms"], a["gaps_over_150ms"]),
               "  - a2 client timeouts / failures / transitions to Down / probation failures in the log, and ERROR /diagnostics messages (TT %s, TensorRT %s): %s -> %s" % (
                     fnum(a.get("diag_errors_tt")), fnum(a.get("diag_errors_trt")), a["log_counts"], fnum(a["a2_no_timeouts"])),
-              "  - a3 TensorRT frames missing in TT: %s in all, %s from the common start on (TT-only frames %s); TT starts %s frames after TensorRT (<= %d) -> %s" % (
-                a["frames_a_only"], a["frames_a_only_from_common_start"], a["frames_b_only"], fnum(a["start_skew_frames"], 1), CRIT["a_start_skew_frames_max"], fnum(a["a3_no_missing_frames"])),
-              "  - a4 mean rate TT %s Hz, TensorRT %s Hz -> %s" % (fnum(a["rate_hz_tt"], 3), fnum(a["rate_hz_trt"], 3), fnum(a["a4_rate_ok"]))]
+              "  - a3' TensorRT frames missing in TT: %s in all, %s from the common start on%s (TT-only frames %s); TT starts %s frames after TensorRT (<= %d) -> %s; ORIGINAL a3 (no frame may be missing from the common start on) -> %s%s" % (
+                a["frames_a_only"], a["frames_a_only_from_common_start"],
+                "" if not (a.get("a3_info") and a["a3_info"]["missing_total"]) else " (at output index %s; the first %d outputs are excused, %d counted)" % (",".join(str(i) for i in a["a3_info"]["missing_excused"] + a["a3_info"]["missing_counted"]), a["a3_excused_outputs"], len(a["a3_info"]["missing_counted"])),
+                a["frames_b_only"], fnum(a["start_skew_frames"], 1), CRIT["a_start_skew_frames_max"], fnum(a["a3_no_missing_frames"]), fnum(o.get("a3_no_missing_frames")), ("; NOTE: " + a["a3_note"]) if a.get("a3_note") else ""),
+              "  - a4 mean rate TT %s Hz, TensorRT %s Hz (limit %s, margin %s Hz) -> %s" % (fnum(a["rate_hz_tt"], 3), fnum(a["rate_hz_trt"], 3), fnum(a.get("a4_limit_hz"), 3), fnum(a.get("a4_margin_hz"), 3), fnum(a["a4_rate_ok"]))]
     if a.get("a5_logging_rate_ok") is not None:
-        L.append("  - a5 integrated run: detection-list mean rate %s Hz >= %g -> %s" % (fnum(a["rate_hz_tt"], 3), CRIT["a_logging_rate_hz_min"], fnum(a["a5_logging_rate_ok"])))
+        L.append("  - a5 integrated run: detection-list mean rate %s Hz >= %g (margin %s Hz) -> %s" % (fnum(a["rate_hz_tt"], 3), CRIT["a_logging_rate_hz_min"], fnum(a.get("a5_margin_hz"), 3), fnum(a["a5_logging_rate_ok"])))
+    d = cell.get("output_delay")
+    if d:
+        L.append("  - NOT A CRITERION: TT output delay behind TensorRT r1, paired by stamp over %d outputs: p50 %s ms, p95 %s ms, max %s ms; from output %d on: p50 %s, p95 %s; difference of the medians of the two delays %s ms (all), %s ms (from output %d on) [%s]" % (
+            d["n_common"], d["paired_diff_all_ms"]["p50"], d["paired_diff_all_ms"]["p95"], d["paired_diff_all_ms"]["max"], d["skip"],
+            fnum((d.get("paired_diff_after_start_ms") or {}).get("p50"), 1), fnum((d.get("paired_diff_after_start_ms") or {}).get("p95"), 1), fnum(d.get("median_diff_all_ms"), 1), fnum(d.get("median_diff_after_start_ms"), 1), d["skip"], cell.get("output_delay_method")))
     L.append("- **(b) format identity: %s**" % b["verdict"])
     if b.get("differences"):
         L += ["  - format differences: " + "; ".join(b["differences"][:5])]
@@ -706,23 +1012,37 @@ def crit_block(cell):
 
 def md_report(rep):
     L = ["# Phase 3: CenterPoint, TT versus TensorRT (session %s)" % rep["session"], "",
-         "Generated %s from the raw artifacts of the session directory (`manifest.json`, the run directories, `compare/<group>/compare.json`). The criteria below are PRE-REGISTERED "
-         "(chosen by us before any data existed, see the header of `phase3_report.py`); the verdicts apply them literally." % rep["generated_utc"], ""]
-    ec = rep["exit_condition"]
-    L += ["## Exit condition for the CenterPoint module: **%s**" % ec["verdict"], "", ec["rule"] + ("" if ec["cells"] else ". NO cell could be formed: the session has no base profile, or lacks one of the two backends (tensorrt and tt) in its settings"), "",
-          table(["cell", "verdict"], [[c["cell"], c["verdict"]] for c in ec["cells"]] + [["(tiny, not gated) " + c["cell"], c["verdict"]] for c in ec["tiny_cells"]]), ""]
+         "Generated %s from the raw artifacts of the session directory (`manifest.json`, the run directories, `compare/<group>/compare.json`). The criteria of REVISION 1 are PRE-REGISTERED "
+         "(chosen by us before any data existed, see the header of `phase3_report.py`); the rate criteria a1 and a3 were RELAXED in REVISION 2, AFTER THE RESULTS WERE KNOWN, by decision of the owner. "
+         "Both verdicts are printed; neither replaces the other." % rep["generated_utc"], "",
+         "> %s" % rep.get("revision_note", ""), ""]
+    ec, eco = rep["exit_condition"], rep.get("exit_condition_original") or rep["exit_condition"]
+    cc = rep.get("crit_check") or {}
+    L += ["## Exit condition for the CenterPoint module", "", "- **%s under the revised criteria (REVISION 2: a1' and a3', relaxed after the results were known)**" % ec["verdict"],
+          "- **%s under the original criteria (REVISION 1, pre-registered)**" % eco["verdict"], "",
+          ec["rule"] + ("" if ec["cells"] else ". NO cell could be formed: the session has no base profile, or lacks one of the two backends (tensorrt and tt) in its settings"), "",
+          table(["cell", "verdict, revised (REVISION 2)", "verdict, original (REVISION 1)"],
+                [[c["cell"], c["verdict"], o_["verdict"]] for c, o_ in zip(ec["cells"], eco["cells"])] + [["(tiny, not gated) " + c["cell"], c["verdict"], o_["verdict"]] for c, o_ in zip(ec["tiny_cells"], eco["tiny_cells"])]), "",
+          "CRIT block hashes (sha256 prefix of the dict body; REVISION 1 has no hash from before the data, it was computed retroactively): now %s, recorded %s: **%s**." % (
+              cc.get("sha256_16_now"), cc.get("sha256_16_recorded"), "unchanged" if cc.get("unchanged") else "CHANGED"), ""]
+    if rep.get("rate_table"):
+        L += ["## Rate criteria: original (REVISION 1) and revised (REVISION 2), per cell", "",
+              "margin = headroom to the limit in the unit of the value (>= 0 inside the limit, < 0 beyond it). a2, a4, a5 and b, c, d are the same in both. The delay rows are reported, not gated.", "",
+              table(["cell", "criterion", "value", "original limit", "original margin", "original verdict", "revised limit", "revised margin", "revised verdict"],
+                    [[r["cell"], r["criterion"], fnum(r["value"], 3) if isinstance(r["value"], float) else r["value"], r["original_limit"], fnum(r["original_margin"], 3), r["original_verdict"], r["revised_limit"], fnum(r["revised_margin"], 3), r["revised_verdict"]]
+                     for r in rep["rate_table"]]), ""]
     # verdict matrix
     rows = []
     for gid, cell in sorted(rep["replay"].items()):
         v = cell.get("verdict")
         if v:
-            rows.append([gid, v["a"], v["b"], v["c"], v["d"]])
+            rows.append([gid, v["a"], cell["verdict_original"]["a"], v["b"], v["c"], v["d"]])
         else:
-            rows.append([gid, "-", "-", "-", "-"])
+            rows.append([gid, "-", "-", "-", "-", "-"])
     for gid, cell in sorted(rep["logging"].items()):
         v = cell.get("verdict")
-        rows.append([gid + " (integrated)", *(v[k] for k in ("a", "b", "c", "d"))] if v else [gid + " (integrated)", "-", "-", "-", "-"])
-    L += ["## Criteria per input and profile", "", table(["group", "(a) rate", "(b) format", "(c) objects", "(d) GPU hidden"], rows), ""]
+        rows.append([gid + " (integrated)", v["a"], cell["verdict_original"]["a"], v["b"], v["c"], v["d"]] if v else [gid + " (integrated)", "-", "-", "-", "-", "-"])
+    L += ["## Criteria per input and profile", "", table(["group", "(a) rate, revised (REVISION 2)", "(a) rate, original (REVISION 1)", "(b) format", "(c) objects", "(d) GPU hidden"], rows), ""]
     if rep["not_run"]:
         L += ["### Planned runs without a result", "", table(["run", "state"], [[n["id"], n["state"]] for n in rep["not_run"]]), ""]
     if rep["bad_results"]:
@@ -739,7 +1059,7 @@ def md_report(rep):
     if rep.get("logging_restarts"):
         L += ["Integrated runs in which run_logging_p3.sh restarted its stack (infrastructure only): " + "; ".join("%s: %d attempts (%s)" % (x["id"], x["attempts"], " | ".join(x["retry_reasons"])) for x in rep["logging_restarts"]) + ".", ""]
     if rep["server_sessions"]:
-        L += ["### Chip windows (server sessions)", "", table(["profile", "mode", "start", "boot s", "held s", "stop rc", "stop reason"], [[s["profile"], s.get("mode"), fnum(s.get("start_utc")), fnum(s.get("boot_s"), 1), fnum(s.get("held_s"), 1),
+        L += ["### Chip measurement sessions (server sessions)", "", table(["profile", "mode", "start", "boot s", "held s", "stop rc", "stop reason"], [[s["profile"], s.get("mode"), fnum(s.get("start_utc")), fnum(s.get("boot_s"), 1), fnum(s.get("held_s"), 1),
                                                                                                                                       fnum(s.get("stop_rc")), fnum(s.get("stop_reason"))] for s in rep["server_sessions"]]), ""]
     if rep["actions"]:
         L += ["### Actions taken by the orchestrator on request", ""] + ["- " + a for a in rep["actions"]] + [""]
@@ -838,7 +1158,9 @@ def md_report(rep):
     L += ["## Not shown by these data", "",
           "- One machine, one window; repeats are 2 (TensorRT) and 1 (TT) per input: observations, not distributions. No confidence interval is claimed.",
           "- The TensorRT noise floor rests on ONE repeat pair per input and profile; the TT repeat (if present) is the TT backend's own determinism check.",
-          "- Accuracy against PandaSet labels is not measured (the PandaSet bags are inputs for the TT-versus-TensorRT comparison only).", ""]
+          "- Accuracy against PandaSet labels is not measured (the PandaSet bags are inputs for the TT-versus-TensorRT comparison only).",
+          "- The revised rate criteria (REVISION 2) were set after the results were known. a1' (period p99 <= 150 ms) would not catch a stall of up to 150 ms in every hundredth output, a mean rate that is kept while the output is "
+          "tens of milliseconds late (the delay rows above are reported, not gated), or a frame lost in the first two outputs; a3' excuses at most the first 2 outputs.", ""]
     return "\n".join(L) + "\n"
 
 
@@ -867,9 +1189,9 @@ def selftest():
         return out
     base_frames = make_frames(3)
 
-    def mkrun(label, jitter, sigma, seed, drop_below=None, period_ms=100.0, drop_frames=(), twist=False, extra_series=None, diag_errors=0, no_diag=False):
+    def mkrun(label, jitter, sigma, seed, drop_below=None, period_ms=100.0, drop_frames=(), twist=False, extra_series=None, diag_errors=0, no_diag=False, recv_shift_ms=0.0, late_from=None, compact_drops=False):
         r = random.Random(seed)
-        frames = []
+        frames, lats = [], []
         for i, (stamp, objs) in enumerate(base_frames):
             if i in drop_frames:
                 continue
@@ -884,8 +1206,13 @@ def selftest():
                 if twist:
                     p.has_twist, p.lin = True, (1.0, 0, 0)
                 o2.append(p)
-            frames.append(cd.Frame(stamp, int(1_800_000_000_000_000_000 + i * period_ms * 1e6 + r.uniform(-jitter, jitter) * 1e6), "base_link", o2))
+            extra = late_from[1] if (late_from and i >= late_from[0]) else 0.0      # every output from index late_from[0] on is late by late_from[1] ms: ONE long period before it
+            if compact_drops:       # a frame lost in a backlog leaves no gap: the later outputs come one period earlier for every dropped frame before them
+                extra -= period_ms * len([k for k in drop_frames if k < i])
+            frames.append(cd.Frame(stamp, int(1_800_000_000_000_000_000 + i * period_ms * 1e6 + r.uniform(-jitter, jitter) * 1e6 + (recv_shift_ms + extra) * 1e6), "base_link", o2))
+            lats.append(100.0 + recv_shift_ms + extra)
         run = cd._run(label, frames)
+        run.lat = lats
         if not no_diag:      # the node's /diagnostics status per cycle: OK, and diag_errors ERROR messages (a failed request sets ERROR)
             run.diag = [(0, "lidar_centerpoint: centerpoint_trt", "OK")] * len(frames) + [(2, "lidar_centerpoint: centerpoint_trt", "tt: no reply within 150 ms")] * diag_errors
         for k in ("processing_time_ms", "cyclic_time_ms", "pipeline_latency_ms"):
@@ -937,7 +1264,21 @@ def selftest():
                    "settings": {"backends": "tensorrt tt", "profiles": "base", "inputs": "in_a in_b", "tiny_inputs": "in_a", "logging_profiles": "base", "trt_repeats": 2, "tt_repeats": 1}}, open(os.path.join(sd, "manifest.json"), "w"))
         return sd, runs
 
-    def write_compares(sd, tt_kw=None, trt2_kw=None, no_noise=False):
+    def write_bag(bag_dir, run, fname):
+        """a synthetic rosbag2 sqlite3 storage with the detection lists (header stamp, receive time) and the debug/pipeline_latency_ms messages, enough for read_outputs()"""
+        os.makedirs(bag_dir, exist_ok=True)
+        con = sqlite3.connect(os.path.join(bag_dir, fname))
+        con.execute("create table topics(id integer primary key, name text, type text, serialization_format text, offered_qos_profiles text)")
+        con.execute("create table messages(id integer primary key, topic_id integer, timestamp integer, data blob)")
+        con.execute("insert into topics values (1, ?, 'autoware_perception_msgs/msg/DetectedObjects', 'cdr', '')", (cd.DEF_TOPIC,))
+        con.execute("insert into topics values (2, ?, 'autoware_internal_debug_msgs/msg/Float64Stamped', 'cdr', '')", (cd.DEF_TOPIC.rsplit("/", 1)[0] + "/lidar_centerpoint/debug/pipeline_latency_ms",))
+        for f, lat in zip(run.frames, run.lat):
+            con.execute("insert into messages(topic_id, timestamp, data) values (1, ?, ?)", (f.t_bag, b"\x00\x01\x00\x00" + struct.pack("<iI", f.stamp // 10**9, f.stamp % 10**9) + b"\x00" * 8))
+            con.execute("insert into messages(topic_id, timestamp, data) values (2, ?, ?)", (f.t_bag + 100_000, b"\x00\x01\x00\x00" + struct.pack("<iId", f.stamp // 10**9, f.stamp % 10**9, lat)))
+        con.commit()
+        con.close()
+
+    def write_compares(sd, tt_kw=None, trt2_kw=None, no_noise=False, bags=True):
         cfg = {"dists": cd.DEFAULT_DISTS, "ious": cd.DEFAULT_IOUS, "primary_dist": 0.5, "primary_iou": 0.5, "topic": cd.DEF_TOPIC}
         for gid in ("replay_in_a_base", "replay_in_b_base", "logging_base"):
             tt_kw_ = dict(jitter=3, sigma=0.03, seed=12, drop_below=0.38, extra_series={"tt/roundtrip_ms": 60.0, "tt/server_total_ms": 45.0, "tt/request_bytes": 3e6, "tt/num_points": 1.5e5})
@@ -949,6 +1290,11 @@ def selftest():
             pairs = [("tt1", "trt1"), ("tt1", "trt2")] + ([] if no_noise else [("trt2", "trt1")])
             cfg2 = dict(cfg, kinds=kinds)
             res, _ = cd.compare_runs(runs, pairs, cfg2)
+            if bags:
+                grp = {g_["id"]: g_ for g_ in plan_groups(json.load(open(os.path.join(sd, "manifest.json"))))}[gid]
+                for lab_, rec_ in grp["runs"]:
+                    if lab_ in runs:
+                        write_bag(run_bag_path(grp, rec_), runs[lab_], "bag_0.db3" if grp["kind"] == "logging" else "replay_bag_0.db3")
             os.makedirs(os.path.join(sd, "compare", gid))
             json.dump(res, open(os.path.join(sd, "compare", gid, "compare.json"), "w"))
     with tempfile.TemporaryDirectory() as root:
@@ -964,7 +1310,7 @@ def selftest():
         check("d: GPU hidden PASS with the host sampler (pid 4242 is not the container's)", a["d"]["verdict"] == "PASS", str(a["d"]["notes"]))
         check("logging cell is judged too (rate >= 9.5 Hz)", rep["logging"]["logging_base"]["verdict"]["a"] == "PASS", str(rep["logging"]["logging_base"].get("a")))
         md = md_report(rep)
-        check("markdown renders", "Exit condition" in md and "replay_in_a_base" in md and "Chip windows" in md)
+        check("markdown renders", "Exit condition" in md and "replay_in_a_base" in md and "Chip measurement sessions" in md)
         json.dump(rep, open(os.path.join(sd, "report.json"), "w"), default=str)
         if os.environ.get("P3_SELFTEST_KEEP"):      # keep the synthetic session and its report.md to look at (the numbers are synthetic)
             open(os.path.join(sd, "report.md"), "w").write(md)
@@ -988,6 +1334,80 @@ def selftest():
         write_compares(sd3c, tt_kw=dict(drop_frames=(0, 1, 2)))
         r3c = build_report(sd3c)
         check("a3 PASS: TT starts 3 frames after TensorRT, nothing missing from the common start on", r3c["replay"]["replay_in_a_base"]["a"]["a3_no_missing_frames"] is True)
+        # ---- REVISION 2 (relaxed after the results were known): a1' limit 150 ms (1.5 x the nominal 100 ms), the same in every cell; the original a1 (120 / 130 ms) is still evaluated
+        check("REVISION 2 constants: a1' limit 1.5 x 100 = 150 ms, 2 start-up outputs excused; REVISION 1 kept: 120 / 130 ms",
+              CRIT["a_period_p99_factor_of_nominal"] * CRIT["a_nominal_input_period_ms"] == 150.0 and CRIT["a_startup_outputs_excused"] == 2 and CRIT_R1["a_period_p99_ms"] == 120.0 and CRIT_R1["a_period_p99_ms_logging"] == 130.0
+              and CRIT["a_rate_fraction_of_trt"] == CRIT_R1["a_rate_fraction_of_trt"] and CRIT["a_logging_rate_hz_min"] == CRIT_R1["a_logging_rate_hz_min"] and CRIT["c_recall_min"] == CRIT_R1["c_recall_min"]
+              and CRIT["c_noise_margin"] == CRIT_R1["c_noise_margin"] and CRIT["deadline_rtt_p99_ms"] == CRIT_R1["deadline_rtt_p99_ms"] and CRIT["a_start_skew_frames_max"] == CRIT_R1["a_start_skew_frames_max"])
+        for extra, want_ok in ((51, False), (49, True)):
+            sdp, _ = build_session(root, "p99_%d" % extra)
+            write_compares(sdp, tt_kw=dict(jitter=0, late_from=(20, extra)))
+            rp_ = build_report(sdp)
+            ap_ = rp_["replay"]["replay_in_a_base"]["a"]
+            check("a1' %s: an output period p99 of %.0f ms (limit 150)" % ("PASS" if want_ok else "FAIL", 100 + extra), abs(ap_["period_ms_p99"] - (100 + extra)) < 0.1 and ap_["a1_period_p99_ok"] is want_ok and ap_["a1_limit_ms"] == 150.0
+                  and ap_["original"]["a1_period_p99_ok"] is False and ap_["original"]["a1_limit_ms"] == 120.0 and (ap_["a1_margin_ms"] < 0) == (not want_ok),
+                  "p99 %s margin %s" % (ap_["period_ms_p99"], ap_["a1_margin_ms"]))
+            check("a1' %s: the cell verdict follows (revised %s, original FAIL), both are printed" % (extra, "PASS" if want_ok else "FAIL"), ap_["verdict"] == ("PASS" if want_ok else "FAIL") and ap_["original"]["verdict"] == "FAIL"
+                  and rp_["exit_condition"]["verdict"] == ("PASS" if want_ok else "FAIL") and rp_["exit_condition_original"]["verdict"] == "FAIL")
+        sdp, _ = build_session(root, "p99_int")
+        write_compares(sdp, tt_kw=dict(jitter=0, late_from=(20, 40)))
+        al_ = build_report(sdp)["logging"]["logging_base"]["a"]
+        check("a1' in the integrated run: the same 150 ms limit (a period of 140 ms passes; the original integrated limit 130 ms fails it)", al_["a1_limit_ms"] == 150.0 and al_["a1_period_p99_ok"] is True and al_["original"]["a1_limit_ms"] == 130.0 and al_["original"]["a1_period_p99_ok"] is False)
+        # a4 is unchanged by REVISION 2 and must decide on its own: a TT output period of 110 ms (9.09 Hz, below 95 % of TensorRT's 10 Hz) has a p99 of 110 ms, inside both the original 120 ms and the revised 150 ms limit
+        sd4, _ = build_session(root, "a4_only")
+        write_compares(sd4, tt_kw=dict(period_ms=110.0, jitter=0))
+        r4 = build_report(sd4)
+        a4_ = r4["replay"]["replay_in_a_base"]["a"]
+        check("a4 alone fails the rate criteria (revised and original): period p99 110 ms is inside a1' and a1, the mean rate is below 95 % of TensorRT",
+              a4_["a1_period_p99_ok"] is True and a4_["original"]["a1_period_p99_ok"] is True and a4_["a4_rate_ok"] is False and a4_["verdict"] == "FAIL" and a4_["original"]["verdict"] == "FAIL"
+              and r4["exit_condition"]["verdict"] == "FAIL" and r4["exit_condition_original"]["verdict"] == "FAIL", json.dumps({k: a4_.get(k) for k in ("a1_period_p99_ok", "a4_rate_ok", "rate_hz_tt", "verdict")}))
+        # a3': counted only after the first 2 outputs
+        for idx, want_ok in ((1, True), (5, False), (2, False)):
+            sdm, _ = build_session(root, "a3p_%d" % idx)
+            write_compares(sdm, tt_kw=dict(drop_frames=(idx,), compact_drops=True))        # no gap in the output period: only a3' can decide
+            rm_ = build_report(sdm)
+            am_ = rm_["replay"]["replay_in_a_base"]["a"]
+            check("a3' %s: a TensorRT frame missing at output index %d" % ("PASS" if want_ok else "FAIL", idx), am_["a3_no_missing_frames"] is want_ok and am_["original"]["a3_no_missing_frames"] is False
+                  and am_["a3_info"] is not None and am_["a3_info"]["missing_total"] == 1 and am_["frames_a_only_from_common_start"] == 1 and (am_["a3_info"]["missing_excused"] if idx < 2 else am_["a3_info"]["missing_counted"]) == [idx],
+                  json.dumps(am_["a3_info"]))
+            check("a3' %d: verdict revised %s, original FAIL; exit condition revised %s, original FAIL" % (idx, "PASS" if want_ok else "FAIL", "PASS" if want_ok else "FAIL"),
+                  am_["verdict"] == ("PASS" if want_ok else "FAIL") and am_["original"]["verdict"] == "FAIL" and rm_["exit_condition"]["verdict"] == ("PASS" if want_ok else "FAIL") and rm_["exit_condition_original"]["verdict"] == "FAIL")
+        sdm, _ = build_session(root, "a3p_nobag_missing")
+        write_compares(sdm, tt_kw=dict(drop_frames=(1,), compact_drops=True), bags=False)
+        am_ = build_report(sdm)["replay"]["replay_in_a_base"]["a"]
+        check("a3' UNDETERMINED (not PASS): a frame is missing and the bags that say at which index cannot be read", am_["a3_no_missing_frames"] is None and am_["verdict"] == "UNDETERMINED" and am_["original"]["a3_no_missing_frames"] is False and bool(am_["a3_note"]))
+        sdm, _ = build_session(root, "a3p_nobag_none")
+        write_compares(sdm, bags=False)
+        am_ = build_report(sdm)["replay"]["replay_in_a_base"]["a"]
+        check("a3' PASS without bags when no frame is missing from the common start on", am_["a3_no_missing_frames"] is True and am_["verdict"] == "PASS")
+        check("stamp_set_missing: a frame missing at the very end counts, the first two outputs are excused, a TT run that starts late counts from its start",
+              stamp_set_missing(list(range(10)), [0, 2, 3, 4, 5, 6, 7, 8], 2) == {"from_common_start": 10, "missing_total": 2, "missing_excused": [1], "missing_counted": [9]}
+              and stamp_set_missing(list(range(10)), [3, 4, 5, 6, 7, 8, 9], 2)["missing_total"] == 0 and stamp_set_missing([], [1], 2) is None)
+        # the delay of TT behind TensorRT is REPORTED, never gated: a constant 80 ms later output keeps every verdict
+        sdl, _ = build_session(root, "delay80")
+        write_compares(sdl, tt_kw=dict(recv_shift_ms=80.0))
+        rl_ = build_report(sdl)
+        dr_, dl_ = rl_["output_delay"]["replay_in_a_base"], rl_["output_delay"]["logging_base"]
+        check("delay: TT 80 ms behind TensorRT is reported (replay: node pipeline latency, paired p50 80.0; integrated: receive time minus stamp, paired p50 within 80 +- 8) and is not a criterion: every verdict PASS",
+              dr_["paired_diff_all_ms"]["p50"] == 80.0 and dr_["paired_diff_all_ms"]["p95"] == 80.0 and abs(dl_["paired_diff_all_ms"]["p50"] - 80.0) < 8 and abs(dl_["median_diff_all_ms"] - 80.0) < 8
+              and rl_["exit_condition"]["verdict"] == "PASS" and rl_["exit_condition_original"]["verdict"] == "PASS", json.dumps(dr_)[:200])
+        check("rate table: one row per cell and criterion with value, original and revised limit / margin / verdict, and the ungated delay row", any(r["criterion"].startswith("a1") and r["original_limit"] == "<= 120" and r["revised_limit"] == "<= 150" for r in rl_["rate_table"])
+              and any("NOT a criterion" in r["criterion"] and r["revised_verdict"] == "not gated" for r in rl_["rate_table"]) and any(r["criterion"].startswith("a5") for r in rl_["rate_table"]))
+        mdl = md_report(rl_)
+        check("markdown prints both verdicts, the revision note and the post-hoc statement", "AFTER THE RESULTS WERE KNOWN" in mdl and "under the revised criteria" in mdl and "under the original criteria" in mdl and "Rate criteria: original (REVISION 1) and revised (REVISION 2)" in mdl
+              and OWNER_DECISION_KO in mdl and "NOT A CRITERION" in mdl)
+        check("read_outputs of a missing bag is None, not an exception", read_outputs(os.path.join(root, "nonexistent")) is None and delay_report(None, {1: 1.0}) is None)
+        # ---- the CRIT hashes (tamper check): the recorded values match the blocks of this file; changing one number changes the hash of exactly that block
+        src = open(os.path.abspath(__file__), encoding="utf-8").read()
+        cc = crit_check()
+        check("CRIT hashes: REVISION 1 %s and REVISION 2 %s are the recorded ones" % (CRIT_SHA16_RECORDED[1], CRIT_SHA16_RECORDED[2]), cc["unchanged"], json.dumps(cc["sha256_16_now"]))
+        h1, h2 = crit_block_hash(src, "CRIT_R1"), crit_block_hash(src, "CRIT")
+        t2 = src.replace('"a_period_p99_factor_of_nominal": 1.5,', '"a_period_p99_factor_of_nominal": 1.6,')
+        t1 = src.replace('"a_period_p99_ms": 120.0, "a_period_p99_ms_logging": 130.0,', '"a_period_p99_ms": 125.0, "a_period_p99_ms_logging": 130.0,')
+        t3 = src.replace("REVISIONS = 2\n", "REVISIONS = 3\n")
+        check("tamper check: one changed number of CRIT changes its hash and not REVISION 1's; one changed number of CRIT_R1 changes only REVISION 1's; a change outside the blocks changes neither",
+              crit_block_hash(t2, "CRIT") != h2 and crit_block_hash(t2, "CRIT_R1") == h1 and crit_block_hash(t1, "CRIT_R1") != h1 and crit_block_hash(t1, "CRIT") == h2 and crit_block_hash(t3, "CRIT") == h2 and crit_block_hash(t3, "CRIT_R1") == h1 and t1 != src and t2 != src and t3 != src)
+        check("--crit-hash exits 0 when the hashes are the recorded ones", main(["--crit-hash"]) == 0)
         # ---- (a2) timeout lines
         sd4, runs4 = build_session(root, "timeouts")
         write_compares(sd4)
@@ -1122,7 +1542,13 @@ def main(argv=None):
     ap.add_argument("--out-md")
     ap.add_argument("--out-json")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--crit-hash", action="store_true", help="print the sha256 prefixes of the CRIT blocks of this file (REVISION 1 and 2) and the recorded values")
     a = ap.parse_args(argv)
+    if a.crit_hash:
+        cc = crit_check()
+        for k in (1, 2):
+            print("REVISION %d CRIT body sha256 prefix: %s   recorded: %s   %s" % (k, cc["sha256_16_now"][k], cc["sha256_16_recorded"][k], "unchanged" if cc["sha256_16_now"][k] == cc["sha256_16_recorded"][k] else "CHANGED"))
+        return 0 if cc["unchanged"] else 3
     if a.selftest:
         return selftest()
     if not a.session_dir:
@@ -1147,7 +1573,7 @@ def main(argv=None):
     md = md_report(rep)
     with open(out_md, "w") as fh:
         fh.write(md)
-    print("wrote %s and %s; exit condition: %s" % (out_md, out_json, rep["exit_condition"]["verdict"]))
+    print("wrote %s and %s; exit condition: %s under the revised criteria (REVISION 2), %s under the original criteria (REVISION 1)" % (out_md, out_json, rep["exit_condition"]["verdict"], rep["exit_condition_original"]["verdict"]))
     return 0
 
 

@@ -13,7 +13,7 @@
 #      released). The profiles are served one after the other (one variant per server process): base, then tiny.
 #          replay_cp.sh <bag> --backend tt --profile P --param-ref <the TensorRT replay's out dir>        run_logging_p3.sh --backend tt --profile base
 #   3. report: compare_detections.py on every group of runs (replay_cp.sh --compare, a --no-gpu container), then phase3_report.py -> report.md and report.json with the
-#      PRE-REGISTERED criteria (written in phase3_report.py before any data existed).
+#      criteria of REVISION 1 (pre-registered, written before any data existed) and of REVISION 2 (rate criteria relaxed by the owner after the results, 2026-11-22); both verdicts are printed.
 #   Every TT run is GPU-hidden evidence: --no-gpu container, no /dev/nvidia*, CUDA_VISIBLE_DEVICES empty, provenance and host compute-app samples (replay_cp.sh).
 #
 # SUBCOMMANDS   preflight | replay | logging | chip-free pieces of both | report | all
