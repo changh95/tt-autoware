@@ -10,6 +10,7 @@ USAGE (plain python3, NOT "python3 -I": numpy, rosbags and Pillow live in the us
   scripts/autoware/pandaset_to_bag.py --seq 090 --out "$TTAW_HOME/data/bags/pandaset_090_d01" --track lidar --lidar-sensors 0,1   # variant dir: pandaset_090 stays the d=0 bag
   scripts/autoware/pandaset_to_bag.py --seq 019 --out "$TTAW_HOME/data/bags/pandaset_019_camera" --track camera   # BEVFormer-style, not consumed by a node yet
   scripts/autoware/pandaset_to_bag.py --seq 019 --out "$TTAW_HOME/data/bags/pandaset_019_yolox_front" --track yolox --cameras CAM_FRONT   # Phase 3b: YOLOX camera bag, 80 frames at 10 Hz
+  scripts/autoware/pandaset_to_bag.py --seq 019 --out "$TTAW_HOME/data/bags/pandaset_019_bevdet" --track bevdet   # Phase 3c: the six-camera input of autoware_tensorrt_bevdet, 16 key frames at 2 Hz
   scripts/autoware/pandaset_to_bag.py --selftest                                                          # no dataset needed for most checks
 Options (defaults are the recon's choices; every open question of data.md 6.5 is a parameter, none is decided silently)
   --seq 019|090        sequence under --root (default root $TTAW_DATA/pandaset)
@@ -17,9 +18,11 @@ Options (defaults are the recon's choices; every open question of data.md 6.5 is
                        --force replaces a previous output of THIS tool (a directory holding conversion_manifest.json), but only AFTER the
                        new bag is complete: the old one is parked as DIR.old, the new one is moved in, then DIR.old is deleted; on any failure
                        before that (dataset missing, sha256 mismatch, write error, SIGINT) the old bag is left exactly as it was
-  --track lidar|camera|both|yolox     lidar = point cloud + TF + ego state; camera = 6 cameras + camera_info + can_bus + TF; both = one bag with all;
+  --track lidar|camera|both|yolox|bevdet     lidar = point cloud + TF + ego state; camera = 6 cameras + camera_info + can_bus + TF; both = one bag with all;
                        yolox (Phase 3b) = ONLY images + camera_info of the chosen cameras on the stock Autoware camera topics (no TF, no can_bus, no lidar):
-                       the input of autoware_tensorrt_yolox, see "YOLOX camera bag" below
+                       the input of autoware_tensorrt_yolox, see "YOLOX camera bag" below;
+                       bevdet (Phase 3c) = the six cameras resized to 1600x900 with camera_info (K scaled) and the STATIC base_link -> camera TF, on the topics of the
+                       stock launch of autoware_tensorrt_bevdet: the input of that node, see "BEVDet camera bag" below
   --lidar-sensors 0|0,1         PandaSet sensor ids put into the cloud: 0 = Pandar64 spinning only (default; about 96k-107k points/frame, matches the
                                  p150 card's 2 x 106k), 0,1 adds the forward solid-state PandarGT (about 150k-171k/frame)
   --base-z-offset M    (default 0.0) the base_link origin sits M metres along the pose-frame z axis from the PandaSet pose origin. The pose
@@ -32,22 +35,27 @@ Options (defaults are the recon's choices; every open question of data.md 6.5 is
                        cloud overtakes the TF with the same stamp and 9 of 20 lookups fail (recon measurement)
   --cam-delay S        (default 0.05) the same for images / camera_info / can_bus: stored at lidar stamp + S
   --camera-first-frame K, --camera-step N   key frames K, K+N, ... (default 1 and 5: 16 frames at 2 Hz; K=1 because the camera stamp of frame 0
-                       is 50 ms BEFORE the first TF, which would make the first world->base_link lookup at the camera stamp fail)
+                       is 50 ms BEFORE the first TF, which would make the first world->base_link lookup at the camera stamp fail; K = 0 for --track yolox and
+                       --track bevdet: neither looks anything up at the image stamp, so frame 0 is kept: bevdet = frames 0, 5, ..., 75)
   --camera-rate HZ     (Phase 3b) the same as --camera-step 10/HZ (PandaSet is a 10 Hz dataset: HZ must be 10, 5, 2, 1, ...; 10 = every frame). Not with --camera-step.
                        The first key frame stays --camera-first-frame (default 1, except for --track yolox where it is 0: no TF is looked up, all 80 frames are kept)
   --cameras SLOTS      (Phase 3b) comma separated nuScenes slots to write (default all six), e.g. CAM_FRONT or CAM_FRONT,CAM_FRONT_LEFT. camera i of the list is camera<i>
-                       on the Autoware topics (--camera-topics autoware)
+                       on the Autoware topics (--camera-topics autoware). --track bevdet needs all six and takes no list
   --camera-topics nuscenes|autoware     nuscenes (default, unchanged) = /nuscenes/<SLOT>/{image,camera_info}; autoware = /sensing/camera/camera<i>/{image_rect_color,camera_info}
                        (default for --track yolox). frame_id stays the slot name (CAM_FRONT) in both
   --image-format raw|compressed|both    raw (default, unchanged) = sensor_msgs/Image <encoding>; compressed = sensor_msgs/CompressedImage format "bgr8; jpeg compressed bgr8"
                        carrying the ORIGINAL JPEG bytes of the dataset (no re-encoding, lossless; <image topic>/compressed: what autoware_image_transport_decompressor
                        turns into the raw topic); both = the two topics next to each other
   --camera-storage lidar|camera         storage time of the images: lidar stamp + --cam-delay (default, unchanged) or the camera's own stamp + --cam-delay (default for --track
-                       yolox: the replay cadence is then the camera's own cadence, independent of the lidar)
+                       yolox and bevdet: the replay cadence is then the camera's own cadence, independent of the lidar)
   --camera-info-lead-ms MS (default 1.0)  every camera_info is stored MS before its image, so a replay delivers it before the image (it used to share the image's
                        storage time and the order between the two was not defined: the camera_info of the DEFAULT camera track is therefore stored 1 ms earlier than
                        before Phase 3b, on purpose; the lidar track is untouched). 0 = the old behaviour exactly (same storage time, written after the image)
   --image-encoding bgr8|rgb8    (default bgr8; the BEVFormer node reads bgr8). Images are 1920x1080, full resolution, decoded from the JPEG with Pillow
+                       (--track bevdet: 1600x900, see below; bgr8 only)
+  --bevdet-lead-s S    (Phase 3c, --track bevdet only, default 10.0) the images start S seconds after the first message of the bag: the static TF and a camera_info of each
+                       camera every 0.5 s fill the lead-in, because the node subscribes to the images only AFTER it has all six camera_info and has built its model
+                       (messages sent earlier are lost for good). 0 = no lead-in (camera_info of the first key frame only, stored 1 ms before its image)
   --velocity-source diff|gps    twist.linear of /localization/kinematic_state and can_bus: central differences of the TF poses (default; agrees with
                        the TF by construction) or meta/gps.json (forward = yvel, left = -xvel, up = 0)
   --write-clock HZ     also write a /clock topic at HZ (default 0 = none; the contract: replay with `ros2 bag play --clock 100`; with a /clock
@@ -73,6 +81,17 @@ What is written (rosbag2 metadata version 8: version 9, the rosbags default, is 
                /sensing/camera/camera<i>/image_rect_color  sensor_msgs/msg/Image bgr8 1920x1080, header.stamp = the camera's own stamp, frame_id CAM_FRONT, offered reliable/volatile/10
                  (and, with --image-format compressed|both, .../image_rect_color/compressed CompressedImage), /sensing/camera/camera<i>/camera_info (before the first image),
                  NO /tf, NO /clock, NO can_bus: the node reads one image topic only. Replay on WALL time: `ros2 bag play BAG --delay 3 --disable-keyboard-controls` (no --clock)
+  BEVDet camera bag (--track bevdet, Phase 3c; docs/phase3/bevdet-bag.md has the contract table and the evidence from the node's source)
+               /nuscenes/CAM_{FRONT_LEFT,FRONT,FRONT_RIGHT,BACK_LEFT,BACK,BACK_RIGHT}/image  sensor_msgs/msg/Image bgr8 1600x900 (the node's src_size; resized from the
+                 1920x1080 JPEG with cv2.INTER_LINEAR, reproduced bit for bit in numpy, so the node's own resize is a no-op), header.stamp = the camera's own stamp, frame_id =
+                 the slot name, offered reliable/volatile/10, at 2 Hz by default (frames 0, 5, ..., 75 = 16 key frames; --camera-rate 5|10 gives 40|80, not recommended);
+               /nuscenes/CAM_*/camera_info  K, P = the dataset intrinsics x 1600/1920 (the node keeps CameraInfo.k raw and never rescales it: the intrinsics must belong to
+                 the 1600x900 image it is given), width 1600, height 900; one before the first image of each camera, repeated every 0.5 s in the lead-in and with every key
+                 frame (the node reads only the FIRST message per camera but retries its TF lookup on the next one, so a repeat costs nothing and rescues a lost one);
+               /tf_static  base_link -> CAM_* ONLY (transient_local; the per-camera median extrinsic of the camera track, optical frames: x right / y down / z forward);
+               NO /tf, NO /clock, NO can_bus, NO lidar: the node reads no ego pose, no dynamic TF and no clock (it looks the static TF up at Time(0)).
+               Replay on WALL time: `ros2 bag play BAG --delay 3 --disable-keyboard-controls` (no --clock) with the node already started; play the WHOLE bag, never --start-offset (it skips the
+               stored /tf_static and the node then never initialises).
   next to it   conversion_manifest.json (arguments, counts, statistics, input hashes) and ATTRIBUTION.txt (PandaSet terms, data.md 5.6)
 Check a result:  scripts/autoware/pandaset_bag_check.py host BAG   (decode and compare, host) and  ... ros BAG   (replay into a subscriber in the Autoware container); see its header.
 Replay (recon contract): ros2 bag play BAG --clock 100 --disable-keyboard-controls --rate 1.0 [--topics ...] and start recorders FIRST; a single pass
@@ -113,6 +132,8 @@ T_CAN_BUS = "/nuscenes/can_bus"
 CAMERAS = (("front_camera", "CAM_FRONT"), ("front_left_camera", "CAM_FRONT_LEFT"), ("front_right_camera", "CAM_FRONT_RIGHT"),
            ("left_camera", "CAM_BACK_LEFT"), ("right_camera", "CAM_BACK_RIGHT"), ("back_camera", "CAM_BACK"))
 IMG_W, IMG_H = 1920, 1080
+BEVDET_W, BEVDET_H = 1600, 900                    # data_config.src_size [900, 1600] of the node's bevdet_r50_4dlongterm_depth.yaml (the size cloneAndResize() resizes to)
+BEVDET_INFO_PERIOD = 0.5                          # s between the camera_info repeats of the lead-in
 CAM_SLOTS = tuple(slot for _cdir, slot in CAMERAS)
 JPEG_FORMAT = "bgr8; jpeg compressed bgr8"       # what image_transport's compressed plugin publishes for a bgr8 source; cv::imdecode returns BGR for any JPEG
 
@@ -347,6 +368,40 @@ def extrinsic_spread(Rs, ts_, Rm, tm):
     return float(dt.max()), float(max(ang)), float(np.sqrt(np.mean(dt ** 2)))
 
 
+def _linear_taps(n_src, n_dst):
+    """One axis of cv2.resize(..., INTER_LINEAR) for uint8: first source index and the two 11-bit coefficients of every destination index
+    (pixel-centre mapping (d + 0.5) * n_src / n_dst - 0.5 in float32, edge clamp, coefficients round(w * 2048) like saturate_cast<short>)."""
+    scale = n_src / n_dst
+    idx, a0, a1 = np.empty(n_dst, np.int64), np.empty(n_dst, np.int64), np.empty(n_dst, np.int64)
+    for d in range(n_dst):
+        fx = np.float32((d + 0.5) * scale - 0.5)
+        sx = int(np.floor(fx))
+        fx = np.float32(fx - np.float32(sx))
+        if sx < 0:
+            sx, fx = 0, np.float32(0)
+        if sx >= n_src - 1:
+            sx, fx = n_src - 1, np.float32(0)
+        idx[d] = sx
+        a0[d] = int(np.rint(np.float32(np.float32(1) - fx) * np.float32(2048)))
+        a1[d] = int(np.rint(fx * np.float32(2048)))
+    return idx, a0, a1
+
+
+def resize_linear_u8(img, w, h):
+    """img (H, W, C) uint8 -> (h, w, C) uint8, bit for bit what cv::resize(img, Size(w, h)) (the default INTER_LINEAR, the call of the BEVDet node's cloneAndResize)
+    returns in the node image's OpenCV 4.5.4 (the SIMD path: horizontal pass with 11-bit weights in int32, vertical pass ((a >> 4) * b >> 16 + ... + 2) >> 2).
+    Pillow cannot stand in: its BILINEAR filter is antialiased, cv2's is not. Verified against cv2 inside the Autoware image (docs/phase3/bevdet-bag.md): max difference 0."""
+    height, width = img.shape[:2]
+    xi, xa0, xa1 = _linear_taps(width, w)
+    yi, ya0, ya1 = _linear_taps(height, h)
+    x1, y1 = np.minimum(xi + 1, width - 1), np.minimum(yi + 1, height - 1)
+    src = img.astype(np.int64)
+    hz = src[:, xi, :] * xa0[None, :, None] + src[:, x1, :] * xa1[None, :, None]
+    t0, t1 = hz[yi], hz[y1]
+    out = (((t0 >> 4) * ya0[:, None, None]) >> 16) + (((t1 >> 4) * ya1[:, None, None]) >> 16)
+    return np.clip((out + 2) >> 2, 0, 255).astype(np.uint8)
+
+
 def kinematics(t, q_wb, R_wb, t_wb, gps_vel=None):
     """Body-frame twist and acceleration per frame from the base_link poses. t (N,), q_wb (N, 4), R_wb (N, 3, 3), t_wb (N, 3).
     Linear velocity: central differences of the position rotated into the body frame (or gps_vel = (N, 3) body-frame values). Angular velocity: the
@@ -494,6 +549,7 @@ class Opts:
     image_format: str = "raw"               # raw | compressed | both
     cam_storage: str = "lidar"              # lidar | camera: storage time of the images = that stamp + cam_delay
     cam_info_lead: float = 0.001            # seconds: camera_info is stored this long before its image
+    bevdet_lead: float = 10.0               # --track bevdet: seconds of static TF + camera_info only before the first image
 
 
 def write_bag(seq, out_dir, o, log=print):
@@ -545,8 +601,12 @@ def write_bag(seq, out_dir, o, log=print):
         return ts.serialize_cdr(msg, typ)
 
     lidar_t, N = seq.lidar_t, len(seq.lidar_t)
-    do_lidar, do_cam = o.track in ("lidar", "both"), o.track in ("camera", "both", "yolox")
-    do_tf = o.track != "yolox"                                          # the YOLOX camera bag carries images and camera_info only
+    do_lidar, do_cam = o.track in ("lidar", "both"), o.track in ("camera", "both", "yolox", "bevdet")
+    bevdet = o.track == "bevdet"
+    do_tf = o.track != "yolox"                                          # static transforms (the YOLOX camera bag carries images and camera_info only)
+    do_dyn = do_tf and not bevdet                                       # dynamic world -> base_link and can_bus (the BEVDet node reads neither)
+    img_w, img_h = (BEVDET_W, BEVDET_H) if bevdet else (IMG_W, IMG_H)   # size of the images (and of the intrinsics K) in the bag
+    k_scale = img_w / IMG_W                                             # 1.0 except for the BEVDet track: K is scaled with the image
     slot_dir = {slot: cdir for cdir, slot in CAMERAS}
     cams_sel = [(slot_dir[slot], slot) for slot in o.cam_slots]         # (PandaSet dir, slot) in the order that gives camera<i>
     want_raw, want_jpeg = o.image_format in ("raw", "both"), o.image_format in ("compressed", "both")
@@ -563,6 +623,8 @@ def write_bag(seq, out_dir, o, log=print):
     # static transforms ---------------------------------------------------------------------------------------------------------
     t0 = float(lidar_t[0])
     statics = [tfs(t0 - 0.001, "map", "world", (0, 0, 0), (1, 0, 0, 0)), tfs(t0 - 0.001, "base_link", "LIDAR_TOP", top_xyz, Q_ZM90)]
+    if bevdet:
+        statics = []                                                    # BEVDet: base_link -> CAM_* only (stamped with the bag's first storage time below)
     cam_extr, cam_report, kf = {}, {}, []
     if do_cam:
         kf = [f for f in range(o.cam_first, N, o.cam_step)]
@@ -576,7 +638,7 @@ def write_bag(seq, out_dir, o, log=print):
             Rm_n, tm_n = median_extrinsic(Rs_n, ts_n)
             sp, sp_n = extrinsic_spread(Rs, ts_, Rm, tm_), extrinsic_spread(Rs_n, ts_n, Rm_n, tm_n)
             cam_extr[slot] = (Rm, tm_)
-            statics.append(tfs(t0 - 0.001, "base_link", slot, tm_, mat_to_quat(Rm)))
+            statics.append(tfs(t0 - 0.001, "base_link", slot, tm_, mat_to_quat(Rm)))      # (the BEVDet track re-stamps these, see t_static_ns)
             ax = Rm[:, 2]                                                      # optical axis (z of the camera frame) in base_link
             cam_report[slot] = {"pandaset_dir": cdir, "translation_base_link_m": [round(float(v), 4) for v in tm_],
                                 "optical_axis_yaw_deg": round(math.degrees(math.atan2(ax[1], ax[0])), 2),
@@ -593,13 +655,13 @@ def write_bag(seq, out_dir, o, log=print):
             counts[topic] = 0
             return w.add_connection(topic, typ, typestore=ts, offered_qos_profiles=qos_)
 
-        c_tf = conn(T_TF, "tf2_msgs/msg/TFMessage", q_tf) if do_tf else None
+        c_tf = conn(T_TF, "tf2_msgs/msg/TFMessage", q_tf) if do_dyn else None
         c_ts = conn(T_TF_STATIC, "tf2_msgs/msg/TFMessage", q_static) if do_tf else None
         c_clock = conn(T_CLOCK, "rosgraph_msgs/msg/Clock", q_clock) if o.clock_hz > 0 else None
         c_pc = conn(T_CLOUD, "sensor_msgs/msg/PointCloud2", q_sensor) if do_lidar else None
         c_od = conn(T_ODOM, "nav_msgs/msg/Odometry", q_rel) if do_lidar else None
         c_ac = conn(T_ACCEL, "geometry_msgs/msg/AccelWithCovarianceStamped", q_rel) if do_lidar else None
-        c_can = conn(T_CAN_BUS, ks_type, q_rel) if do_cam and do_tf else None
+        c_can = conn(T_CAN_BUS, ks_type, q_rel) if do_cam and do_dyn else None
         c_img, c_jpg, c_info = {}, {}, {}
         if do_cam:
             for _cdir, slot in cams_sel:
@@ -614,16 +676,40 @@ def write_bag(seq, out_dir, o, log=print):
             w.write(c, ns, ser(msg, typ))
             counts[c.topic] += 1
 
-        if do_tf:
-            put(c_ts, stamp_ns(t0 - 0.001), TF(transforms=statics), "tf2_msgs/msg/TFMessage")
         zeros36 = np.zeros(36)
         cloud_delay_ns, cam_delay_ns = int(round(o.cloud_delay * 1e9)), int(round(o.cam_delay * 1e9))
         info_lead_ns = int(round(o.cam_info_lead * 1e9))
+        t_static_ns = stamp_ns(t0 - 0.001)
+
+        def storage_ns(c, f):
+            """Storage time of the images of camera c at frame f."""
+            return (stamp_ns(float(c["t"][f])) if o.cam_storage == "camera" else stamp_ns(float(lidar_t[f]))) + cam_delay_ns
+
+        def make_info(slot, tc, c):
+            """CameraInfo of the image of this camera at stamp tc: the dataset intrinsics, scaled with the image (k_scale 1.0 = untouched except for --track bevdet)."""
+            fx, fy, cx, cy = (c[k] * k_scale for k in ("fx", "fy", "cx", "cy"))
+            K = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
+            P = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
+            return CI(header=hdr(tc, slot), height=img_h, width=img_w, distortion_model="plumb_bob", d=np.zeros(5), k=np.array(K, float),
+                      r=np.eye(3).reshape(-1), p=np.array(P, float), binning_x=0, binning_y=0, roi=ROI(x_offset=0, y_offset=0, height=0, width=0, do_rectify=False))
+
+        if bevdet:
+            # the node needs the static TF and all six camera_info BEFORE it subscribes to the images, and builds its model in between: a lead-in of static TF + camera_info
+            first_img_ns = min(storage_ns(seq.cams[cdir], kf[0]) for cdir, _slot in cams_sel)
+            lead_ns = int(round(o.bevdet_lead * 1e9))
+            t_static_ns = first_img_ns - max(lead_ns, info_lead_ns) - 1_000_000
+            if lead_ns > 0:
+                for k in range(int(round(o.bevdet_lead / BEVDET_INFO_PERIOD))):
+                    for cdir, slot in cams_sel:
+                        c = seq.cams[cdir]
+                        put(c_info[slot], first_img_ns - lead_ns + int(round(k * BEVDET_INFO_PERIOD * 1e9)), make_info(slot, float(c["t"][kf[0]]), c), "sensor_msgs/msg/CameraInfo")
+        if do_tf:
+            put(c_ts, t_static_ns, TF(transforms=statics), "tf2_msgs/msg/TFMessage")
         fields = [PF(name=n_, offset=off, datatype=dt, count=1) for n_, off, dt in PC_FIELDS]
         for f in range(N):
             t = float(lidar_t[f])
             ns = stamp_ns(t)
-            if do_tf:
+            if do_dyn:
                 put(c_tf, ns, TF(transforms=[tfs(t, "world", "base_link", t_wb[f], q_wb[f])]), "tf2_msgs/msg/TFMessage")
             if do_lidar:
                 f64, d = seq.load_cloud(f)
@@ -645,7 +731,7 @@ def write_bag(seq, out_dir, o, log=print):
                 ac = Accel(linear=V3(x=float(a_b[f][0]), y=float(a_b[f][1]), z=float(a_b[f][2])), angular=V3(x=0.0, y=0.0, z=0.0))
                 put(c_ac, ns, AccelCS(header=hdr(t, "base_link"), accel=AccelC(accel=ac, covariance=zeros36)), "geometry_msgs/msg/AccelWithCovarianceStamped")
             if do_cam and f in kf:
-                if do_tf:
+                if do_dyn:
                     pose = Pose(position=Pt(x=float(t_wb[f][0]), y=float(t_wb[f][1]), z=float(t_wb[f][2])),
                                 orientation=Q4(x=float(q_wb[f][1]), y=float(q_wb[f][2]), z=float(q_wb[f][3]), w=float(q_wb[f][0])))
                     tw = Twist(linear=V3(x=float(v_b[f][0]), y=float(v_b[f][1]), z=float(v_b[f][2])), angular=V3(x=float(w_b[f][0]), y=float(w_b[f][1]), z=float(w_b[f][2])))
@@ -657,24 +743,21 @@ def write_bag(seq, out_dir, o, log=print):
                     c = seq.cams[cdir]
                     tc = float(c["t"][f])
                     ns_img = (stamp_ns(tc) if o.cam_storage == "camera" else ns) + cam_delay_ns
-                    K = [c["fx"], 0.0, c["cx"], 0.0, c["fy"], c["cy"], 0.0, 0.0, 1.0]
-                    P = [c["fx"], 0.0, c["cx"], 0.0, 0.0, c["fy"], c["cy"], 0.0, 0.0, 0.0, 1.0, 0.0]
-                    def put_info(_slot=slot, _tc=tc, _K=K, _P=P, _t=ns_img - info_lead_ns):
-                        put(c_info[_slot], _t,
-                            CI(header=hdr(_tc, _slot), height=IMG_H, width=IMG_W, distortion_model="plumb_bob", d=np.zeros(5), k=np.array(_K, float),
-                               r=np.eye(3).reshape(-1), p=np.array(_P, float), binning_x=0, binning_y=0,
-                               roi=ROI(x_offset=0, y_offset=0, height=0, width=0, do_rectify=False)),
-                            "sensor_msgs/msg/CameraInfo")
+
+                    def put_info(_slot=slot, _tc=tc, _c=c, _t=ns_img - info_lead_ns):
+                        put(c_info[_slot], _t, make_info(_slot, _tc, _c), "sensor_msgs/msg/CameraInfo")
                     # camera_info FIRST: stored info_lead before its image (and written before it), so a replay hands it to the subscriber first.
                     # With --camera-info-lead-ms 0 the order is the one before Phase 3b (image, then camera_info, same storage time): the messages are the ones the old tool wrote (topic, storage time, bytes, order).
                     if info_lead_ns > 0:
                         put_info()
                     if want_raw:
                         rgb = c["image"](f)
+                        if bevdet:
+                            rgb = resize_linear_u8(rgb, img_w, img_h)
                         img = rgb[:, :, ::-1] if o.image_encoding == "bgr8" else rgb
                         data = np.ascontiguousarray(img).reshape(-1)
                         put(c_img[slot], ns_img,
-                            Img(header=hdr(tc, slot), height=IMG_H, width=IMG_W, encoding=o.image_encoding, is_bigendian=0, step=IMG_W * 3, data=data),
+                            Img(header=hdr(tc, slot), height=img_h, width=img_w, encoding=o.image_encoding, is_bigendian=0, step=img_w * 3, data=data),
                             "sensor_msgs/msg/Image")
                     if want_jpeg:
                         put(c_jpg[slot], ns_img,
@@ -702,6 +785,15 @@ def write_bag(seq, out_dir, o, log=print):
         "frame0_q_wb_wxyz": [round(float(v), 6) for v in q_wb[0]], "frame0_t_wb": [round(float(v), 6) for v in t_wb[0]],
         "camera_key_frames": kf, "camera_extrinsics": cam_report,
         "attribution": ATTRIBUTION.strip(), "input_files_sha256_verified": len(seq.inputs)}
+    if bevdet:
+        manifest["options"]["bevdet_lead_s"] = o.bevdet_lead
+        manifest["bevdet"] = {
+            "image_size_wh": [img_w, img_h], "source_size_wh": [IMG_W, IMG_H], "intrinsics_scale": k_scale,
+            "resize": "cv2.resize INTER_LINEAR (reproduced bit for bit with numpy by resize_linear_u8; the node's cloneAndResize() is then a no-op)",
+            "camera_info_period_in_lead_in_s": BEVDET_INFO_PERIOD,
+            "camera_info_k_in_bag": {slot: [round(seq.cams[cdir][k] * k_scale, 6) for k in ("fx", "fy", "cx", "cy")] for cdir, slot in cams_sel},
+            "static_tf_storage_ns": t_static_ns, "first_image_storage_ns": first_img_ns,
+            "node_slot_order": ["CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_BACK_LEFT", "CAM_BACK", "CAM_BACK_RIGHT"]}
     if do_lidar:
         manifest["points_per_frame"] = {"min": int(min(n_pts)), "max": int(max(n_pts)), "mean": float(np.mean(n_pts)), "list": n_pts}
         manifest["cloud_stats"] = stats["cloud_stats"]
@@ -954,6 +1046,100 @@ def selftest_yolox_track(check, seq, t_cloud, t_tf):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def selftest_bevdet_track(check, seq):
+    """Phase 3c additions: resize_linear_u8 properties and --track bevdet on the synthetic sequence (topics, TF, camera_info lead-in, scaled intrinsics, 1600x900 images), the refusals."""
+    import contextlib
+    import io
+
+    import yaml
+    from rosbags.rosbag2 import Reader
+    from rosbags.typesys import Stores, get_typestore
+
+    # resize_linear_u8 = cv2.resize INTER_LINEAR (bit-exact against OpenCV 4.5.4 in the Autoware image, docs/phase3/bevdet-bag.md); here only its algebra
+    rng = np.random.default_rng(5)
+    a = rng.integers(0, 256, (12, 16, 3), dtype=np.uint8)
+    check(np.array_equal(resize_linear_u8(a, 16, 12), a), "resize_linear_u8 to the same size is the identity")
+    check(np.array_equal(resize_linear_u8(np.full((9, 12, 3), 77, np.uint8), 8, 6), np.full((6, 8, 3), 77, np.uint8)), "resize_linear_u8 keeps a constant image constant")
+    half = resize_linear_u8(a, 8, 6)
+    avg = ((a[0::2, 0::2].astype(int) + a[0::2, 1::2] + a[1::2, 0::2] + a[1::2, 1::2] + 2) // 4)
+    check(np.abs(half.astype(int) - avg).max() <= 1, "resize_linear_u8 to half size = the average of every 2x2 block (cv2 INTER_LINEAR is not antialiased: exact at 2x, up to the 11-bit rounding)")
+    ramp = np.tile(np.arange(60, dtype=np.uint8) * 4, (6, 1))[:, :, None].repeat(3, axis=2)
+    rr = resize_linear_u8(ramp, 50, 5)
+    check(rr.shape == (5, 50, 3) and bool(np.all(np.diff(rr[0, :, 0].astype(int)) >= 0)) and rr.dtype == np.uint8, "resize_linear_u8 of a horizontal ramp stays monotone, shape (h, w, 3), uint8")
+    ts = get_typestore(Stores.ROS2_HUMBLE)
+    n = len(seq.lidar_t)
+    tmp = Path(tempfile.mkdtemp(prefix="pandaset_to_bag_bevdet_"))
+    try:
+        out = tmp / "bevdet"
+        o = Opts(track="bevdet", cam_first=0, cam_step=5, cam_topics="nuscenes", cam_storage="camera", bevdet_lead=2.0)
+        man = write_bag(seq, out, o, log=lambda *_: None)
+        kf = list(range(0, n, 5))
+        meta = yaml.safe_load((out / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
+        got = {t["topic_metadata"]["name"]: t["message_count"] for t in meta["topics_with_message_count"]}
+        want = {T_TF_STATIC: 1}
+        for slot in CAM_SLOTS:
+            want[f"/nuscenes/{slot}/image"] = len(kf)
+            want[f"/nuscenes/{slot}/camera_info"] = len(kf) + 4
+        check(got == want, f"bevdet track: exactly 13 topics ({len(kf)} images, {len(kf)} + 4 lead-in camera_info per camera, one /tf_static), no /tf, no can_bus, no /clock, no LIDAR_TOP")
+        check(man["camera_key_frames"] == kf and man["bevdet"]["image_size_wh"] == [BEVDET_W, BEVDET_H] and "bevdet" not in man["options"], "bevdet track: key frames 0, 5, ... and the manifest's bevdet block")
+        rows, order = {}, []
+        with Reader(out) as rd:
+            for c, t_ns, raw in rd.messages():
+                m = ts.deserialize_cdr(raw, c.msgtype)
+                rows.setdefault(c.topic, []).append((t_ns, m))
+                order.append((t_ns, c.topic))
+        check(min(order)[1] == T_TF_STATIC, "bevdet track: the first message of the bag is /tf_static")
+        tfs_ = rows[T_TF_STATIC][0][1].transforms
+        check(sorted(t.child_frame_id for t in tfs_) == sorted(CAM_SLOTS) and all(t.header.frame_id == "base_link" for t in tfs_), "bevdet track: /tf_static holds base_link -> CAM_* for the six slots and nothing else")
+        r_bc = {slot: seq.cams[cdir]["_truth"] for cdir, slot in CAMERAS}
+        ok_tf = True
+        for t in tfs_:
+            Rg = quat_to_mat(np.array([t.transform.rotation.w, t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z]))
+            tg = np.array([t.transform.translation.x, t.transform.translation.y, t.transform.translation.z])
+            ok_tf = ok_tf and np.allclose(Rg, r_bc[t.child_frame_id][0], atol=1e-6) and np.allclose(tg, r_bc[t.child_frame_id][1], atol=1e-6)
+        check(ok_tf, "bevdet track: the static camera extrinsics are the known synthetic T_base_cam (the same recipe as the camera track)")
+        info, img = rows["/nuscenes/CAM_FRONT/camera_info"], rows["/nuscenes/CAM_FRONT/image"]
+        k = info[0][1]
+        check(k.width == BEVDET_W and k.height == BEVDET_H and np.isclose(k.k[0], 1970.0 * BEVDET_W / IMG_W) and np.isclose(k.k[2], 970.0 * BEVDET_W / IMG_W)
+              and np.isclose(k.k[5], 483.3 * BEVDET_W / IMG_W) and np.isclose(k.p[0], k.k[0]) and k.k[8] == 1.0, "bevdet track: camera_info 1600x900 with K, P scaled by 1600/1920")
+        check(len(img) == len(kf) and img[1][1].width == BEVDET_W and img[1][1].height == BEVDET_H and img[1][1].step == BEVDET_W * 3 and img[1][1].encoding == "bgr8"
+              and bytes(img[1][1].data[:3]) == bytes([5, 5, 5]) and len(img[1][1].data) == BEVDET_W * BEVDET_H * 3, "bevdet track: raw image bgr8 1600x900 step 4800 (the resized constant frame 5 of the synthetic camera 0)")
+        pre = info[:4]
+        check(np.allclose(np.diff([t for t, _m in pre]) / 1e9, 0.5) and abs((img[0][0] - pre[0][0]) / 1e9 - 2.0) < 1e-9 and info[4][0] == img[0][0] - 1_000_000
+              and all(m.header.stamp == img[0][1].header.stamp for _t, m in pre), "bevdet track: lead-in camera_info every 0.5 s starting 2 s before the first image, then one 1 ms before each image")
+        check(rows[T_TF_STATIC][0][0] < pre[0][0] and all(img[i][0] == stamp_ns(seq.cams["front_camera"]["t"][f]) + 50_000_000 for i, f in enumerate(kf)),
+              "bevdet track: /tf_static stored before every camera_info; image storage time = camera stamp + 50 ms")
+        # lead-in 0: no repeats, static TF before the first camera_info
+        out2 = tmp / "bevdet0"
+        write_bag(seq, out2, Opts(track="bevdet", cam_first=0, cam_step=5, cam_topics="nuscenes", cam_storage="camera", bevdet_lead=0.0), log=lambda *_: None)
+        rows2 = {}
+        with Reader(out2) as rd:
+            for c, t_ns, _raw in rd.messages():
+                rows2.setdefault(c.topic, []).append(t_ns)
+        check(len(rows2["/nuscenes/CAM_BACK/camera_info"]) == len(kf) and rows2[T_TF_STATIC][0] < min(rows2["/nuscenes/CAM_BACK/camera_info"]), "bevdet track with --bevdet-lead-s 0: one camera_info per image, /tf_static first")
+
+        def run(argv):
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(argv)
+            except SystemExit as e:
+                return e.code
+            except BaseException as e:                                  # noqa: BLE001
+                return type(e).__name__
+            return rc
+
+        base = ["--seq", "019", "--root", str(tmp / "nodata"), "--out", str(tmp / "r" / "bag"), "--track", "bevdet"]
+        check(run(base + ["--cameras", "CAM_FRONT"]) == 2, "--track bevdet --cameras is refused (the node needs all six)")
+        check(run(base + ["--image-format", "both"]) == 2 and run(base + ["--image-format", "compressed"]) == 2, "--track bevdet with CompressedImage is refused (raw 1600x900 only)")
+        check(run(base + ["--camera-topics", "autoware"]) == 2, "--track bevdet --camera-topics autoware is refused (the node's own /nuscenes topics)")
+        check(run(base + ["--image-encoding", "rgb8"]) == 2 and run(base + ["--bevdet-lead-s", "-1"]) == 2, "--track bevdet with rgb8 or a negative lead-in is refused")
+        check(run(["--seq", "019", "--root", str(tmp / "nodata"), "--out", str(tmp / "r" / "bag"), "--track", "camera", "--bevdet-lead-s", "3"]) == 2, "--bevdet-lead-s on another track is refused")
+        check(not (tmp / "r").exists(), "the refusals wrote nothing")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def selftest():
     ok = {"n": 0}
 
@@ -1101,6 +1287,8 @@ def selftest():
         shutil.rmtree(tmp, ignore_errors=True)
     # 7a. Phase 3b: the YOLOX camera track (images + camera_info on the stock Autoware topics, 10 Hz, CompressedImage, camera_info first)
     selftest_yolox_track(check, seq, T_CLOUD, T_TF)
+    # 7a'. Phase 3c: the BEVDet camera track (six cameras at 1600x900, static camera TF only, camera_info lead-in)
+    selftest_bevdet_track(check, seq)
     # 7b. --force must never destroy the previous output before the new bag is complete (review blocker); CLI guards
     selftest_force_safety(check)
     # 8. the real data, when present: the recon's unit-test value (seq 019 frame 0)
@@ -1150,7 +1338,7 @@ def main(argv=None):
     ap.add_argument("--seq", choices=("019", "090"))
     ap.add_argument("--out", type=Path)
     ap.add_argument("--root", type=Path, default=None, help="PandaSet subset (default $TTAW_DATA/pandaset)")
-    ap.add_argument("--track", choices=("lidar", "camera", "both", "yolox"), default="lidar")
+    ap.add_argument("--track", choices=("lidar", "camera", "both", "yolox", "bevdet"), default="lidar")
     ap.add_argument("--lidar-sensors", default="0", help="0 or 0,1")
     ap.add_argument("--base-z-offset", type=float, default=0.0)
     ap.add_argument("--lidar-top-xyz", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"))
@@ -1164,6 +1352,7 @@ def main(argv=None):
     ap.add_argument("--image-format", choices=("raw", "compressed", "both"), default="raw", help="raw Image, CompressedImage (the original JPEG bytes) or both")
     ap.add_argument("--camera-storage", choices=("lidar", "camera"), default=None, help="storage time of the images: lidar stamp or the camera's own stamp (+ --cam-delay); camera for --track yolox")
     ap.add_argument("--camera-info-lead-ms", type=float, default=1.0, help="camera_info is stored this many ms before its image (default 1.0: the camera_info of the default camera track is stored 1 ms earlier than before Phase 3b; 0 = the old storage time AND the old order, image then camera_info, so the messages are the ones the tool wrote before Phase 3b: topic, storage time, bytes, order)")
+    ap.add_argument("--bevdet-lead-s", type=float, default=10.0, help="--track bevdet: seconds of static TF + camera_info (every 0.5 s) before the first image (default 10; 0 = none)")
     ap.add_argument("--image-encoding", choices=("bgr8", "rgb8"), default="bgr8")
     ap.add_argument("--velocity-source", choices=("diff", "gps"), default="diff")
     ap.add_argument("--write-clock", type=float, default=0.0, metavar="HZ")
@@ -1183,6 +1372,7 @@ def main(argv=None):
     if not set(sensors) <= {0, 1}:
         ap.error("--lidar-sensors: only the PandaSet sensor ids 0 and 1 exist")
     yolox = a.track == "yolox"
+    bevdet = a.track == "bevdet"
     if a.camera_rate is not None and a.camera_step is not None:
         ap.error("--camera-rate and --camera-step say the same thing: give one")
     if a.camera_rate is not None:
@@ -1191,9 +1381,22 @@ def main(argv=None):
         cam_step = int(round(10.0 / a.camera_rate))
     else:
         cam_step = 5 if a.camera_step is None else a.camera_step
-    cam_first = a.camera_first_frame if a.camera_first_frame is not None else (0 if yolox else 1)
+    cam_first = a.camera_first_frame if a.camera_first_frame is not None else (0 if yolox or bevdet else 1)
     cam_topics = a.camera_topics or ("autoware" if yolox else "nuscenes")
-    cam_storage = a.camera_storage or ("camera" if yolox else "lidar")
+    cam_storage = a.camera_storage or ("camera" if yolox or bevdet else "lidar")
+    if bevdet:
+        if a.cameras is not None:
+            ap.error("--track bevdet takes all six cameras (the node needs every one of them): no --cameras")
+        if a.image_format != "raw":
+            ap.error("--track bevdet writes raw sensor_msgs/Image only (the node subscribes to Image, and the dataset JPEG is 1920x1080, not the 1600x900 the intrinsics belong to)")
+        if cam_topics != "nuscenes":
+            ap.error("--track bevdet uses the node's own topics (/nuscenes/<SLOT>/image, /nuscenes/<SLOT>/camera_info): no --camera-topics autoware")
+        if a.image_encoding != "bgr8":
+            ap.error("--track bevdet writes bgr8 (the node converts with toCvShare(msg, \"bgr8\"))")
+        if a.bevdet_lead_s < 0:
+            ap.error("--bevdet-lead-s must be >= 0")
+    elif a.bevdet_lead_s != 10.0:
+        ap.error("--bevdet-lead-s needs --track bevdet")
     if a.cameras is None:
         cam_slots = ("CAM_FRONT",) if yolox else CAM_SLOTS
     else:
@@ -1203,7 +1406,7 @@ def main(argv=None):
     if cam_step < 1 or cam_first < 0 or a.cam_delay < 0 or a.cloud_delay < 0 or a.write_clock < 0 or a.camera_info_lead_ms < 0:
         ap.error("--camera-step must be >= 1, --camera-first-frame >= 0, the delays / the info lead / the clock rate >= 0")
     if a.track in ("lidar",) and (a.cameras is not None or a.camera_rate is not None or a.image_format != "raw"):
-        ap.error("--cameras, --camera-rate and --image-format need a camera track (--track camera|both|yolox)")
+        ap.error("--cameras, --camera-rate and --image-format need a camera track (--track camera|both|yolox|bevdet)")
     root = (a.root or default_root()).resolve()
     if Path.cwd().resolve() == root or root in Path.cwd().resolve().parents:
         die(f"cwd {Path.cwd()} is inside the dataset tree {root}: start the converter from outside it (data.md 5.5)")
@@ -1229,14 +1432,15 @@ def main(argv=None):
             die(f"{stage} exists and does not look like an earlier partial output of this tool; remove it yourself")
     o = Opts(track=a.track, sensors=sensors, base_z=a.base_z_offset, lidar_top_xyz=a.lidar_top_xyz, cloud_delay=a.cloud_delay, cam_delay=a.cam_delay,
              cam_first=cam_first, cam_step=cam_step, image_encoding=a.image_encoding, velocity=a.velocity_source, clock_hz=a.write_clock,
-             cam_slots=cam_slots, cam_topics=cam_topics, image_format=a.image_format, cam_storage=cam_storage, cam_info_lead=a.camera_info_lead_ms / 1000.0)
-    seq = load_sequence(root, a.seq, a.track in ("camera", "both", "yolox"), a.max_frames)
+             cam_slots=cam_slots, cam_topics=cam_topics, image_format=a.image_format, cam_storage=cam_storage, cam_info_lead=a.camera_info_lead_ms / 1000.0,
+             bevdet_lead=a.bevdet_lead_s)
+    seq = load_sequence(root, a.seq, a.track in ("camera", "both", "yolox", "bevdet"), a.max_frames)
     if not a.no_verify_inputs:
         inputs = list(seq.inputs)
-        if a.track in ("camera", "both", "yolox"):
+        if a.track in ("camera", "both", "yolox", "bevdet"):
             kf = list(range(o.cam_first, len(seq.lidar_t), o.cam_step))
             inputs += camera_inputs_for_frames(a.seq, kf, cam_slots)
-        if a.track in ("camera", "yolox"):
+        if a.track in ("camera", "yolox", "bevdet"):
             inputs = [p for p in inputs if "/lidar/" not in p or p.endswith(("poses.json", "timestamps.json"))]
         sums = a.sums or (root.parent / "pandaset.provenance" / "SHA256SUMS")
         if not Path(sums).is_file():
