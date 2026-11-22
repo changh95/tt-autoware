@@ -34,8 +34,8 @@
 #   TT_CLI_VERSION       PyPI "tenstorrent" version (1.2.2)
 #   TTAW_PY              Python for both venvs (3.12; uv fetches it if absent)
 #   TTAW_MODEL_REVISIONS space-separated repo@sha pins; a model listed here is pulled at that HF revision
-#                        (default: the two verified revisions, changh95/diffusion-planner-p150@356a2f08dba8ad0dce820ddcb7057e0fda1c6d7b
-#                        and changh95/centerpoint-p150@5995f578411912bc0da0acef95875101d3f0b7f6; set it to "" to follow
+#                        (default: the verified revisions, changh95/diffusion-planner-p150@356a2f08dba8ad0dce820ddcb7057e0fda1c6d7b
+#                        changh95/centerpoint-p150@5995f578411912bc0da0acef95875101d3f0b7f6 and changh95/bevdet-p150@f9463c446e1544a81887156e2df784561d34e84e; set it to "" to follow
 #                        the Hub main instead. The verify step prints the revision that was actually pulled and warns
 #                        when it is not the pin. A package already pulled at its pin and verified is NOT pulled again.)
 #
@@ -62,7 +62,7 @@ TTM_REPO_URL="${TTM_REPO_URL:-https://github.com/tenstorrent/tt-model-manager}"
 TT_CLI_VERSION="${TT_CLI_VERSION:-1.2.2}"
 TTAW_PY="${TTAW_PY:-3.12}"
 # `-` not `:-`: an explicitly empty TTAW_MODEL_REVISIONS means "no pins" (Hub main)
-TTAW_MODEL_REVISIONS="${TTAW_MODEL_REVISIONS-changh95/diffusion-planner-p150@356a2f08dba8ad0dce820ddcb7057e0fda1c6d7b changh95/centerpoint-p150@5995f578411912bc0da0acef95875101d3f0b7f6}"
+TTAW_MODEL_REVISIONS="${TTAW_MODEL_REVISIONS-changh95/diffusion-planner-p150@356a2f08dba8ad0dce820ddcb7057e0fda1c6d7b changh95/centerpoint-p150@5995f578411912bc0da0acef95875101d3f0b7f6 changh95/bevdet-p150@f9463c446e1544a81887156e2df784561d34e84e}"
 
 SRC_DIR="$TTAW_HOME/src/tt-model-manager"
 VENV_TTM="$TTAW_HOME/venv/tt-model"

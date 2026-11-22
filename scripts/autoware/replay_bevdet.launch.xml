@@ -1,0 +1,16 @@
+<launch>
+  <!-- replay_bevdet.launch.xml - the standalone BEVDet node of the Phase 3c replay (started by replay_bevdet_inside.sh): the STOCK launch file of
+       autoware_tensorrt_bevdet (tensorrt_bevdet.launch.xml: node name tensorrt_bevdet, inputs /nuscenes/<CAM>/image and /nuscenes/<CAM>/camera_info, output /bboxes,
+       model_config = the package's bevdet_r50_4dlongterm_depth.yaml, data_path = $(env HOME)/autoware_data/ml_models, model_name bevdet_one_lt_d) with the parameter
+       file named in one place, and NO use_sim_time (the replay runs on wall time).
+       USAGE (inside the Autoware container):
+         ros2 launch /ttaw_scripts/replay_bevdet.launch.xml bevdet_param_path:=/ttaw_out/bevdet_param.yaml
+       Parameter file: the stock config/bevdet.param.yaml with `precision` and `post_process_params.score_threshold` set by replay_bevdet_inside.sh (the file keeps the
+       $(var model_path)/$(var model_name) substitutions: the stock launch passes `allow_substs`). HOOK FOR backend:=tt: the parameter file made by
+       make_tt_bevdet_param.py (backend: tt and the tt.* keys, docs/phase3/bevdet-design.md 7.1) goes through the same argument, replay_bevdet.sh option param-file FILE.
+       The stock launch has no argument for engine_path other than model_path/model_name: the engine is model_path/model_name.engine_PRECISION.engine, next to the ONNX. -->
+  <arg name="bevdet_param_path" default="/ttaw_out/bevdet_param.yaml" description="bevdet.param.yaml, stock-derived or the TT variant (written or passed through by replay_bevdet_inside.sh)"/>
+  <include file="$(find-pkg-share autoware_tensorrt_bevdet)/launch/tensorrt_bevdet.launch.xml">
+    <arg name="param_file" value="$(var bevdet_param_path)"/>
+  </include>
+</launch>

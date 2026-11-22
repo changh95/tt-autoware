@@ -40,6 +40,21 @@ WHAT IS COMPARED (per pair of runs, on the paired frames)
     the stamp span, and the node's own timing topics (median / p95 / p99 / max, first sample separately).
     Output: markdown on stdout (and --md), JSON with --json, per-frame and per-matched-object CSV per pair with --csv DIR.
 
+PROFILES (Phase 3c, BEVDet; the default profile `centerpoint` is the tool exactly as before: same numbers, same JSON keys, same markdown)
+    --profile bevdet   the camera 3D detector autoware_tensorrt_bevdet (docs/phase3/bevdet-design.md 8.2, docs/phase3/bevdet-reference.md):
+        score bands all / lt0.2 / ge0.2 (the criterion band: the BEVDet card's rule counts a reference box with score >= 0.2 as recalled when a same-class box of the other run
+        lies within the radius WHATEVER its score above the decode threshold 0.1, so the runs are made with the node threshold 0.1 and the 0.2 band is applied here) / 0.2-0.5 / ge0.5 / ge0.9;
+        radius 0.5 m primary, 0.25 / 1.0 / 2.0 m reported (the 0.5 to 1.0 m difference is the NMS-winner-moves-to-the-neighbouring-BEV-cell rate); default topic /bboxes, no debug timing topics;
+        extra blocks in every comparison: `strict` (both lists cut at 0.2 before matching), `card_rule` (two independent greedy matchings of the card: recall of A >= 0.2 into all of B,
+        precision of B >= 0.2 into all of A, max / p95 score error of the recalled pairs), `bevdet_velocity` (velocity VECTOR error: the node publishes twist.linear.x = |v| and
+        twist.angular.z = 2 (atan2(vy, vx) - yaw), so theta = angular.z / 2 + yaw and (vx, vy) = |v| (cos theta, sin theta)), and `per_frame` (one row per output index and the first-8-versus-later
+        summary: the 8-slot history fills over the first 8 outputs).
+    --per-frame / --velocity-vector / --strict / --card-rule   switch those blocks on for any profile (default profile: off, so its output does not change)
+    --frame0-ns NS --frame-step K --expect-frames N   frame index = round((stamp - frame0) / A's median period), default frame0 = the first stamp of either run; K labels the key frame (BEVDet: 5 = every
+        5th frame of the 10 Hz sequence); N = the outputs expected (BEVDet: 15 of 16 key frames): the comparison is complete only when all N are paired
+    --run LABEL=DIR   DIR is a rosbag2 directory, or a RUN-FILE directory (detections_run.json, written by write_run_file(): ref_bevdet_cpu.py, the fp32 CPU reference), or a directory with the
+        probe recorder's bboxes.jsonl (bevdet_recorder.py; the object fields are read at full precision, the format-identity fields it does not record are filled with the node's own values)
+
 Exit codes: 0 done, 2 usage or unreadable bag. Percentile = sorted value at index round(q * (n - 1)) (the convention of compare_trajectories.py).
 """
 import argparse
@@ -59,12 +74,33 @@ LABELS = {0: "UNKNOWN", 1: "CAR", 2: "TRUCK", 3: "BUS", 4: "TRAILER", 5: "MOTORC
           10: "OVER_DRIVABLE", 11: "UNDER_DRIVABLE"}
 BANDS = (("all", 0.0, math.inf), ("lt0.5", 0.0, 0.5), ("ge0.5", 0.5, math.inf), ("0.5-0.7", 0.5, 0.7), ("0.7-0.9", 0.7, 0.9), ("ge0.9", 0.9, math.inf))
 CRIT_BAND = "ge0.5"
+CRIT_LO = 0.5                         # the lower score edge of CRIT_BAND
+MD_BANDS = ("all", "ge0.5", "lt0.5", "0.5-0.7", "0.7-0.9", "ge0.9")       # the order of the bands in the markdown tables
+DIAG_FILTER = "centerpoint"           # /diagnostics statuses of the node are the ones whose name contains this ("" = none are read)
+MD_TITLE = "CenterPoint detection comparison"
+PROFILE = "centerpoint"
+DEF_TOPIC_BEVDET = "/bboxes"
+PROFILES = {
+    "centerpoint": {"bands": BANDS, "crit_band": "ge0.5", "crit_lo": 0.5, "md_bands": MD_BANDS, "diag_filter": "centerpoint", "title": MD_TITLE, "topic": DEF_TOPIC,
+                    "debug_prefix": DEF_DEBUG_PREFIX, "extras": (), "primary_dist": 0.5},
+    "bevdet": {"bands": (("all", 0.0, math.inf), ("lt0.2", 0.0, 0.2), ("ge0.2", 0.2, math.inf), ("0.2-0.5", 0.2, 0.5), ("ge0.5", 0.5, math.inf), ("ge0.9", 0.9, math.inf)),
+               "crit_band": "ge0.2", "crit_lo": 0.2, "md_bands": ("all", "ge0.2", "lt0.2", "0.2-0.5", "ge0.5", "ge0.9"), "diag_filter": "", "title": "BEVDet detection comparison",
+               "topic": DEF_TOPIC_BEVDET, "debug_prefix": "", "extras": ("strict", "card_rule", "velocity_vector", "per_frame"), "primary_dist": 0.5},
+}
 DEFAULT_DISTS = (0.25, 0.5, 1.0, 2.0)
 DEFAULT_IOUS = (0.3, 0.5, 0.7)
 OVER_MS = (120.0, 150.0)
 
 
 # ----------------------------------------------------------------------------------------------------------------- numbers
+def use_profile(name):
+    """Switch the module to a profile of PROFILES (the bands, the criterion band, the markdown title and the /diagnostics filter). Returns the profile dict."""
+    global BANDS, CRIT_BAND, CRIT_LO, MD_BANDS, DIAG_FILTER, MD_TITLE, PROFILE
+    pr = PROFILES[name]
+    BANDS, CRIT_BAND, CRIT_LO, MD_BANDS, DIAG_FILTER, MD_TITLE, PROFILE = pr["bands"], pr["crit_band"], pr["crit_lo"], pr["md_bands"], pr["diag_filter"], pr["title"], name
+    return pr
+
+
 def rnd(x, nd=6):
     return None if x is None else round(float(x), nd)
 
@@ -154,17 +190,97 @@ class RunData:
         self.series_topics = {}
         self.diag = []                   # (level, name, message)
         self.topic_counts = {}
+        self.source = None               # free text: where the run came from (run files)
+        self.meta = None                 # free dict: run-file metadata
 
 
 def stamp_ns(s):
     return s.sec * 10 ** 9 + s.nanosec
 
 
+RUN_FILE = "detections_run.json"
+RUN_FORMAT = "ttaw-detections-run/1"
+RECORDER_FILE = "bboxes.jsonl"
+OBJ_FIELDS = ("score", "label", "x", "y", "z", "yaw", "length", "width", "height", "n_cls", "cls_prob", "shape_type", "n_foot", "orient_av", "has_pos_cov", "has_twist", "has_twist_cov", "lin", "ang",
+              "cov_nz", "tcov_nz", "qnorm", "q_default", "nonfinite")
+
+
+def write_run_file(run, out_dir, meta=None):
+    """Write a run (frames of Obj) as <out_dir>/detections_run.json, the run-file format read_run() takes in place of a rosbag2 directory (the fp32 CPU reference has no bag)."""
+    os.makedirs(out_dir, exist_ok=True)
+    doc = {"format": RUN_FORMAT, "label": run.label, "source": run.source, "type": run.type_str, "qos": run.qos, "meta": meta or run.meta or {},
+           "frames": [{"stamp": f.stamp, "frame_id": f.frame_id, "objs": [{k: (list(v) if isinstance(v, tuple) else v) for k, v in ((k, getattr(o, k)) for k in OBJ_FIELDS)} for o in f.objs]} for f in run.frames]}
+    with open(os.path.join(out_dir, RUN_FILE), "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=0)
+        fh.write("\n")
+
+
+def read_run_file(label, path):
+    doc = json.load(open(os.path.join(path, RUN_FILE), encoding="utf-8"))
+    if doc.get("format") != RUN_FORMAT:
+        raise ValueError("%s: not a %s run file" % (path, RUN_FORMAT))
+    run = RunData(label, path)
+    run.type_str, run.qos, run.source, run.meta = doc.get("type"), doc.get("qos"), doc.get("source"), doc.get("meta")
+    seen = set()
+    for f in doc["frames"]:
+        if f["stamp"] in seen:
+            run.duplicates += 1
+            continue
+        seen.add(f["stamp"])
+        objs = []
+        for d in f["objs"]:
+            d = dict(d)
+            d["lin"], d["ang"] = tuple(d["lin"]), tuple(d["ang"])
+            o = Obj(score=d["score"], label=d["label"], x=d["x"], y=d["y"], z=d["z"], yaw=d["yaw"], length=d["length"], width=d["width"], height=d["height"])
+            for k in OBJ_FIELDS:
+                setattr(o, k, d[k])
+            objs.append(o)
+        run.frames.append(Frame(f["stamp"], None, f["frame_id"], objs))
+    run.topic_counts = {"run file": len(run.frames)}
+    return run
+
+
+def read_recorder_jsonl(label, path):
+    """The probe recorder's bboxes.jsonl (bevdet_recorder.py): full-precision objects in arrival order, with the receive wall time. The fields the recorder does not carry (shape type, footprint, covariance,
+    classification count, the QoS) are filled with what the BEVDet node publishes, so the FORMAT verdict of such a run says nothing about the node: compare formats on rosbag2 directories."""
+    run = RunData(label, path)
+    run.type_str = "autoware_perception_msgs/msg/DetectedObjects"
+    run.source = "probe recorder %s" % os.path.join(path, RECORDER_FILE)
+    seen = set()
+    for line in open(os.path.join(path, RECORDER_FILE), encoding="utf-8"):
+        line = line.strip()
+        if not line:
+            continue
+        m = json.loads(line)
+        if m.get("kind") != "objects":
+            continue
+        if m["stamp_ns"] in seen:
+            run.duplicates += 1
+            continue
+        seen.add(m["stamp_ns"])
+        objs = []
+        for o in m["objects"]:
+            q = (o["qx"], o["qy"], o["qz"], o["qw"])
+            qn = math.sqrt(sum(c * c for c in q))
+            vals = [o["score"], o["x"], o["y"], o["z"], o["l"], o["w"], o["h"], o["vx"], o["vy"], o["vz"], o["wz"]] + list(q)
+            objs.append(Obj(score=o["score"], label=o["label"], x=o["x"], y=o["y"], z=o["z"], yaw=yaw_of(*q) if qn > 0 else 0.0, length=o["l"], width=o["w"], height=o["h"], n_cls=1,
+                            cls_prob=o.get("cls_prob", 1.0), shape_type=0, n_foot=0, orient_av=o.get("orient_av", 0), has_twist=o.get("has_twist", True), lin=(o["vx"], o["vy"], o["vz"]),
+                            ang=(0.0, 0.0, o["wz"]), qnorm=qn, q_default=(q == (0.0, 0.0, 0.0, 1.0)), nonfinite=any(not math.isfinite(float(v)) for v in vals)))
+        run.frames.append(Frame(m["stamp_ns"], int(m["t_recv_wall"] * 1e9) if m.get("t_recv_wall") else None, m.get("frame_id", "base_link"), objs))
+    run.topic_counts = {"bboxes.jsonl": len(run.frames)}
+    return run
+
+
 def read_run(label, path, topic=DEF_TOPIC, debug_prefix=DEF_DEBUG_PREFIX):
-    """Read the detection topic, the node's debug topics and /diagnostics of a rosbag2 directory (needs ROS: rosbag2_py, rclpy)."""
+    """Read the detection topic, the node's debug topics and /diagnostics of a rosbag2 directory (needs ROS: rosbag2_py, rclpy), or a run-file directory (detections_run.json), or a probe
+    recorder directory (bboxes.jsonl, used only when the directory is no rosbag2 directory)."""
+    if os.path.isfile(os.path.join(path, RUN_FILE)):
+        return read_run_file(label, path)
     if os.path.isfile(os.path.join(path, "replay_bag", "metadata.yaml")):
         path = os.path.join(path, "replay_bag")
     meta = os.path.join(path, "metadata.yaml")
+    if not os.path.isfile(meta) and os.path.isfile(os.path.join(path, RECORDER_FILE)):
+        return read_recorder_jsonl(label, path)
     if not os.path.isfile(meta):
         raise ValueError("%s is not a rosbag2 directory (no metadata.yaml)" % path)
     import rosbag2_py
@@ -181,7 +297,7 @@ def read_run(label, path, topic=DEF_TOPIC, debug_prefix=DEF_DEBUG_PREFIX):
     run = RunData(label, path)
     run.type_str = types[topic]
     run.qos_text, run.qos = parse_offered_qos(text, topic)
-    wanted = {topic} | {t for t in types if t.startswith(debug_prefix)} | ({DIAG} if DIAG in types else set())
+    wanted = {topic} | ({t for t in types if t.startswith(debug_prefix)} if debug_prefix else set()) | ({DIAG} if DIAG in types and DIAG_FILTER else set())
     reader.set_filter(rosbag2_py.StorageFilter(topics=sorted(wanted)))
     msgcls = {t: get_message(types[t]) for t in wanted}
     counts = collections.Counter()
@@ -199,7 +315,7 @@ def read_run(label, path, topic=DEF_TOPIC, debug_prefix=DEF_DEBUG_PREFIX):
             run.frames.append(Frame(s, t, msg.header.frame_id, [obj_from_msg(o) for o in msg.objects]))
         elif t_name == DIAG:
             for st in msg.status:
-                if "centerpoint" in st.name.lower():          # the node's own status ("lidar_centerpoint: centerpoint_trt"); the stack's other statuses are not ours
+                if DIAG_FILTER and DIAG_FILTER in st.name.lower():          # the node's own status ("lidar_centerpoint: centerpoint_trt"); the stack's other statuses are not ours
                     lv = st.level if isinstance(st.level, int) else st.level[0]
                     run.diag.append((int(lv), st.name, st.message))
         else:
@@ -523,6 +639,80 @@ def run_summary(run):
 
 
 # ----------------------------------------------------------------------------------------------------------------- one pair of runs
+def want_extra(name, cfg):
+    """Optional result blocks (Phase 3c): on in the bevdet profile or by flag; off in the default profile, whose output must not change."""
+    return name in (cfg.get("extras") or ())
+
+
+def bevdet_velocity(o):
+    """(vx, vy) of a BEVDet object from the DetectedObject twist as the node publishes it: linear.x = |v|, angular.z = 2 (atan2(vy, vx) - yaw), so atan2(vy, vx) = angular.z / 2 + yaw (exact: the
+    node does not wrap)."""
+    th = o.ang[2] / 2.0 + o.yaw
+    return o.lin[0] * math.cos(th), o.lin[0] * math.sin(th)
+
+
+def card_into(cnt, A, B, d):
+    """The BEVDet card's agreement rule (host/agreement.py): every A box >= CRIT_LO takes the nearest unused same-label box of ALL of B within d (recall), every B box >= CRIT_LO takes one of ALL of A
+    (precision): two independent greedy matchings; the score error is the one of the recalled pairs."""
+    Ap = [a for a in A if a.score >= CRIT_LO]
+    Bp = [b for b in B if b.score >= CRIT_LO]
+    rec = greedy_match(Ap, B, dist_cost, lambda c: c <= d)
+    pre = greedy_match(Bp, A, dist_cost, lambda c: c <= d)
+    cnt["n_a"] += len(Ap)
+    cnt["m_a"] += len(rec)
+    cnt["n_b"] += len(Bp)
+    cnt["m_b"] += len(pre)
+    cnt["score_err"] += [abs(Ap[i].score - B[j].score) for i, j, _ in rec]
+
+
+def per_frame_row(stamp, A, B, dists, pd):
+    """One paired frame: object counts and the criterion-band recall / precision of the class-aware matching at the primary radius and at 1.0 m (when it is one of the radii)."""
+    row = {"stamp": stamp, "n_a": len(A), "n_b": len(B), "n_a_crit": sum(1 for a in A if a.score >= CRIT_LO), "n_b_crit": sum(1 for b in B if b.score >= CRIT_LO)}
+    for d in sorted({pd, 1.0} & set(dists)):
+        pr = greedy_match(A, B, dist_cost, lambda c, d=d: c <= d)
+        ma, mb = {i for i, _, _ in pr}, {j for _, j, _ in pr}
+        row["m_a_crit@%g" % d] = sum(1 for i in ma if A[i].score >= CRIT_LO)
+        row["m_b_crit@%g" % d] = sum(1 for j in mb if B[j].score >= CRIT_LO)
+    return row
+
+
+def per_frame_summary(rows, fa, fb, both, cfg, pd):
+    """Per OUTPUT INDEX report. index = round((stamp - frame0) / period), frame0 = cfg frame0_ns or the first stamp of either run, period = the median stamp gap of A (else B). The 8-slot history ring of
+    BEVDet fills over the first 8 outputs, so the first 8 are summarised apart from the rest; `complete` means every expected output is paired and no output is A-only or B-only."""
+    allst = sorted(set(fa) | set(fb))
+    gaps = [b - a for a, b in zip(sorted(fa), sorted(fa)[1:])] or [b - a for a, b in zip(sorted(fb), sorted(fb)[1:])]
+    period = statistics.median(gaps) if gaps else None
+    f0 = cfg.get("frame0_ns") if cfg.get("frame0_ns") is not None else (allst[0] if allst else None)
+    step = cfg.get("frame_step") or 1
+    exp = cfg.get("expect_frames")
+    out_rows = []
+    for r in sorted(rows, key=lambda r: r["stamp"]):
+        idx = int(round((r["stamp"] - f0) / period)) if period and f0 is not None else None
+        d = dict(r, index=idx, keyframe=None if idx is None else idx * step)
+        for k in [k for k in d if k.startswith("m_a_crit@")]:
+            dd = k.split("@")[1]
+            d["recall@" + dd] = rnd(ratio(d[k], d["n_a_crit"]))
+            d["precision@" + dd] = rnd(ratio(d["m_b_crit@" + dd], d["n_b_crit"]))
+        out_rows.append(d)
+
+    def agg(sel, dd):
+        na, ma = sum(r["n_a_crit"] for r in sel), sum(r["m_a_crit@" + dd] for r in sel)
+        nb, mb = sum(r["n_b_crit"] for r in sel), sum(r["m_b_crit@" + dd] for r in sel)
+        return {"frames": len(sel), "n_a_crit": na, "recall": rnd(ratio(ma, na)), "n_b_crit": nb, "precision": rnd(ratio(mb, nb))}
+    pdk = "%g" % pd
+    groups = {}
+    if pdk in {k.split("@")[1] for r in out_rows for k in r if k.startswith("m_a_crit@")}:
+        groups = {"first_8_outputs_history_filling": agg([r for r in out_rows if r["index"] is not None and r["index"] < 8], pdk),
+                  "outputs_8_and_later": agg([r for r in out_rows if r["index"] is not None and r["index"] >= 8], pdk)}
+    idxs = {r["index"] for r in out_rows}
+    res = {"criterion_band": CRIT_BAND, "primary_dist_m": pd, "frame0_ns": f0, "period_ms": rnd(period / 1e6, 3) if period else None, "frame_step": step, "expected_outputs": exp,
+           "paired_outputs": len(both), "a_outputs": len(fa), "b_outputs": len(fb), "rows": out_rows, "history_groups": groups}
+    if exp is not None:
+        res["missing_indices"] = sorted(set(range(exp)) - idxs)
+        res["complete"] = bool(len(both) == exp and len(fa) == exp and len(fb) == exp and not res["missing_indices"])
+    return res
+
+
 def err_stats(lists):
     return {k: stats(v) for k, v in lists.items()}
 
@@ -552,6 +742,9 @@ def compare_pair(ra, rb, cfg):
     empty_vs_non = 0
     na_total = nb_total = 0
     na_list, nb_list = [], []
+    pf_rows, vel_vec, vel_vec_crit = [], [], []
+    strict_cnt = {d: {"n_a": 0, "m_a": 0, "n_b": 0, "m_b": 0} for d in dists}
+    card_cnt = {d: {"n_a": 0, "m_a": 0, "n_b": 0, "m_b": 0, "score_err": []} for d in dists}
     for s in both:
         A, B = fa[s].objs, fb[s].objs
         na_total += len(A)
@@ -573,13 +766,13 @@ def compare_pair(ra, rb, cfg):
         # per class (class aware primary matching)
         for i, a in enumerate(A):
             pc = per_class[label_name(a.label)]
-            for key, ok in (("all", True), (CRIT_BAND, a.score >= 0.5)):
+            for key, ok in (("all", True), (CRIT_BAND, a.score >= CRIT_LO)):
                 if ok:
                     pc[key]["n_a"] += 1
                     pc[key]["m_a"] += i in ma
         for j, b in enumerate(B):
             pc = per_class[label_name(b.label)]
-            for key, ok in (("all", True), (CRIT_BAND, b.score >= 0.5)):
+            for key, ok in (("all", True), (CRIT_BAND, b.score >= CRIT_LO)):
                 if ok:
                     pc[key]["n_b"] += 1
                     pc[key]["m_b"] += j in mb
@@ -599,7 +792,7 @@ def compare_pair(ra, rb, cfg):
                 e["velocity_mps"] = vel
             for k, v in e.items():
                 err_all[k].append(v)
-                if a.score >= 0.5:
+                if a.score >= CRIT_LO:
                     err_crit[k].append(v)
             pair_objs.append((a, b))
             rows_o.append([s, label_name(a.label), "%.4f" % a.score, "%.4f" % b.score, "%.4f" % c, "%.4f" % e["center_z_m"], "%.4f" % e["length_m"], "%.4f" % e["width_m"],
@@ -614,9 +807,30 @@ def compare_pair(ra, rb, cfg):
                 agn["same_label"] += 1
             else:
                 agn["confusion"][(label_name(A[i].label), label_name(B[j].label))] += 1
-        crit_a = [a for a in A if a.score >= 0.5]
-        crit_b = [b for b in B if b.score >= 0.5]
-        rows_f.append([s, len(A), len(B), len(prim), len(crit_a), sum(1 for i in ma if A[i].score >= 0.5), len(crit_b), sum(1 for j in mb if B[j].score >= 0.5)])
+        crit_a = [a for a in A if a.score >= CRIT_LO]
+        crit_b = [b for b in B if b.score >= CRIT_LO]
+        rows_f.append([s, len(A), len(B), len(prim), len(crit_a), sum(1 for i in ma if A[i].score >= CRIT_LO), len(crit_b), sum(1 for j in mb if B[j].score >= CRIT_LO)])
+        if want_extra("per_frame", cfg):
+            pf_rows.append(per_frame_row(s, A, B, dists, pd))
+        if want_extra("strict", cfg):
+            Ac, Bc = [a for a in A if a.score >= CRIT_LO], [b for b in B if b.score >= CRIT_LO]
+            for d in dists:
+                c = strict_cnt[d]
+                pr_s = greedy_match(Ac, Bc, dist_cost, lambda x, d=d: x <= d)
+                c["n_a"] += len(Ac)
+                c["m_a"] += len(pr_s)
+                c["n_b"] += len(Bc)
+                c["m_b"] += len(pr_s)
+        if want_extra("card_rule", cfg):
+            for d in dists:
+                card_into(card_cnt[d], A, B, d)
+        if want_extra("velocity_vector", cfg):
+            for i, j, _ in prim:
+                if A[i].has_twist and B[j].has_twist:
+                    (ax, ay), (bx, by) = bevdet_velocity(A[i]), bevdet_velocity(B[j])
+                    vel_vec.append(math.hypot(ax - bx, ay - by))
+                    if A[i].score >= CRIT_LO:
+                        vel_vec_crit.append(vel_vec[-1])
     match_d = {("%g" % d): finish_counters(c) for d, c in cnt_d.items()}
     match_i = {("%g" % t): finish_counters(c) for t, c in cnt_i.items()}
     pcl = {}
@@ -635,9 +849,21 @@ def compare_pair(ra, rb, cfg):
            "match_by_distance_m": match_d, "match_by_bev_iou": match_i, "per_class_at_primary_dist": pcl,
            "class_agreement_at_primary_dist": {"matched_class_agnostic": agn["matched"], "same_label": agn["same_label"], "agreement": rnd(ratio(agn["same_label"], agn["matched"])),
                                                "confusion_a_label_b_label": [["%s -> %s" % k, v] for k, v in agn["confusion"].most_common(8)]},
-           "errors_matched_pairs_all": err_stats(err_all), "errors_matched_pairs_ge0.5": err_stats(err_crit),
+           "errors_matched_pairs_all": err_stats(err_all), "errors_matched_pairs_" + CRIT_BAND: err_stats(err_crit),
            "unmatched_a_scores": stats(unmatched_a_scores, 4), "unmatched_b_scores": stats(unmatched_b_scores, 4),
            "format": format_identity(ra, rb, pair_objs)}
+    if want_extra("strict", cfg):
+        res["strict_both_cut_at_%g_by_distance_m" % CRIT_LO] = {("%g" % d): {"n_a": c["n_a"], "recall": rnd(ratio(c["m_a"], c["n_a"])), "n_b": c["n_b"], "precision": rnd(ratio(c["m_b"], c["n_b"]))}
+                                                                  for d, c in strict_cnt.items()}
+    if want_extra("card_rule", cfg):
+        res["card_rule_by_distance_m"] = {("%g" % d): {"threshold": CRIT_LO, "n_a": c["n_a"], "recalled": c["m_a"], "recall": rnd(ratio(c["m_a"], c["n_a"])), "n_b": c["n_b"], "precise": c["m_b"],
+                                                      "precision": rnd(ratio(c["m_b"], c["n_b"])), "score_err_max": rnd(max(c["score_err"])) if c["score_err"] else None,
+                                                      "score_err_p95": rnd(pct(c["score_err"], .95)) if c["score_err"] else None} for d, c in card_cnt.items()}
+    if want_extra("velocity_vector", cfg):
+        res["bevdet_velocity_vector_error_mps"] = {"all": stats(vel_vec), CRIT_BAND: stats(vel_vec_crit),
+                                                   "note": "theta = angular.z / 2 + yaw, (vx, vy) = linear.x (cos theta, sin theta): the node's twist formula inverted; pairs where both objects have has_twist"}
+    if want_extra("per_frame", cfg):
+        res["per_frame"] = per_frame_summary(pf_rows, fa, fb, both, cfg, pd)
     return res, {"_frames": rows_f, "_objects": rows_o}
 
 
@@ -659,6 +885,9 @@ def compare_runs(runs, pairs, cfg):
            "bev_iou_thresholds": list(cfg["ious"]), "primary_iou": cfg["primary_iou"], "bands": [b[0] for b in BANDS], "criterion_band": CRIT_BAND,
            "matching": "greedy by A score, same label (class aware), cheapest unused B row (the model card's rule)"},
            "runs": {l: run_summary(r) for l, r in runs.items()}, "comparisons": []}
+    if PROFILE != "centerpoint":
+        res["settings"]["profile"] = PROFILE
+        res["settings"]["extras"] = sorted(cfg.get("extras") or ())
     rows = {}
     for lb, la in pairs:
         c, priv = compare_pair(runs[la], runs[lb], cfg)
@@ -687,10 +916,37 @@ def st_cell(s, keys=("p50", "p95", "max"), nd=4):
     return " / ".join(fmt(s.get(k), nd) for k in keys)
 
 
+def render_extras(c):
+    """Markdown of the optional blocks of a comparison (strict, card rule, velocity vector, per output index); nothing when they were not asked for."""
+    L = []
+    key = [k for k in c if k.startswith("strict_both_cut_at_")]
+    if key:
+        rows = [[d, v["n_a"], fmt(v["recall"], 4), v["n_b"], fmt(v["precision"], 4)] for d, v in c[key[0]].items()]
+        L += ["### Strict variant: both lists cut at %g BEFORE matching" % CRIT_LO, "", table(["radius m", "A objects", "recall", "B objects", "precision"], rows), ""]
+    if "card_rule_by_distance_m" in c:
+        rows = [[d, v["n_a"], v["recalled"], fmt(v["recall"], 4), v["n_b"], v["precise"], fmt(v["precision"], 4), fmt(v["score_err_p95"], 4), fmt(v["score_err_max"], 4)] for d, v in c["card_rule_by_distance_m"].items()]
+        L += ["### The model card's agreement rule (A >= %g into ALL of B, B >= %g into ALL of A, two independent greedy matchings)" % (CRIT_LO, CRIT_LO), "",
+              table(["radius m", "A >= thr", "recalled", "recall", "B >= thr", "precise", "precision", "score err p95", "score err max"], rows), ""]
+    if "bevdet_velocity_vector_error_mps" in c:
+        v = c["bevdet_velocity_vector_error_mps"]
+        L += ["### BEVDet velocity vector error (m/s, decoded from the twist: %s)" % "theta = angular.z / 2 + yaw", "",
+              table(["band", "n", "p50 / p95 / max"], [["all", v["all"].get("n", 0), st_cell(v["all"], ("p50", "p95", "max"), 4)], [CRIT_BAND, v[CRIT_BAND].get("n", 0), st_cell(v[CRIT_BAND], ("p50", "p95", "max"), 4)]]), ""]
+    pf = c.get("per_frame")
+    if pf:
+        pdk = "%g" % pf["primary_dist_m"]
+        rows = [[r["index"], r["keyframe"], r["n_a"], r["n_b"], r["n_a_crit"], r["n_b_crit"], fmt(r.get("recall@" + pdk), 3), fmt(r.get("precision@" + pdk), 3), fmt(r.get("recall@1"), 3), fmt(r.get("precision@1"), 3)]
+                for r in pf["rows"]]
+        L += ["### Per output index (frame0 = first stamp, period %s ms; expected outputs %s, paired %d, complete: %s)" % (fmt(pf["period_ms"], 1), pf["expected_outputs"], pf["paired_outputs"], pf.get("complete", "n/a")), "",
+              table(["index", "key frame", "A", "B", "A >= thr", "B >= thr", "recall @%s m" % pdk, "precision @%s m" % pdk, "recall @1 m", "precision @1 m"], rows), ""]
+        if pf["history_groups"]:
+            L += [table(["outputs", "frames", "A >= thr", "recall", "B >= thr", "precision"], [[k, g["frames"], g["n_a_crit"], fmt(g["recall"], 4), g["n_b_crit"], fmt(g["precision"], 4)] for k, g in pf["history_groups"].items()]), ""]
+    return L
+
+
 def render_md(res):
-    L = ["# CenterPoint detection comparison", "",
-         "Topic `%s`. Matching: %s. Primary threshold: BEV centre distance %g m (same label) and BEV IoU %g. Criterion band: score >= 0.5 by the object's own run." % (
-             res.get("topic"), res["settings"]["matching"], res["settings"]["primary_dist_m"], res["settings"]["primary_iou"]), ""]
+    L = ["# %s" % MD_TITLE, "",
+         "Topic `%s`. Matching: %s. Primary threshold: BEV centre distance %g m (same label) and BEV IoU %g. Criterion band: score >= %g by the object's own run." % (
+             res.get("topic"), res["settings"]["matching"], res["settings"]["primary_dist_m"], res["settings"]["primary_iou"], CRIT_LO), ""]
     L += ["## Runs", "", table(["label", "path", "frames", "dups", "objects/frame p50 (max)", "type", "frame_id", "stamp period p50 / max ms", "receive period p50 / p99 / max ms",
                                 "gaps >120 / >150 ms (receive)", "missing frames in span"],
                                [[r["label"], "`%s`" % r["path"], r["frames"], r["duplicate_stamps_dropped"], "%s (%s)" % (fmt(r["objects_per_frame"].get("p50"), 1), fmt(r["objects_per_frame"].get("max"), 0)),
@@ -708,7 +964,7 @@ def render_md(res):
     diag = [[r["label"], r["diagnostics"]["messages"], json.dumps(r["diagnostics"]["levels"]), "; ".join("%s (%d)" % (m, n) for m, n in r["diagnostics"]["non_ok_messages"][:3])]
             for r in res["runs"].values() if "diagnostics" in r]
     if diag:
-        L += ["### /diagnostics statuses of the lidar / centerpoint nodes", "", table(["run", "messages", "levels", "non-OK messages"], diag), ""]
+        L += ["### /diagnostics statuses of the %s nodes" % ("lidar / centerpoint" if DIAG_FILTER == "centerpoint" else DIAG_FILTER), "", table(["run", "messages", "levels", "non-OK messages"], diag), ""]
     pd = "%g" % res["settings"]["primary_dist_m"]
     pi = "%g" % res["settings"]["primary_iou"]
     L += ["## Pairs side by side (primary thresholds; the NOISE rows are the same-backend repeats, the floor of what the CROSS rows can reach)", ""]
@@ -718,11 +974,11 @@ def render_md(res):
         g = lambda t, band, k: fmt((t.get(band) or {}).get(k), 4)
         rows.append([c["kind"].upper(), c["name"], c["frames"]["paired"], "%d / %d" % (c["frames"]["a_only"], c["frames"]["b_only"]),
                      g(d, CRIT_BAND, "recall"), g(d, CRIT_BAND, "precision"), g(d, "all", "recall"), g(d, "all", "precision"), g(i, CRIT_BAND, "recall"), g(i, CRIT_BAND, "precision"),
-                     fmt(c["class_agreement_at_primary_dist"]["agreement"], 4), st_cell(c["errors_matched_pairs_ge0.5"].get("center_bev_m"), ("p50", "p95", "max"), 3),
-                     st_cell(c["errors_matched_pairs_ge0.5"].get("score"), ("p95", "max"), 4), "strict-identical" if c["format"]["strict_identical"] else
+                     fmt(c["class_agreement_at_primary_dist"]["agreement"], 4), st_cell(c["errors_matched_pairs_" + CRIT_BAND].get("center_bev_m"), ("p50", "p95", "max"), 3),
+                     st_cell(c["errors_matched_pairs_" + CRIT_BAND].get("score"), ("p95", "max"), 4), "strict-identical" if c["format"]["strict_identical"] else
                      ("NOT identical (%d)" % len(c["format"]["differences"]) if c["format"]["strict_identical"] is False else "no data")])
-    L += [table(["kind", "pair", "frames paired", "A-only / B-only", "recall ge0.5 @%sm" % pd, "precision ge0.5 @%sm" % pd, "recall all @%sm" % pd, "precision all @%sm" % pd,
-                 "recall ge0.5 IoU>=%s" % pi, "precision ge0.5 IoU>=%s" % pi, "class agreement", "centre err ge0.5 p50/p95/max m", "score err ge0.5 p95/max", "format"], rows), ""]
+    L += [table(["kind", "pair", "frames paired", "A-only / B-only", "recall %s @%sm" % (CRIT_BAND, pd), "precision %s @%sm" % (CRIT_BAND, pd), "recall all @%sm" % pd, "precision all @%sm" % pd,
+                 "recall %s IoU>=%s" % (CRIT_BAND, pi), "precision %s IoU>=%s" % (CRIT_BAND, pi), "class agreement", "centre err %s p50/p95/max m" % CRIT_BAND, "score err %s p95/max" % CRIT_BAND, "format"], rows), ""]
     for c in res["comparisons"]:
         L += ["## %s (%s; A = %s is the baseline)" % (c["name"], c["kind"], c["a"]), ""]
         f, o = c["frames"], c["objects"]
@@ -734,14 +990,14 @@ def render_md(res):
         rows = []
         for key, name in (("match_by_distance_m", "centre distance <= %s m"), ("match_by_bev_iou", "BEV IoU >= %s")):
             for thr, bands in c[key].items():
-                for band in ("all", "ge0.5", "lt0.5", "0.5-0.7", "0.7-0.9", "ge0.9"):
+                for band in MD_BANDS:
                     b = bands[band]
                     rows.append([name % thr, band, b["n_a"], b["matched_a"], fmt(b["recall"], 4), b["n_b"], b["matched_b"], fmt(b["precision"], 4)])
         L += ["### Match rate (recall = matched A / A, precision = matched B / B; B against A)", "",
               table(["threshold", "score band", "A objects", "matched A", "recall", "B objects", "matched B", "precision"], rows), ""]
         rows = [[k, v["all"]["n_a"], fmt(v["all"]["recall"], 4), v["all"]["n_b"], fmt(v["all"]["precision"], 4), v[CRIT_BAND]["n_a"], fmt(v[CRIT_BAND]["recall"], 4),
                  v[CRIT_BAND]["n_b"], fmt(v[CRIT_BAND]["precision"], 4)] for k, v in c["per_class_at_primary_dist"].items()]
-        L += ["### Per class at %s m (class aware)" % pd, "", table(["class", "A all", "recall all", "B all", "precision all", "A ge0.5", "recall ge0.5", "B ge0.5", "precision ge0.5"], rows), ""]
+        L += ["### Per class at %s m (class aware)" % pd, "", table(["class", "A all", "recall all", "B all", "precision all", "A %s" % CRIT_BAND, "recall %s" % CRIT_BAND, "B %s" % CRIT_BAND, "precision %s" % CRIT_BAND], rows), ""]
         ca = c["class_agreement_at_primary_dist"]
         L += ["Class agreement of class-agnostic matches at %s m: %s of %s same label (%s); confusions (A -> B): %s." % (
             pd, ca["same_label"], ca["matched_class_agnostic"], fmt(ca["agreement"], 4), "; ".join("%s x%d" % tuple(x) for x in ca["confusion_a_label_b_label"]) or "none"),
@@ -750,11 +1006,12 @@ def render_md(res):
         rows = []
         for k in ("center_bev_m", "center_z_m", "center_3d_m", "length_m", "width_m", "height_m", "length_rel", "width_rel", "height_rel", "yaw_rad", "yaw_mod_pi_rad", "bev_iou", "score",
                   "score_signed_b_minus_a", "velocity_mps"):
-            a, b = c["errors_matched_pairs_all"].get(k), c["errors_matched_pairs_ge0.5"].get(k)
+            a, b = c["errors_matched_pairs_all"].get(k), c["errors_matched_pairs_" + CRIT_BAND].get(k)
             if (a and a.get("n")) or (b and b.get("n")):
                 rows.append([k, a.get("n") if a else 0, st_cell(a, ("p50", "p95", "max"), 4), b.get("n") if b else 0, st_cell(b, ("p50", "p95", "max"), 4)])
-        L += ["### Matched pairs (class aware, centre distance <= %s m): error of B against A" % pd, "", table(["quantity", "n (all)", "p50 / p95 / max (all)", "n (A score >= 0.5)",
-              "p50 / p95 / max (A score >= 0.5)"], rows), ""]
+        L += ["### Matched pairs (class aware, centre distance <= %s m): error of B against A" % pd, "", table(["quantity", "n (all)", "p50 / p95 / max (all)", "n (A score >= %g)" % CRIT_LO,
+              "p50 / p95 / max (A score >= %g)" % CRIT_LO], rows), ""]
+        L += render_extras(c)
         fm = c["format"]
         L += ["### Message-format identity", "", "Strict verdict: **%s**." % ({True: "IDENTICAL (no field populated in one run and empty in the other, equal value sets, equal on every matched pair)", False: "NOT identical",
                                                                               None: "no data"}[fm["strict_identical"]])]
@@ -780,10 +1037,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", action="append", default=[], metavar="LABEL=BAG", help="a run (rosbag2 directory) with a label (repeatable)")
     ap.add_argument("--pair", action="append", default=None, metavar="B:A[:KIND]", help="B against A, KIND cross|noise|other (repeatable)")
-    ap.add_argument("--topic", default=DEF_TOPIC)
-    ap.add_argument("--debug-prefix", default=DEF_DEBUG_PREFIX)
+    ap.add_argument("--profile", choices=sorted(PROFILES), default="centerpoint", help="centerpoint (default, the tool as before) or bevdet (docs/phase3/bevdet-reference.md)")
+    ap.add_argument("--topic", default=None, help="the detection topic (default: the profile's: %s / %s)" % (DEF_TOPIC, DEF_TOPIC_BEVDET))
+    ap.add_argument("--debug-prefix", default=None, help="the node's Float64Stamped timing topics (default: the profile's; bevdet: none)")
+    ap.add_argument("--per-frame", action="store_true", help="per output index report (on in the bevdet profile)")
+    ap.add_argument("--velocity-vector", action="store_true", help="BEVDet velocity vector error decoded from the twist (on in the bevdet profile)")
+    ap.add_argument("--strict", action="store_true", help="also match with both lists cut at the criterion threshold first (on in the bevdet profile)")
+    ap.add_argument("--card-rule", action="store_true", help="also the model card's two-sided agreement rule (on in the bevdet profile)")
+    ap.add_argument("--frame0-ns", type=int, default=None, help="stamp of output index 0 (default: the first stamp of either run)")
+    ap.add_argument("--frame-step", type=int, default=1, help="key-frame number of output index k = k * STEP (BEVDet bags: 5)")
+    ap.add_argument("--expect-frames", type=int, default=None, help="outputs expected (BEVDet 2 Hz bag: 15); the comparison is complete only when all of them are paired")
     ap.add_argument("--dist", default=",".join("%g" % d for d in DEFAULT_DISTS), help="BEV centre-distance thresholds in m, comma separated")
-    ap.add_argument("--primary-dist", type=float, default=0.5)
+    ap.add_argument("--primary-dist", type=float, default=None)
     ap.add_argument("--iou", default=",".join("%g" % d for d in DEFAULT_IOUS), help="BEV IoU thresholds, comma separated")
     ap.add_argument("--primary-iou", type=float, default=0.5)
     ap.add_argument("--json", metavar="FILE")
@@ -795,6 +1060,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
+    prof = use_profile(a.profile)
+    if a.topic is None:
+        a.topic = prof["topic"]
+    if a.debug_prefix is None:
+        a.debug_prefix = prof["debug_prefix"]
+    if a.primary_dist is None:
+        a.primary_dist = prof["primary_dist"]
+    extras = set(prof["extras"]) | {n for n, on in (("per_frame", a.per_frame), ("velocity_vector", a.velocity_vector), ("strict", a.strict), ("card_rule", a.card_rule)) if on}
     if len(a.run) < 2:
         ap.error("at least two --run LABEL=BAG are required (or --selftest)")
     try:
@@ -822,6 +1095,8 @@ def main(argv=None):
             pairs, kinds = parse_pairs(a.pair, labels)
         runs = {l: read_run(l, paths[l], a.topic, a.debug_prefix) for l in labels}
         cfg = {"dists": dists, "ious": ious, "primary_dist": a.primary_dist, "primary_iou": a.primary_iou, "kinds": kinds, "topic": a.topic}
+        if extras:
+            cfg.update({"extras": extras, "frame0_ns": a.frame0_ns, "frame_step": a.frame_step, "expect_frames": a.expect_frames})
         res, rows = compare_runs(runs, pairs, cfg)
     except (ValueError, OSError, RuntimeError, ImportError) as e:
         print("compare_detections.py: %s" % e, file=sys.stderr)
@@ -837,7 +1112,7 @@ def main(argv=None):
     if a.csv:
         os.makedirs(a.csv, exist_ok=True)
         for (lb, la), priv in rows.items():
-            write_csv(os.path.join(a.csv, "frames_%s_vs_%s.csv" % (lb, la)), ["stamp_ns", "n_a", "n_b", "matched_primary", "n_a_ge0.5", "matched_a_ge0.5", "n_b_ge0.5", "matched_b_ge0.5"],
+            write_csv(os.path.join(a.csv, "frames_%s_vs_%s.csv" % (lb, la)), ["stamp_ns", "n_a", "n_b", "matched_primary", "n_a_" + CRIT_BAND, "matched_a_" + CRIT_BAND, "n_b_" + CRIT_BAND, "matched_b_" + CRIT_BAND],
                       priv["_frames"])
             write_csv(os.path.join(a.csv, "pairs_%s_vs_%s.csv" % (lb, la)), ["stamp_ns", "class", "score_a", "score_b", "center_bev_m", "center_z_m", "length_m", "width_m", "height_m",
                                                                          "yaw_rad", "bev_iou"], priv["_objects"])

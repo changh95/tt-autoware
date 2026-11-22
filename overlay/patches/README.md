@@ -39,3 +39,15 @@ caller; `detect()` calls it), the `backend` selection and the five parameters in
 (the prebuilt `autoware_traffic_light_pipeline` holds a `TrtYoloXDetector` by value). Design, parameters, tests, line counts and what is not verified: `docs/phase3/yolox-backend.md`.
 Build and test only this package with `scripts/autoware/build_yolox_node.sh [--tests]` (not `overlay_sync.sh build`, which also rebuilds the planner and the client that the owner's RViz session uses).
 
+## 0004-bevdet-tt-backend.patch (Phase 3c)
+
+The fourth tracked patch against the same pinned checkout, limited to `perception/autoware_tensorrt_bevdet` and independent of 0001 to 0003 (each applies to the pristine tree on its own, and all four together). Do not hand-edit it:
+change the files in `$TTAW_HOME/aw_ws_tt/src/universe/autoware_universe/perception/autoware_tensorrt_bevdet` and run `scripts/autoware/overlay_sync.sh export --module bevdet` (same checks as for the others;
+`export` without `--module` still writes 0001). `overlay_sync.sh apply` applies all four.
+
+Content: `TtBackend` (`include/.../tt_backend.hpp`, `src/tt_backend.cpp`: request writer for six JPEG, PNG or `.npy` frames with the frozen calibration, stream id and params, reply mapper, warm-up request, stream bookkeeping,
+deadline and Down handling on `autoware_tt_client`; no vendor, TensorRT or CUDA include), the `backend` selection and the `tt.*` parameters in `bevdet_node.cpp`/`.hpp` (the seam is `TRTBEVDetNode::callback()` between the six
+`cloneAndResize` calls and `box3DToDetectedObjects`; the `BEVDet` vendor object and `cudaMalloc` are not touched under `tt`; `debug/tt/*` topics), CMake and package.xml entries, the README section and the tests
+(`test/tt_backend_test.cpp`, the Python fake server `test/fake_bevdet_server.py`, `test/data/` made by `gen_bevdet_fixtures.py` with the real output class of the server package). The class `TRTBEVDetNode` may change (nothing else
+includes it). Design, parameters, tests, line counts and what is not verified: `docs/phase3/bevdet-backend.md`. Build and test only this package with `scripts/autoware/build_bevdet_node.sh [--tests]` (not `overlay_sync.sh build`,
+which also rebuilds the planner and the client that the owner's RViz session uses).

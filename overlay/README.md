@@ -10,8 +10,10 @@ compares against and is never edited. The Phase 1 changes live here, in the repo
 | `patches/0001-diffusion-planner-tt-backend.patch` | changes to `planning/autoware_diffusion_planner` (`TtInference`, the `tt` backend branch, tests, README) | applied with `git apply` at the pinned commit; written by `overlay_sync.sh export` |
 | `patches/0002-centerpoint-tt-backend.patch` | Phase 3: changes to `perception/autoware_lidar_centerpoint` (`TtDetector`, the `backend` selection in the node, tests, fake server) | applied with `git apply` next to 0001; written by `overlay_sync.sh export --module centerpoint` |
 | `patches/0003-yolox-tt-backend.patch` | Phase 3b: changes to `perception/autoware_tensorrt_yolox` (`TtBackend`, `TrtYoloXDetector::detect_with` + the host-only constructor, the `backend` selection in the node, schema, tests, fake server, fixtures) | applied with `git apply` next to 0001 and 0002; written by `overlay_sync.sh export --module yolox` |
+| `patches/0004-bevdet-tt-backend.patch` | Phase 3c: changes to `perception/autoware_tensorrt_bevdet` (`TtBackend`, the `backend` selection and the tt branch of `TRTBEVDetNode::callback`, tests, fake server, fixtures) | applied with `git apply` next to 0001 to 0003; written by `overlay_sync.sh export --module bevdet` |
 
 Workflow, plain-command equivalents and the rules: `docs/phase1/README.md`; design: `docs/phase1/design.md` section 5.2. The CenterPoint patch: `docs/phase3/centerpoint-backend.md`; the YOLOX patch: `docs/phase3/yolox-backend.md`
-(build and test only that package with `scripts/autoware/build_yolox_node.sh [--tests]`, check the class layouts and exported symbols with `scripts/autoware/yolox_abi_check.sh`).
+(build and test only that package with `scripts/autoware/build_yolox_node.sh [--tests]`, check the class layouts and exported symbols with `scripts/autoware/yolox_abi_check.sh`); the BEVDet patch:
+`docs/phase3/bevdet-backend.md` (`scripts/autoware/build_bevdet_node.sh [--tests]`, `scripts/autoware/bevdet_abi_check.sh`, `scripts/autoware/bevdet_node_plumbing.sh`).
 `overlay/src` is the source of truth for new packages (edit here, then `overlay_sync.sh apply`); the planner patch is the source of truth
 for planner changes (edit in `aw_ws_tt`, then `overlay_sync.sh export`).
