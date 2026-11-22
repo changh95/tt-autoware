@@ -24,7 +24,7 @@
 # USAGE
 #   scripts/autoware/replay_bevformer.sh IN_BAG --backend tensorrt|tt [--stack prebuilt|patched] [--ws DIR] [--precision fp16|fp32] [--score-threshold X] [--out DIR] [--label L]
 #        [--param-file F] [--tt-url URL] [--rate R] [--clock-hz H] [--delay S] [--settle S] [--max-attempts N] [--no-image-probe] [--no-gpu] [--dds unicast|relaxed|fastrtps]
-#        [--name NAME] [--launch F] [--ready-regex RE] [--expect N] [--node-env K=V] [--dry-run]
+#        [--name NAME] [--launch F] [--ready-regex RE] [--expect N] [--node-env K=V] [--ref-time-source now|front_stamp] [--node-param K=V] [--ws-install-ro] [--record-debug] [--dry-run]
 #     IN_BAG            input bag directory (metadata.yaml inside), mounted read-only
 #     --precision       fp16 (default: the node's own) or fp32; the engine file must exist (the harness does not build engines: bevformer_trt_smoke.sh does)
 #     --score-threshold post_process_params.score_thre of the node (stock 0.2; the accuracy pass runs both backends at 0.1); written into the parameter file copy
@@ -36,6 +36,17 @@
 #     --settle S        seconds after the player ended before the recorders stop (default 4; a slow TT pass needs its deadline)
 #     --max-attempts N  TensorRT attempts including the first (default 10)
 #     --node-env K=V    extra environment variable of the node process (repeatable; MALLOC_PERTURB_=1 exposes uninitialised heap memory: a test of the guard)
+#     --ref-time-source S   (--stack patched) the ref_time_source parameter of the patched node (patch 0005): now = the stock behaviour (TF reference time = the node's clock at the callback; also what
+#                       the node does without the parameter) or front_stamp (the front camera's stamp: deterministic, decision L3 of docs/phase3/bevformer-decisions.md). Written as a top-level key into the
+#                       copy of the stock parameter file and CHECKED on the running node (ros2 param get; exit 3 when it is not set): the prebuilt node does not declare the parameter and would ignore it
+#                       silently, so the option is refused with --stack prebuilt. Absent: nothing is written (the node's own default applies, = now)
+#     --node-param K=V  generic form of the above, repeatable; accepted: ref_time_source=now|front_stamp and backend=tensorrt|trt (an EXPLICIT backend: the patched node's default is tensorrt anyway).
+#                       Refused together with --param-file (that file is passed through unchanged: put the keys in it) and with --stack prebuilt
+#     --ws-install-ro   (--stack patched) bind the workspace's install/ read-only over /ws/install in the container, so that nothing a replay does can write into the installed packages of the
+#                       workspace (the owner's simulator runs from aw_ws_tt/install). Off by default (unchanged behaviour)
+#     --record-debug    (--backend tt; off by default = the behaviour before this option existed) also record the node's four per-request debug topics /tensorrt_bevformer/debug/tt/{encode_ms,
+#                       roundtrip_ms, server_total_ms, request_bytes} to debug.jsonl, with a receive time per value (bevformer_debug_recorder.py; decision L12 of docs/phase3/bevformer-decisions.md: the
+#                       evidence that was missing when a late output of the BEVDet session could not be located). replay_meta.json then has `debug_topic_lines`
 # Preflight (exit 3 and nothing started when it fails): no container of that name; tensorrt: no compute process on the GPU (TTAW_P3D_ALLOW_GPU_BUSY=1 overrides, recorded) and the ONNX and
 #   the engine of the precision exist; no other replay container; no other ttaw-aw-* container running unless TTAW_SIM_ALLOW_OTHER_STACKS=1 (the owner's RViz container is one: a
 #   recorded warning). The container is ALWAYS removed on exit (trap).
@@ -57,7 +68,7 @@ source "$SD/p3_common.sh"       # p3_gpu_sampler_start/stop, p3_scripts_provenan
 source "$SD/p3d_common.sh"      # p3d_tt_health, p3d_bevformer_provenance, p3d_engine_path
 
 IN_BAG=""; BACKEND=""; STACK=""; PREC=""; THR=""; OUT=""; LABEL=""; PARAM_FILE=""; TT_URL=""; RATE=1.0; DELAY=3; SETTLE=""; MAXA=10; PROBE=1; NOGPU=0; DDS=unicast
-NAME=""; LAUNCH=""; READY_RE=""; EXPECT=""; NODE_ENV=(); DRY=0; WSARG=""; CLOCK_HZ=100
+NAME=""; LAUNCH=""; READY_RE=""; EXPECT=""; NODE_ENV=(); DRY=0; WSARG=""; CLOCK_HZ=100; NODE_PARAMS=(); INSTALL_RO=0; RECORD_DEBUG=0
 usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die() { echo "replay_bevformer.sh: $*" >&2; exit "${RC:-2}"; }
 refuse() { echo "replay_bevformer.sh: REFUSED: $*" >&2; exit 3; }
@@ -86,6 +97,10 @@ while [ $# -gt 0 ]; do
     --ready-regex) READY_RE="${2:?}"; shift 2 ;;
     --expect) EXPECT="${2:?}"; shift 2 ;;
     --node-env) NODE_ENV+=("${2:?}"); shift 2 ;;
+    --ref-time-source) NODE_PARAMS+=("ref_time_source=${2:?}"); shift 2 ;;
+    --node-param) NODE_PARAMS+=("${2:?}"); shift 2 ;;
+    --ws-install-ro) INSTALL_RO=1; shift ;;
+    --record-debug) RECORD_DEBUG=1; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option '$1' (see --help)" ;;
@@ -115,12 +130,26 @@ case "$BACKEND" in tensorrt|tt) ;; *) die "--backend tensorrt|tt is required" ;;
 [ -n "$STACK" ] || { [ "$BACKEND" = tt ] && STACK=patched || STACK=prebuilt; }
 case "$STACK" in prebuilt|patched) ;; *) die "--stack prebuilt|patched" ;; esac
 [ "$BACKEND" != tt ] || [ "$STACK" = patched ] || die "--backend tt needs the patched package (--stack patched)"
+seen_keys=" "
+for kv in ${NODE_PARAMS[@]+"${NODE_PARAMS[@]}"}; do
+  case "$kv" in
+    ref_time_source=now|ref_time_source=front_stamp|backend=tensorrt|backend=trt) ;;
+    *) die "--ref-time-source / --node-param: only ref_time_source=now|front_stamp and backend=tensorrt|trt are accepted (got '$kv')" ;;
+  esac
+  case "$seen_keys" in *" ${kv%%=*} "*) die "--node-param: the key '${kv%%=*}' is given twice" ;; esac
+  seen_keys="$seen_keys${kv%%=*} "
+done
+[ ${#NODE_PARAMS[@]} -eq 0 ] || [ "$STACK" = patched ] || die "--ref-time-source / --node-param need --stack patched (the prebuilt node does not declare these parameters and would ignore them silently)"
+[ ${#NODE_PARAMS[@]} -eq 0 ] || [ "$BACKEND" = tensorrt ] || die "--ref-time-source / --node-param are for --backend tensorrt (a tt run passes its own --param-file through unchanged: put the keys in that file)"
+[ "$INSTALL_RO" = 0 ] || [ "$STACK" = patched ] || die "--ws-install-ro needs --stack patched"
+[ "$RECORD_DEBUG" = 0 ] || [ "$BACKEND" = tt ] || die "--record-debug needs --backend tt (the debug/tt topics exist only under the tt backend)"
 if [ -n "$PARAM_FILE" ]; then
   [ -f "$PARAM_FILE" ] || die "--param-file $PARAM_FILE not found"
   [ -z "$PREC" ] && [ -z "$THR" ] || die "--param-file is passed through unchanged: it excludes --precision and --score-threshold (set them in the file)"
   PARAM_FILE="$(readlink -f "$PARAM_FILE")"
 fi
 [ "$BACKEND" != tt ] || [ -n "$PARAM_FILE" ] || die "--backend tt needs --param-file (the parameter file of the tt backend of lane D)"
+[ ${#NODE_PARAMS[@]} -eq 0 ] || [ -z "$PARAM_FILE" ] || die "--ref-time-source / --node-param cannot be combined with --param-file (that file is passed through unchanged: put the keys in it)"
 [ "$BACKEND" = tt ] || [ -z "$TT_URL" ] || die "--tt-url needs --backend tt"
 [ -n "$PREC" ] || PREC=fp16
 case "$PREC" in fp16|fp32) ;; *) die "--precision fp16|fp32" ;; esac
@@ -154,8 +183,9 @@ sim_dds_env      # SIM_ENV: CYCLONEDDS_URI (and CUDA_VISIBLE_DEVICES= for the --
 GPU_ARGS=(); [ "$SIM_GPU" = 1 ] || GPU_ARGS=(--no-gpu)
 ENV_ARGS=(); for v in "${SIM_ENV[@]}"; do ENV_ARGS+=(-e "$v"); done
 PF_MOUNT=(); [ -z "$PARAM_FILE" ] || PF_MOUNT=(-v "$PARAM_FILE:/ttaw_param/$(basename "$PARAM_FILE"):ro")
+RO_MOUNT=(); [ "$INSTALL_RO" = 0 ] || RO_MOUNT=(-v "$WS/install:/ws/install:ro")   # a nested read-only bind over the rw workspace mount of run.sh
 START=("$SD/run.sh" --detach --name "$NAME" --ws "$WS" "${GPU_ARGS[@]}" "${ENV_ARGS[@]}" -e ROS_LOG_DIR=/ttaw_out/ros_log
-       -v "$SD:/ttaw_scripts:ro" -v "$IN_BAG:/ttaw_in:ro" "${PF_MOUNT[@]}" -v "$OUT:/ttaw_out")
+       -v "$SD:/ttaw_scripts:ro" -v "$IN_BAG:/ttaw_in:ro" "${PF_MOUNT[@]}" "${RO_MOUNT[@]}" -v "$OUT:/ttaw_out")
 inside_cmd() {   # inside_cmd ATTEMPT_NAME -> the docker exec command of one attempt
   local c=(bash /ttaw_scripts/replay_bevformer_inside.sh --attempt-dir "/ttaw_out/attempts/$1" --backend "$BACKEND" --precision "$PREC" --rate "$RATE" --delay "$DELAY" --settle "$SETTLE")
   [ -z "$THR" ] || c+=(--score-threshold "$THR")
@@ -163,16 +193,20 @@ inside_cmd() {   # inside_cmd ATTEMPT_NAME -> the docker exec command of one att
   [ "$CLOCK_HZ" = 100 ] || c+=(--clock-hz "$CLOCK_HZ")
   [ "$PROBE" = 1 ] || c+=(--no-image-probe)
   [ "$NEG" = 0 ] || c+=(--negative-control)
+  [ "$RECORD_DEBUG" = 0 ] || c+=(--record-debug)
   [ -z "$LAUNCH" ] || c+=(--launch "$LAUNCH")
   [ -z "$READY_RE" ] || c+=(--ready-regex "$READY_RE")
   [ -z "$EXPECT" ] || c+=(--expect "$EXPECT")
   local e; for e in "${NODE_ENV[@]}"; do c+=(--node-env "$e"); done
+  for e in ${NODE_PARAMS[@]+"${NODE_PARAMS[@]}"}; do c+=(--node-param "$e"); done
   printf '%s\0' "${c[@]}"
 }
 if [ "$DRY" = 1 ]; then
   echo "# dry run: nothing is started"
   echo "input bag: $IN_BAG   backend: $BACKEND   stack: $STACK   precision: $PREC   score_thre: ${THR:-stock}   workspace: $WS   out: $OUT   container: $NAME   gpu: $SIM_GPU   negative control: $NEG"
   echo "guard: $([ "$BACKEND" = tensorrt ] && [ "$NEG" = 0 ] && echo "on, max $MAXA attempts" || echo "off (no retry for tt / negative control)")"
+  echo "node params: ${NODE_PARAMS[*]:-none}   workspace install read-only: $([ "$INSTALL_RO" = 1 ] && echo yes || echo no)"
+  [ "$RECORD_DEBUG" = 0 ] || echo "debug topics: recorded to debug.jsonl (bevformer_debug_recorder.py)"
   q "${START[@]}"
   mapfile -d '' -t IC < <(inside_cmd a1)
   q TTAW_AW_QUIET=1 "$SD/run.sh" --name "$NAME" --exec "${ENV_ARGS[@]}" -- "${IC[@]}"
@@ -244,8 +278,9 @@ fi
   echo "backend: $BACKEND   precision: $PREC   score_thre requested: ${THR:-stock 0.2}   container: $NAME   negative control: $NEG   rate: $RATE   delay: $DELAY   settle: $SETTLE   workspace: $WS"
   echo "param file passed through: ${PARAM_FILE:-none (stock-derived)}$([ -n "$PARAM_FILE" ] && echo "  sha256 $(sha256sum "$PARAM_FILE" | cut -d' ' -f1)")"
   echo "guard: $([ "$BACKEND" = tensorrt ] && [ "$NEG" = 0 ] && echo "on, max attempts $MAXA" || echo off)   tt url: ${TT_URL:--}"
+  echo "node params added to the parameter file copy and checked on the running node: ${NODE_PARAMS[*]:-none}   /ws/install bound read-only: $([ "$INSTALL_RO" = 1 ] && echo yes || echo no)"
   p3d_bevformer_provenance "$PREC" "$IN_BAG"
-  p3_scripts_provenance replay_bevformer.sh replay_bevformer_inside.sh replay_bevformer.launch.xml bevdet_recorder.py bevformer_trt_guard.py p3d_common.sh compare_detections.py
+  p3_scripts_provenance replay_bevformer.sh replay_bevformer_inside.sh replay_bevformer.launch.xml bevdet_recorder.py bevformer_trt_guard.py p3d_common.sh compare_detections.py $([ "$RECORD_DEBUG" = 0 ] || echo bevformer_debug_recorder.py)
   echo "host: $(hostname) nproc $(nproc) loadavg at start: $(cat /proc/loadavg)"
   echo "other ttaw-aw-* containers running at start:${stacks:- none}"
 } >"$OUT/provenance.txt" 2>&1
@@ -307,13 +342,14 @@ if [ -n "$SRC" ]; then
   python3 -I "$SD/bevformer_trt_guard.py" summary --run "$OUT" --expect "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("expected_outputs") or 15)' "$OUT/replay_meta.json" 2>/dev/null || echo 15)" \
     --ready-regex "${READY_RE:-$READY_DEF}" --json "$OUT/summary.json" --md "$OUT/summary.txt" >/dev/null 2>&1
 fi
-python3 -I - "$OUT" "$BACKEND" "$PREC" "${THR:-}" "$GUARD" "$ACC" "$N" "$MAXA" "$STACK" "${ATT_RC:-}" <<'PY'
+python3 -I - "$OUT" "$BACKEND" "$PREC" "${THR:-}" "$GUARD" "$ACC" "$N" "$MAXA" "$STACK" "${ATT_RC:-}" "$INSTALL_RO" ${NODE_PARAMS[@]+"${NODE_PARAMS[@]}"} <<'PY'
 import json, os, sys
-out, backend, prec, thr, guard, acc, n, maxa, stack, rc = sys.argv[1:11]
+out, backend, prec, thr, guard, acc, n, maxa, stack, rc, install_ro = sys.argv[1:12]
+node_params = dict(kv.split("=", 1) for kv in sys.argv[12:])
 r = json.load(open(out + "/retries.json")) if os.path.isfile(out + "/retries.json") else {}
 json.dump({"backend": backend, "stack": stack, "precision": prec, "score_threshold_requested": float(thr) if thr else None, "guard": guard == "1",
            "accepted_attempt": acc or None, "scored_attempts": int(n), "max_attempts": int(maxa), "retries": r.get("retries") if guard == "1" else None, "discard_reasons": r.get("discard_reasons") if guard == "1" else None,
-           "last_inside_exit_code": int(rc) if rc else None}, open(out + "/run_meta.json", "w"), indent=1)
+           "last_inside_exit_code": int(rc) if rc else None, "node_params": node_params, "ws_install_read_only": install_ro == "1"}, open(out + "/run_meta.json", "w"), indent=1)
 print("run: backend %s %s thr %s, guard %s, scored attempts %s, accepted %s, retries %s, discard reasons %s" % (backend, prec, thr or "stock", "on" if guard == "1" else "off", n, acc or "NONE", r.get("retries"), r.get("discard_reasons")))
 PY
 {

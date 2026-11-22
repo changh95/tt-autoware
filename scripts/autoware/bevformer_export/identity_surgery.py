@@ -7,6 +7,7 @@ import sys
 import onnx
 from onnx import helper
 
+EXPECTED_NODES = 4
 m = onnx.load(sys.argv[1])
 n_fix = 0
 for i, n in enumerate(m.graph.node):
@@ -16,7 +17,8 @@ for i, n in enumerate(m.graph.node):
 keep = [o for o in m.opset_import if o.domain != "org.pytorch.aten"]
 del m.opset_import[:]
 m.opset_import.extend(keep)
-onnx.save(m, sys.argv[2])
 print("identity_surgery: replaced %d no-op aten nodes by Identity" % n_fix)
-if n_fix != 4:
-    print("identity_surgery: WARNING expected 4 nodes (the reconnaissance run had 4)", file=sys.stderr)
+if n_fix != EXPECTED_NODES:      # a gate, not a warning: a graph that changed under the export must not produce a file silently (nothing is written)
+    print("identity_surgery: ERROR expected %d nodes (the reconnaissance run had %d), found %d: not writing %s" % (EXPECTED_NODES, EXPECTED_NODES, n_fix, sys.argv[2]), file=sys.stderr)
+    sys.exit(1)
+onnx.save(m, sys.argv[2])

@@ -10,7 +10,7 @@ Reading order for the lead: section 3 (a finding that changes the plan: the TT s
 
 | File | What |
 | --- | --- |
-| `scripts/autoware/ref_bevformer_cpu.py` | the package's fp32 CPU reference on the frames of a BEVFormer bag, fed as the stock node feeds its engine (runs inside the TT image, no device). Also: `--export-frames` (the request material of a bag), `--verify-dump` (this tool's port of the node's host arithmetic against the values the real node dumped), `--sca-capacity` (the SCA capacity of the node's per-frame calibrations), `--no-network` (the request path up to the network input), `--selftest` |
+| `scripts/autoware/ref_bevformer_cpu.py` | the package's fp32 CPU reference on the frames of a BEVFormer bag, fed as the stock node feeds its engine (runs inside the TT image, no device). Also: `--export-frames` (the request material of a bag), `--verify-dump` (this tool's port of the node's host arithmetic against the values the real node dumped), `--sca-capacity` (the SCA capacity of the node's per-frame calibrations), `--no-network` (the request path up to the network input), `--selftest`; wave 2: `--ref-time-source front_stamp` (section 12) |
 | `scripts/autoware/compare_bevformer.py` | NEW: the BEVFormer profile of the comparison. Imports `compare_detections.py` as a library and edits nothing in it |
 | `scripts/autoware/test_compare_bevformer.py` | 17 tests with synthetic data, including the proof that `compare_detections.py` is unaffected |
 | `scripts/autoware/bevformer_compare.sh` | `compare_bevformer.py` in a `--no-gpu` Autoware container over replay outputs, bags, run files or recorder directories (the twin of `bevdet_compare.sh`) |
@@ -161,7 +161,7 @@ What the profile changes against the default profile (the matching, the format-i
 | displacement | the median of the per-frame medians of (dx, dy), and the largest per-frame |dx|, |dy|: a `ref_time` difference between two runs shows as one common shift (section 2.2) |
 | default topic | `/tensorrt_bevformer/output_boxes` (the launch file of lane A); `--topic` overrides |
 
-Tests (`python3 scripts/autoware/test_compare_bevformer.py`, 17 tests, all pass; also `python3 scripts/autoware/compare_bevformer.py --selftest`): the profile and its score reader, bands and radius, the card rule and strict variant, velocity without `has_twist`, per-index rows, output 0 against later outputs, the common displacement of a constant 0.15 / -0.05 m shift recovered to 1e-6, a missing start (indices 0 and 1 reported missing, run not complete), the verdicts catching a filled `existence_probability` and a wrong frame id, the label histogram, the markdown, a command-line run on run files, and the reference's objects against the node's message fields.
+Tests (`python3 scripts/autoware/test_compare_bevformer.py`, 17 tests, all pass with numpy installed; without numpy, for example `python3 -I` on a bare host, three of them (the reference-objects test, the helper test and the byte-identity guard of item 3 of the proof below) are reported SKIP and 14 run; also `python3 scripts/autoware/compare_bevformer.py --selftest`): the profile and its score reader, bands and radius, the card rule and strict variant, velocity without `has_twist`, per-index rows, output 0 against later outputs, the common displacement of a constant 0.15 / -0.05 m shift recovered to 1e-6, a missing start (indices 0 and 1 reported missing, run not complete), the verdicts catching a filled `existence_probability` and a wrong frame id, the label histogram, the markdown, a command-line run on run files, and the reference's objects against the node's message fields.
 
 **Proof that `compare_detections.py` is unaffected** (it is not edited; VERIFIED):
 
@@ -376,7 +376,7 @@ python3 scripts/autoware/bevformer_jpeg_sensitivity.py run --out $TTAW_HOME/logs
 python3 scripts/autoware/bevformer_jpeg_sensitivity.py analyze --out $TTAW_HOME/logs/phase3d/ref      # -> jpeg_sensitivity.{json,md} (variants against lossless)
 ```
 
-or one run by hand (section 2). `--transport jpeg:95` is the deployment pass's pixels; `--ref-latency-s` the delay of the `ref_time` model (default 0.003 s after the first message of the next set), `--ref-times FILE` per-output `ref_time` values (the TT node's own log, or the fit below).
+or one run by hand (section 2); with the node parameter `ref_time_source=front_stamp` add `--ref-time-source front_stamp` (no `--ref-latency-s`, no `--ref-times`: section 12). `--transport jpeg:95` is the deployment pass's pixels; `--ref-latency-s` the delay of the `ref_time` model (default 0.003 s after the first message of the next set), `--ref-times FILE` per-output `ref_time` values (the TT node's own log, or the fit below).
 
 **Request material of a bag** (what the node sends, for adapter tests and the contract check; no torch, seconds):
 
@@ -416,3 +416,154 @@ Which serve profile runs (`fast` or `accurate`) cannot be read over HTTP: the ap
 * `frames.json` of the export (`ttaw-bevformer-frames/1`): per frame `calibration`, `stream.T_world_from_ego`, `ego`, `can_bus_node`, images by file name. A TT adapter test can send exactly these requests.
 * compare.json: `comparisons[i].bevformer.verdicts.{frame_id_is_LIDAR_TOP, existence_probability_zero_everywhere, has_twist_false_everywhere}` are the format checks of the BEVFormer messages; `.complete` is true only when all 15 outputs are paired.
 
+## 11. Review corrections (wave 2)
+
+Four independent reviewers read the wave-1 files of this page. Each claim was re-checked first; what changed:
+
+* `bevformer_jpeg_sensitivity.py`, module docstring (scripts-measure W1, reference-bag-contract W1, both confirmed): it said the `--latency-variants` move the `ref_time` delay "by -4.5 ms and +5.5 ms". The code (`LATENCIES`) and section 6 of this page were right: 0.000 s and 0.010 s, that is -3 ms and +7 ms from the default 0.003 s. The docstring now says so, and adds the range actually fitted (VERIFIED from `ref_times/<seq>/ref_times.json`: 0.5 to 12 ms on bag 019, -1.5 to 6 ms on bag 090, that is -4.5 to +9 ms from the default); the two test points are asymmetric because a delivery slower than modelled is likelier than a faster one. No number of section 6 changes.
+* `test_compare_bevformer.py` (scripts-measure W5, confirmed for a Python without numpy; `python3` of this host has numpy in the user site, `python3 -I` does not): the numpy-dependent imports are optional and the three tests that need them are reported SKIP instead of stopping the run. With numpy: 17 tests, 0 failed (VERIFIED, also through `compare_bevformer.py --selftest`); `python3 -I`: 17 tests, 0 failed, 3 SKIPPED. The sentence about the tests in section 5 is corrected accordingly.
+* Statements of the reviewers that confirm this page (REPORTED by them, not re-run in wave 2; no change): bag sha256 and sizes, the reference object counts, the 136 checks of the bag checker, the contract-check rehearsals and negative controls, the SCA capacity numbers, the JPEG sensitivity numbers, the floors table, the identity of the five older bag tracks.
+
+## 12. Addendum (wave 2): reference with ref_time = front stamp
+
+Written 2026-11-22 (task ref-front of wave 2). **Nothing here touched the Tenstorrent chip, a TT server, `tt-smi` or `/dev/tenstorrent`** (every container ran without `--device`; the runs print `device_nodes_visible: []`; no TT server was started, port 20000 untouched, no container of the owner touched). `aw_ws` and `aw_ws_tt` were not modified. Tags: **VERIFIED** = seen in command output in this task (including numbers read from the files of the other wave 2 tasks), **REPORTED** = read in a document, **INFERENCE** = derived, not measured.
+
+Why: decision L3 of `bevformer-decisions.md` runs both backends of the gated cells with the node parameter `ref_time_source=front_stamp` (patch 0005). Under the stock `now` the reference had to MODEL the node's `ref_time` (section 2.2), and the model error (3 to 5 ms) was the floor of every reference-against-baseline comparison (section 6.2). With `front_stamp` the node's `ref_time` is a value in the bag, so the reference can compute it and nothing has to be modelled.
+
+### 12.1 What was added to `ref_bevformer_cpu.py`
+
+* **`--ref-time-source {node-model,front_stamp}`**, default `node-model`. It acts in a run, in `--export-frames` and in `--sca-capacity`.
+  * `node-model` is the behaviour of waves 1 and 2 so far (a model of the stock `now()`; `--ref-latency-s`, `--ref-times`).
+  * `front_stamp` mirrors patch 0005 line for line (read in the patch and in the stock node, `bevformer_node.cpp`): `rclcpp::Time ref_time = ref_time_front_stamp_ ? rclcpp::Time(msg_f_img->header.stamp) : this->now();`. `msg_f_img` is the second argument of the callback, bound to `~/input/topic_img_f`, which the launch file remaps to the CAM_FRONT image (read in `bevformer.launch.xml`; the same stamp is the output header stamp and the run-file frame key). The output k therefore has `ref_time` = the header stamp of the CAM_FRONT image of key frame k, **in exact integer nanoseconds**. The node then does `canTransform` / `lookupTransform("world", "base_link", ref_time)` for the ego pose (can_bus, `T_world_from_ego`), and `calculateSensor2LidarTransformsFromTF` looks up the same transform at each camera's own stamp (CAM_FRONT at `ref_time` itself, so the front camera does not move relative to LIDAR_TOP; the other cameras are stamped -50.1 ms (CAM_BACK) to +31.3 ms (CAM_BACK_RIGHT) from it, the same offsets in every key frame of both bags, VERIFIED from the bag headers) and composes `sensor2lidar` with the static `base_link <- CAM_*` and `base_link <- LIDAR_TOP`. The reference uses the arithmetic that sections 2 and 2.1 already verified; only the time argument changed.
+  * The lookups use integer nanoseconds (`NodeHost.pose_at_ns`): `rclcpp::Time` gives tf2 integer nanoseconds, while a float64 of seconds holds a 1.56e9 s stamp only to 0.24 us (a rounding of up to 0.12 us, about 1 um of ego motion at 11 m/s; measured 1.1e-6 m, section 12.2). The `node-model` path keeps its float-second round trip on purpose: its output is the base of the wave 1 floors and stays byte-identical (below).
+  * Nothing is modelled under `front_stamp`: `--ref-latency-s` and `--ref-times` are an error with it (not silently ignored), and `--fit-ref-time` (which estimates a modelled `ref_time`) is refused. With `--sets all` the last key frame uses its own front stamp (no extrapolation; the TF of both bags reaches it; the node never publishes that set).
+  * Output fields only in `front_stamp` runs: `ref_time_ns` (exact) per frame in `ref_run_info.json` and `frames.json`, `ref_time_source` in the run info and the run file's meta, `ref_latency_s: null`. `ref_time_s` stays (rounded to 0.1 ms in the run info, as before). A `node-model` run has exactly the keys and values it had.
+* **`--verify-dump` reads the parity dump of patch 0005** (`tt.parity_dump_dir`, files `frame_NNNN.json`) next to the older `f<nnn>.json` format. With `--ref-time-source front_stamp` the dump's `ref_time` is NOT taken: it is computed here and compared with the node's front stamp (0 ns allowed), so `ref_time`, the ego pose at it, `sensor2lidar` and the can_bus are tested end to end against the real node.
+* `--selftest`: 28 checks before, **42 now (14 new, all ok)**: front stamp in exact nanoseconds, the pose at that stamp, CAM_FRONT sees no ego motion, a camera 40 ms earlier sits behind by that motion, a refused `ref_time_s`, an unknown source, a front stamp outside the TF (the node publishes nothing), `pose_at_ns` exact at a 1.56e9 s stamp (error 0 m, the float path 6.8e-7 m), and the option rules. `test_compare_bevformer.py` (which runs the selftest): 17 tests, 0 failed.
+
+### 12.2 The default is unchanged, and the new mode agrees with the real node (VERIFIED)
+
+**Byte identity of the default** (the script of git HEAD against the edited one, the same container, `--stream-id fixed`, bag 019; scratch `$TTAW_HOME/tmp/p3d/ref_front/byteid/`):
+
+| mode (default source) | result |
+| --- | --- |
+| `--no-network --transport jpeg:95` | `ref_run_info.json` equal in every key and value except `total_wall_s` |
+| `--export-frames --max-frames 2 --ref-latency-s 0.007` | `frames.json` byte-identical (14,331 bytes) and the 12 `.npy` files byte-identical |
+| network run, 2 frames, 16 threads | frames and objects of `detections_run.json` and of `s0.2/` identical, `detections_ext.json` byte-identical (57,817 bytes), `ref_run_info.json` rows equal; `detections_run.json` differs only in the wall and CPU seconds of its meta |
+| `--sca-capacity` (default source) | 019 largest camera 6,002 of 6,144 cells, margin 2.3 %, 0 refused; 090 6,258 (-1.9 %), 14 refused: the numbers of section 3 |
+
+**The new mode against the real patched node.** The parity dumps of two plumbing runs of the other tasks, made by the patched node with `ref_time_source: front_stamp` (their `tt_parity.param.yaml` says so) on the two bags with a stub server: `logs/phase3d/plumbing/20261122T094210Z_front019/tt_parity_parity` and `.../20261122T094009Z_front090/tt_parity_parity` (15 frames each). `ref_bevformer_cpu.py --verify-dump DIR --ref-time-source front_stamp` (TT image, output `$TTAW_HOME/tmp/p3d/ref_front/verify_dump/`):
+
+| quantity | 019 worst | 090 worst | tolerance |
+| --- | --- | --- | --- |
+| `ref_time` computed here minus the node's front stamp | 0 ns | 0 ns | 0 ns |
+| node's own `ref_time_s` minus that stamp | 0 s | 0 s | 1e-6 s |
+| ego position at `ref_time` | **0** m (identical doubles) | **0** m | 1e-5 |
+| ego quaternion | 5.2e-11 | 2.2e-12 | 1e-7 |
+| `sensor2lidar` rotation / translation | 3.0e-8 / 5.8e-8 m | 3.0e-8 / 5.8e-8 m | 1e-6 / 1e-4 |
+| initial can_bus (18 slots) | 1.5e-5 | 4.8e-7 | 1e-3 |
+| `lidar2img` from the package's formula, relative | 6.7e-6 | 4.1e-7 | 1e-5 |
+| the six camera stamps of the n-th-image pairing | 15 of 15 | 15 of 15 | all |
+
+Both end `verify-dump: PASS`. A control: the same 019 dump through the `node-model` arithmetic (the dump's float `ref_time_s` as the time) gives an ego position difference of 1.1e-6 m and a `lidar2img` difference of 2.6e-5, over its tolerance (`EXCEEDED`): the exact-nanosecond path is the one that equals the node. The dump carries K as doubles and the reference rounds K to float32 as the stock node's design does (section 2): the largest difference is 5.6e-5 px on fx near 1,000, 6e-8 relative (INFERENCE: negligible; it exists in both modes).
+
+**What `front_stamp` changes in the fed numbers** (no network, `ref_run_info.json` of both modes): the modelled `now()` was 0.5027 to 0.5033 s (019, mean 0.5030) and 0.5028 to 0.5032 s (090) after the front stamp. `--sca-capacity` with `front_stamp`: 019 largest camera **5,686** of 6,144 cells (margin 7.5 %), 090 **5,684** (7.5 %), 0 of 15 sets refused on both (decision L3's 7.5 % margin). Silent identity camera poses: 0 in all 30 frames; the largest can_bus difference between the package's request path and the node's vector 1.3e-5 (019) and 1.6e-5 (090); quaternion w 0.417 to 0.450 and 0.984 to 0.986 (positive).
+
+### 12.3 The runs
+
+`$TTAW_HOME/logs/phase3d/ref_front/<seq>/<variant>/` (new directory; `logs/phase3d/ref/` was not touched). One container per run, 16 threads (`OMP_NUM_THREADS=16`, `--threads 16`), no device, one run at a time, decode threshold 0.1, one stream id per bag (`ttaw-ref-front-<seq>`), image `tt-model/bevformer-p150:1d6a797b9128`, weights sha256 `51ba3128...c95d7` in every run info:
+
+```
+docker run --rm --user 0:0 --entrypoint python3 -e PYTHONPATH=/opt/tt-metal -e OMP_NUM_THREADS=16 -e TTAW_IMAGE_TAG=tt-model/bevformer-p150:1d6a797b9128 \
+    -v $TTAW_HOME/data/bags/pandaset_<seq>_bevformer:/ttaw_in:ro -v $PWD/scripts/autoware:/ttaw_scripts:ro -v ~/.cache/huggingface/hub:/ttaw_hf:ro -v $OUT:/ttaw_out \
+    tt-model/bevformer-p150:1d6a797b9128 /ttaw_scripts/ref_bevformer_cpu.py --bag /ttaw_in --out /ttaw_out --transport lossless|jpeg:95|jpeg:90 --threads 16 \
+    --label <variant> --ref-time-source front_stamp --decode-threshold 0.1 --stream-id ttaw-ref-front-<seq>
+```
+
+| bag | variant | pixels | objects (>= 0.2) | wall s | CPU s |
+| --- | --- | --- | --- | --- | --- |
+| 019 | `lossless` | as in the bag | 1,550 (857) | 151.3 | 1,954 |
+| 019 | `lossless_r2` | as in the bag (repeat) | 1,550 (857) | 149.9 | 1,937 |
+| 019 | `jpeg_q95` | JPEG q95 through PIL | 1,522 (846) | 156.4 | 1,985 |
+| 019 | `jpeg_q90` | JPEG q90 | 1,485 (845) | 146.1 | 1,893 |
+| 090 | `lossless` | as in the bag | 1,513 (702) | 155.6 | 1,983 |
+| 090 | `lossless_r2` | as in the bag (repeat) | 1,513 (702) | 156.5 | 1,991 |
+| 090 | `jpeg_q95` | JPEG q95 | 1,493 (699) | 156.8 | 1,992 |
+| 090 | `jpeg_q90` | JPEG q90 | 1,503 (706) | 151.3 | 1,940 |
+
+15 frames each (the 15 outputs of the node), 8 of 8 runs rc 0, 146 to 157 s per run. The run directories hold `detections_run.json`, `s0.2/detections_run.json`, `detections_ext.json`, `ref_run_info.json`, `console.txt`. The first run (019 `lossless`) started before the last edits of the `--verify-dump` code and docstring of the script; the run path did not change, and the final script (sha256 `53ac1ff7...f12b94`) reproduces its first two frames exactly (VERIFIED, `$TTAW_HOME/tmp/p3d/ref_front/final2`). The driver script is a scratch file (`$TTAW_HOME/tmp/p3d/ref_front/runs.sh`), not in git.
+
+### 12.4 Determinism (VERIFIED)
+
+`lossless` and `lossless_r2` of each bag (two containers, same command, 16 threads) are **bit-identical**:
+
+| | 019 | 090 |
+| --- | --- | --- |
+| frames of `detections_run.json` (every field of every object, parsed) | equal, 1,550 objects | equal, 1,513 objects |
+| `detections_ext.json` (the network floats of every object), sha256 | equal, `3bffeb95...6c19bf` | equal, `a6b8acff...82d5a0` |
+| `s0.2/` frames | equal | equal |
+| the fed numbers per frame (`ref_time_ns`, can_bus step, `lidar2img_sum`, ...) | equal | equal |
+| `compare_bevformer.py`, `reffs_r2` against `reffs` | recall = precision = 1.0000, every error 0.0000 | same |
+
+The wave 1 reference was bit-repeatable too (section 6). What is new is that no input is modelled any more: `ref_time` is a value read from the bag, so the run needs no fit and reads no baseline output.
+
+### 12.5 Sanity: the reference against the fp32 TensorRT cells with `front_stamp` (VERIFIED)
+
+The cells were made by the task trt-front, `$TTAW_HOME/logs/phase3d/trt_front/p<seq>_fs_fp32_r<n>` (patched node, backend `tensorrt`, fp32 engine, `ref_time_source=front_stamp`, rate 0.5, score threshold 0.1; `matrix.log` shows each cell with `exit 0; accepted a1 ... retries 0`). They were complete when this task's runs ended (the background poll of this task saw the r1 cell of both bags at 20:41 KST, so no waiting was needed); the cells used are r1, r2 and r3 of both bags, each with its `exit 0` line in `matrix.log` when the comparison ran (about 20:46 KST; the 090 comparison was first run with r1 and r2 and rerun with r3 as soon as that cell had finished: same numbers). Compared with `bevformer_compare.sh` (Autoware container without GPU; A = the TensorRT cell, B = the reference; band ge0.2 class aware, card rule at 0.5 m; output `$TTAW_HOME/logs/phase3d/ref_front/compare/{019,090}/compare.{json,md}`, 15 outputs of 15 paired in every row):
+
+| bag | pair | recall / precision 0.5 m | recall / precision 1.0 m | strict recall / precision 0.5 m | score err p95 / max | centre err p50 / p95 / max m | yaw err p95 rad | velocity err p95 m/s | class agreement | common shift dx / dy m |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 019 | `reffs` vs `b32fs_r1` | **1.0000 / 1.0000** | 1.0000 / 1.0000 | 0.9942 / 1.0000 | 0.0046 / 0.1238 | 0.0026 / 0.0137 / 0.1042 | 0.0075 | 0.0103 | 1.0000 | 0.0002 / -0.0001 |
+| 019 | `reffs` vs `b32fs_r2`, `b32fs_r3` | the same numbers as r1 | | | | | | | | |
+| 090 | `reffs` vs `b32fs_r1` | **1.0000 / 1.0000** | 1.0000 / 1.0000 | 0.9986 / 0.9957 | 0.0034 / 0.1463 | 0.0020 / 0.0114 / 0.1267 | 0.0026 | 0.0038 | 0.9987 | 0.0001 / 0.0000 |
+| 090 | `reffs` vs `b32fs_r2`, `b32fs_r3` | the same numbers as r1 | | | | | | | | |
+
+(`reffs` = `ref_front/<seq>/lossless`; `b32fs_rN` = the fp32 `front_stamp` cell, repeat N.) Objects: 019 reference 1,550 against 1,548 of the cell, 090 1,513 against 1,512.
+
+**Against what wave 1 expected** (section 7, stock timing, 0.1 threshold, band ge0.2, 0.5 m):
+
+| bag | `ref` vs `b32` (model `ref_time`, stock `now` cells) | `reffit` vs `b32` (`ref_time` fitted to that baseline's boxes) | **`reffs` vs `b32fs_r1` (this task)** |
+| --- | --- | --- | --- |
+| 019 | 0.9965 / 0.9953, centre p50 / p95 0.030 / 0.105 m | 1.0000 / 0.9988, 0.008 / 0.032 m | **1.0000 / 1.0000**, 0.0026 / 0.0137 m |
+| 090 | 0.9985 / 0.9985, 0.040 / 0.096 m | 1.0000 / 1.0000, 0.013 / 0.045 m | **1.0000 / 1.0000**, 0.0020 / 0.0114 m |
+
+The `front_stamp` reference is **not worse than expected: it is better than the expected 0.9965 / 0.9953 and 0.9985 / 0.9985, and better than the fitted reference of wave 1**, so no investigation of the `ref_time` arithmetic or the TF interpolation was needed (the arithmetic is also checked against the node's own values in 12.2). What remains between the CPU fp32 reference and the TensorRT fp32 engine is the numerical difference of the network alone: centre error p95 1.4 cm and 1.1 cm, the largest 10 cm and 13 cm, score error p95 0.005 and 0.003 (maximum 0.12 and 0.15, boxes near a score threshold), no common shift (0.2 mm), class agreement 1.0000 and 0.9987. The strict reading (both lists cut at 0.2 first) is 0.9942 / 1.0000 and 0.9986 / 0.9957.
+
+**The TensorRT fp32 cells repeat exactly under `front_stamp`** (VERIFIED): the object lists of `p019_fs_fp32_r1`, `r2`, `r3` are equal to the last digit of every field (1,548 objects in 15 outputs) and so are `p090_fs_fp32_r1`, `r2` and `r3` (1,512 objects); `compare_bevformer.py` gives recall = precision = 1.0000 and every error 0.0000 for the four repeat pairs (r2 and r3 against r1, on each bag). So **the noise floor of the TensorRT fp32 baseline under `front_stamp` is zero in these cells**, as that of the reference (12.4). INFERENCE: the repeat differences of wave 1 (`b32r` against `b32`: 0.995 / 0.994 on 019 and 0.997 / 0.997 on 090) came from the jitter of the stock node's `now()` and not from the engine; item 3 of the reading in section 7 ("the flips are TensorRT's own non-determinism, TF32 math and atomics") is not supported by these cells and should be read as superseded. That is the measured fact for the fp32 engine on these two bags, this GPU and these three repeats of each; it says nothing about the fp16 engine, which this task did not compare.
+
+### 12.6 The JPEG sensitivity with `front_stamp` (VERIFIED)
+
+The reference on JPEG pixels against the reference on lossless pixels (`bevformer_jpeg_sensitivity.py analyze --out $TTAW_HOME/logs/phase3d/ref_front --seqs 019 090`, written to `ref_front/jpeg_sensitivity.{md,json}`; band ge0.2, class aware, card rule at 0.5 m; wave 1 values of section 6.1 in the last column, `ref_time` modelled there):
+
+| bag | variant | recall / precision 0.5 m | recall / precision 1.0 m | strict recall / precision 0.5 m | score err p95 / max | centre err p95 / max m | yaw err p95 rad | velocity err p95 m/s | class agreement | wave 1 recall / precision 0.5 m |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 019 | jpeg q95 | 0.9942 / 0.9976 | 0.9977 / 0.9988 | 0.9557 / 0.9681 | 0.0511 / 0.6313 | 0.2437 / 0.4763 | 0.1701 | 0.1736 | 0.9986 | 0.9860 / 0.9884 |
+| 019 | jpeg q90 | 0.9697 / 0.9763 | 0.9918 / 0.9941 | 0.9230 / 0.9361 | 0.0885 / 0.6408 | 0.2917 / 0.4660 | 0.3039 | 0.3212 | 0.9971 | 0.9802 / 0.9821 |
+| 090 | jpeg q95 | 0.9957 / 0.9943 | 0.9986 / 0.9986 | 0.9644 / 0.9685 | 0.0391 / 0.2648 | 0.2079 / 0.4980 | 0.0807 | 0.1251 | 0.9817 | 0.9970 / 0.9970 |
+| 090 | jpeg q90 | 0.9858 / 0.9887 | 0.9972 / 0.9958 | 0.9573 / 0.9518 | 0.0626 / 0.5113 | 0.2740 / 0.4800 | 0.1104 | 0.1439 | 0.9835 | 0.9897 / 0.9925 |
+
+The JPEG effect is of the same size as in wave 1 (q95: 0.4 to 0.6 % of the matches at 0.5 m; q90: 1.1 to 3 %; the changes are in the objects near the 0.2 threshold). Against wave 1, q95 on 019 is better (recall 0.994 against 0.986) and on 090 equal within 0.2 % (0.996 against 0.997), and q90 is worse on both (0.970 against 0.980 on 019, 0.986 against 0.990 on 090); the two runs of a pair in wave 1 both used a modelled `ref_time`, so this is not a like-for-like difference. The object count changes by -1.8 % (019 q95), -4.2 % (019 q90), -1.3 % (090 q95), -0.7 % (090 q90). By output index the lowest recall of q95 is 0.968 (019, output 6) and 0.972 (090, output 13), of q90 0.896 (019, output 1) and 0.957 (090, output 9); output 0 (no history) is 1.000 / 1.000 for q95 on both bags and does not fall with the index (outputs 1 and later: q95 0.994 / 0.995 and 0.996 / 0.991): the recurrent history does not make a JPEG difference grow in these 15 outputs. The common shift is at most 3 mm in dx and 7 mm in dy.
+
+The JPEG reference against the TensorRT fp32 cell (`refj95` and `refj90` against `b32fs_r1`; `compare/<seq>/`) is the JPEG effect on top of the network difference of 12.5: 019 q95 0.9942 / 0.9976, q90 0.9710 / 0.9763 (centre error p50 / p95 0.051 / 0.239 m and 0.071 / 0.295 m); 090 q95 0.9943 / 0.9928, q90 0.9857 / 0.9887 (0.051 / 0.206 m and 0.063 / 0.275 m). Wave 1's `refj95` against the stock-timing `b32` was 0.9861 / 0.9872 (019) and 0.9912 / 0.9925 (090). The numbers are within 0.15 % of the reference-only table above, i.e. the cell adds almost nothing to the JPEG effect: the network difference is far below it (12.5).
+
+### 12.7 What this changes in the earlier sections and what it does not
+
+* Sections 2 to 7 describe the `node-model` source and stay true for the stock-timing cells (`ref_time_source=now`): those cells keep their `ref_time` floor of 3 to 5 ms (section 6.2) and their repeat noise. For the gated cells (`front_stamp`, decision L3) the reference has no `ref_time` floor and the TensorRT fp32 baseline no repeat noise (12.4, 12.5); the floors that remain are the network difference reference against TensorRT fp32 (12.5) and the JPEG effect (12.6). A margin for an acceptance criterion on those cells should be set from these numbers, not from the section 7 table: that decision (L11) is the lead's and is not taken here.
+* The TT backend is still unmeasured: when a TT run with `ref_time_source=front_stamp` exists, `reffs` (lossless) and `refj95` (the deployment pixels) are its references and the pair `tt:reffs` has no modelled input.
+* Limits: two bags and 15 outputs each; no labels, so no accuracy against ground truth; one GPU model; the reference is PyTorch fp32 on the CPU, not TensorRT; the TensorRT cells used are fp32 `front_stamp` r1 to r3 of both bags (the fp16 cells, the stock-timing cells and the rate 1.0 cells were not compared here).
+* Not done: no edit of any file other than `scripts/autoware/ref_bevformer_cpu.py` and this page; nothing committed or pushed (the lead commits).
+
+### 12.8 Commands
+
+```
+# reference run, ref_time = front stamp (heavy: about 2.6 min per bag on 16 threads); the container command of section 2 with
+#   --ref-time-source front_stamp        (no --ref-latency-s, no --ref-times)
+# the arithmetic against the parity dump of the real patched node (seconds, TT image, no weights)
+docker run --rm --user 0:0 --entrypoint python3 -e PYTHONPATH=/opt/tt-metal -v $BAG:/ttaw_in:ro -v $PWD/scripts/autoware:/ttaw_scripts:ro -v $DUMP:/ttaw_dump:ro tt-model/bevformer-p150:1d6a797b9128 \
+    /ttaw_scripts/ref_bevformer_cpu.py --bag /ttaw_in --verify-dump /ttaw_dump --ref-time-source front_stamp
+# the SCA capacity under front_stamp (seconds)
+... /ttaw_scripts/ref_bevformer_cpu.py --bag /ttaw_in --sca-capacity --ref-time-source front_stamp
+# the sanity comparison
+scripts/autoware/bevformer_compare.sh --out $OUT --name ttaw-p3d-reffront-cmp-019 --run reffs=$TTAW_HOME/logs/phase3d/ref_front/019/lossless --run b32fs_r1=$TTAW_HOME/logs/phase3d/trt_front/p019_fs_fp32_r1 --pair reffs:b32fs_r1:cross
+python3 scripts/autoware/bevformer_jpeg_sensitivity.py analyze --out $TTAW_HOME/logs/phase3d/ref_front --seqs 019 090
+```

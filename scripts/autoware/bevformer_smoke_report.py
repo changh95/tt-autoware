@@ -227,7 +227,7 @@ def main():
         for lg in logs:
             ls = node_lines(lg)
             t0 = ls[0][0] if ls else None
-            t1 = next((t for t, m in ls if m.startswith("BEVFormer initialization complete")), None)
+            t1 = next((t for t, m in ls if "BEVFormer Node Initialization Complete" in m), None)      # the line the replay harness waits for (p3d_common.sh P3D_TRT_READY_RE); it follows 'BEVFormer initialization complete' by about 3 ms
             if t0 and t1:
                 ready.append(t1 - t0)
         P["node_start_to_initialised_s"] = st(ready, 2)

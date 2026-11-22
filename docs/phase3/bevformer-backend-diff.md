@@ -4,14 +4,14 @@ Pinned universe `9ceaccf026c3`; patch `0005-bevformer-tt-backend.patch` (15 file
 
 | Row | Content | Files | Added | Removed | Raw | Code | Raw -w | Code -w |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| H1 | new adapter files (`src/tt_backend.hpp`, `src/tt_backend.cpp`) | 2 | 1330 | 0 | 1330 | 1129 | 1330 | 1129 |
-| H2 | edits in existing production files (`bevformer_node.cpp`/`.hpp`, CMakeLists.txt, package.xml) | 4 | 372 | 1 | 373 | 333 | 373 | 333 |
-| **H** | **Autoware node, production code (H1 + H2)** | 6 | 1702 | 1 | **1703** | **1462** | 1703 | 1462 |
-| T | tests (gtest, fake server, fixtures, generator) and README section | 9 | 4013 | 0 | 4013 | 3646 | 4013 | 3646 |
+| H1 | new adapter files (`src/tt_backend.hpp`, `src/tt_backend.cpp`) | 2 | 1335 | 0 | 1335 | 1131 | 1335 | 1131 |
+| H2 | edits in existing production files (`bevformer_node.cpp`/`.hpp`, CMakeLists.txt, package.xml) | 4 | 373 | 1 | 374 | 333 | 374 | 333 |
+| **H** | **Autoware node, production code (H1 + H2)** | 6 | 1708 | 1 | **1709** | **1464** | 1709 | 1464 |
+| T | tests (gtest, fake server, fixtures, generator) and README section | 9 | 4082 | 0 | 4082 | 3710 | 4082 | 3710 |
 | C | `autoware_tt_client` (unchanged by Phase 3d) | 0 | | | 0 | | | |
 | G1 | glue: build / patch tooling (overlay_sync.sh, build_bevformer_node.sh, make_tt_bevformer_param.py + test, bevformer_abi_check.sh, this script) | 6 | | | 795 | 641 | | |
-| G2 | glue: the plumbing harness (the stub server, bevformer_node_plumbing.sh); the comparison harness of the later lanes is not counted here | 2 | | | 710 | 605 | | |
-| F | H + T + C + G | | | | 7221 | 6354 | | |
+| G2 | glue: the plumbing harness (the stub server, bevformer_node_plumbing.sh); the comparison harness of the later lanes is not counted here | 2 | | | 711 | 606 | | |
+| F | H + T + C + G | | | | 7297 | 6421 | | |
 | B1 | NOT removed: the package's OWN TensorRT/CUDA code (`wc -l`): the engine wrapper `src/bevformer_inference_engine.cpp/.hpp` (1003 lines, 2 files) and the plugin library `TensorRT/` (6565 lines, 20 files: multi-scale deformable attention, modulated deformable conv, rotate); kept, not called under tt | 22 | | | 7568 | | | |
 | B2 | NOT removed: the package's other host code in `src/` (`wc -l`, 25 files: ROS node, OpenCV pre-processing pipeline, post-processor, data manager, markers); the tt path calls only `processCanBus` of it (and, with the parity dump, the pre-processor) | 25 | | | 3837 | | | |
 
@@ -19,12 +19,12 @@ Per file (patch 0005):
 
 | File | Added | Removed | Code |
 | --- | --- | --- | --- |
-| `CMakeLists.txt` | 19 | 0 | 15 |
+| `CMakeLists.txt` | 20 | 0 | 15 |
 | `README.md` | 38 | 0 | 31 |
 | `package.xml` | 7 | 0 | 7 |
 | `src/bevformer_node.cpp` | 312 | 1 | 286 |
 | `src/bevformer_node.hpp` | 34 | 0 | 25 |
-| `src/tt_backend.cpp` | 996 | 0 | 918 |
+| `src/tt_backend.cpp` | 1001 | 0 | 920 |
 | `src/tt_backend.hpp` | 334 | 0 | 211 |
 | `test/data/bevformer_calib_fixture.json` | 100 | 0 | 100 |
 | `test/data/bevformer_ego_fixture.json` | 32 | 0 | 32 |
@@ -32,8 +32,8 @@ Per file (patch 0005):
 | `test/data/bevformer_reply_empty.json` | 38 | 0 | 38 |
 | `test/data/bevformer_reply_sample.json` | 403 | 0 | 403 |
 | `test/data/gen_bevformer_fixtures.py` | 107 | 0 | 81 |
-| `test/fake_bevformer_server.py` | 884 | 0 | 771 |
-| `test/tt_backend_test.cpp` | 2405 | 0 | 2184 |
+| `test/fake_bevformer_server.py` | 945 | 0 | 828 |
+| `test/tt_backend_test.cpp` | 2413 | 0 | 2191 |
 
 Glue files counted (against `5d5e0a8`):
 
@@ -44,7 +44,7 @@ Glue files counted (against `5d5e0a8`):
 - `scripts/autoware/bevformer_abi_check.sh` (new): 98 raw, 71 code
 - `scripts/autoware/count_backend_diff_bevformer.sh` (new): 327 raw, 261 code
 - `scripts/autoware/bevformer_stub_server.py` (new): 175 raw, 159 code
-- `scripts/autoware/bevformer_node_plumbing.sh` (new): 535 raw, 446 code
+- `scripts/autoware/bevformer_node_plumbing.sh` (new): 536 raw, 447 code
 
 Shared files of the pinned package that the patch edits (`wc -l` before): `src/bevformer_node.cpp` 703, `src/bevformer_node.hpp` 213, `CMakeLists.txt` 193, `package.xml` 44.
 

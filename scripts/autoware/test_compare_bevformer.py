@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """test_compare_bevformer.py - tests of compare_bevformer.py (the BEVFormer profile that uses compare_detections.py as a library) with SYNTHETIC data only: no ROS, no bag, no chip, no GPU, no torch.
-Run on any host python3 with numpy:
+Run on any host python3:
 
     python3 scripts/autoware/test_compare_bevformer.py
+
+numpy is needed by only three tests: test_reference_objects_are_what_the_node_publishes and test_ref_helpers (they import ref_bevformer_cpu.py) and
+test_install_uninstall_restores_the_module_and_the_default_profile_is_byte_identical (it calls test_compare_bevdet.py, which imports ref_bevdet_cpu.py). Without numpy (for example python3 -I on a bare host)
+those three are reported as SKIP, never as PASS, and the other tests run; the exit code is 0 only if no test failed, so a run with SKIP lines is a partial run (check the summary line).
 
 PROOF THAT compare_detections.py IS UNAFFECTED (it is not edited by this lane): (1) installing and uninstalling the profile restores every function and the profile table of the module object; (2) the default
 profile gives the byte-identical output of the regression guard of test_compare_bevdet.py (GOLDEN_SHA256 of the tool before the BEVDet additions) before, and after, a complete BEVFormer comparison in the same
@@ -24,8 +28,18 @@ import compare_detections as cd  # noqa: E402
 
 ORIG = {"read_recorder_jsonl": cd.read_recorder_jsonl, "obj_from_msg": cd.obj_from_msg, "compare_pair": cd.compare_pair, "render_extras": cd.render_extras, "read_run_file": cd.read_run_file, "profiles": sorted(cd.PROFILES)}
 import compare_bevformer as cb  # noqa: E402
-import ref_bevformer_cpu as rf  # noqa: E402
-import test_compare_bevdet as tb  # noqa: E402  (its build_default_scenario / GOLDEN_SHA256 are the regression guard of the default profile)
+try:
+    import ref_bevformer_cpu as rf  # noqa: E402
+except ModuleNotFoundError as _e:       # numpy (imported by ref_bevformer_cpu) is missing: the two tests that need the module are skipped, not passed
+    if _e.name != "numpy":
+        raise
+    rf = None
+try:
+    import test_compare_bevdet as tb  # noqa: E402  (its build_default_scenario / GOLDEN_SHA256 are the regression guard of the default profile)
+except ModuleNotFoundError as _e:       # numpy again (test_compare_bevdet imports ref_bevdet_cpu): the guard test is skipped, not passed
+    if _e.name != "numpy":
+        raise
+    tb = None
 
 T0 = 1_557_540_817_350_004_053
 PERIOD = 500_100_000
@@ -84,6 +98,7 @@ def test_import_changes_nothing():
 
 
 def test_install_uninstall_restores_the_module_and_the_default_profile_is_byte_identical():
+    need_tb()
     tb.test_default_profile_is_byte_identical()                                       # before
     a = scene(1)
     with cb.installed():
@@ -318,7 +333,22 @@ CFG = types.SimpleNamespace(CLASS_NAMES=("car", "truck", "construction_vehicle",
                             AUTOWARE_LABELS=("CAR", "TRUCK", "TRUCK", "TRUCK", "TRUCK", "UNKNOWN", "MOTORCYCLE", "BICYCLE", "PEDESTRIAN", "UNKNOWN"))
 
 
+class Skip(Exception):
+    """raised by a test that cannot run in this environment (reported as SKIP)"""
+
+
+def need_rf():
+    if rf is None:
+        raise Skip("numpy is not installed (ref_bevformer_cpu.py needs it)")
+
+
+def need_tb():
+    if tb is None:
+        raise Skip("numpy is not installed (test_compare_bevdet.py needs it through ref_bevdet_cpu.py)")
+
+
 def test_reference_objects_are_what_the_node_publishes():
+    need_rf()
     objs, ext = rf.node_objects(FakeDet(), cd, CFG)
     o = objs[0]
     assert o.label == rf.AW_LABEL_ID["CAR"] and objs[1].label == rf.AW_LABEL_ID["TRUCK"] and objs[2].label == rf.AW_LABEL_ID["UNKNOWN"]      # bus -> TRUCK, traffic_cone -> UNKNOWN
@@ -335,6 +365,7 @@ def test_reference_objects_are_what_the_node_publishes():
 
 
 def test_ref_helpers():
+    need_rf()
     assert rf.parse_transport("lossless") == ("lossless", None) and rf.parse_transport("jpeg:95") == ("jpeg", 95)
     assert rf.CAMERAS == ("CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT")
     assert rf.selftest() == 0
@@ -344,18 +375,21 @@ TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and ca
 
 
 def main():
-    failed = 0
+    failed = skipped = 0
     for t in TESTS:
         try:
             t()
             print("PASS", t.__name__)
+        except Skip as e:
+            skipped += 1
+            print("SKIP", t.__name__, "-", e)
         except Exception:                               # noqa: BLE001
             failed += 1
             print("FAIL", t.__name__)
             traceback.print_exc()
         finally:
             cd.use_profile("centerpoint")
-    print("%d tests, %d failed" % (len(TESTS), failed))
+    print("%d tests, %d failed%s" % (len(TESTS), failed, ", %d SKIPPED (not run)" % skipped if skipped else ""))
     return 1 if failed else 0
 
 

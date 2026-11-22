@@ -1,5 +1,5 @@
 diff --git a/perception/autoware_tensorrt_bevformer/CMakeLists.txt b/perception/autoware_tensorrt_bevformer/CMakeLists.txt
-index 08175c855b11629c96c1b060256f3318acdb1287..a75ff6b16a99ef8460a32bdce7aec305209e555e 100644
+index 08175c855b11629c96c1b060256f3318acdb1287..06fcdd2211e0fee544d5bce4daddbfb0c1e33a7f 100644
 --- a/perception/autoware_tensorrt_bevformer/CMakeLists.txt
 +++ b/perception/autoware_tensorrt_bevformer/CMakeLists.txt
 @@ -123,6 +123,7 @@ if(TRT_AVAIL AND CUDA_AVAIL)
@@ -10,14 +10,15 @@ index 08175c855b11629c96c1b060256f3318acdb1287..a75ff6b16a99ef8460a32bdce7aec305
      src/postprocessing/postprocessing.cpp
      src/preprocessing/preprocessing_pipeline.cpp
      src/preprocessing/normalize_multiview_image.cpp
-@@ -180,6 +181,24 @@ if(TRT_AVAIL AND CUDA_AVAIL)
+@@ -180,6 +181,25 @@ if(TRT_AVAIL AND CUDA_AVAIL)
      EXECUTABLE ${PROJECT_NAME}_node
    )
  
 +  if(BUILD_TESTING)
 +    # The tt backend (backend: tt): request writer, reply mapper, TtBackend and the node
 +    # against the Python fake server test/fake_bevformer_server.py. Needs no GPU, no engine
-+    # and no real server, so it is not gated.
++    # and no real server at run time; it is built only where the library it links is built
++    # (inside the TRT_AVAIL AND CUDA_AVAIL guard above), but it runs without any device.
 +    find_package(ament_cmake_gtest REQUIRED)
 +    ament_auto_add_gtest(test_tt_backend
 +      test/tt_backend_test.cpp
@@ -119,7 +120,7 @@ index fae540741e4fbc8f15eeb0066114a7371ce7b1e9..b16e0e86e53ccd36df6c980778101275
    <export>
      <build_type>ament_cmake</build_type>
 diff --git a/perception/autoware_tensorrt_bevformer/src/bevformer_node.cpp b/perception/autoware_tensorrt_bevformer/src/bevformer_node.cpp
-index b11d0aff4b31d569ec0aee18c09cf2efcd2f5b0d..3ae5f18584996058d1066b85d6851fb1b77cb4be 100644
+index b11d0aff4b31d569ec0aee18c09cf2efcd2f5b0d..fe6c445c5ad4930ac254e16ed3a60457f41b2fa1 100644
 --- a/perception/autoware_tensorrt_bevformer/src/bevformer_node.cpp
 +++ b/perception/autoware_tensorrt_bevformer/src/bevformer_node.cpp
 @@ -51,6 +51,7 @@
@@ -204,7 +205,7 @@ index b11d0aff4b31d569ec0aee18c09cf2efcd2f5b0d..3ae5f18584996058d1066b85d6851fb1
 +      tt_config_.ego_names = this->declare_parameter<std::string>("tt.ego_names", "node");
 +      tt_config_.send_timestamp = this->declare_parameter<bool>("tt.send_timestamp", false);
 +      parity_dump_dir_ = this->declare_parameter<std::string>("tt.parity_dump_dir", "");
-+      parity_tensor_frames_ = static_cast<int>(this->declare_parameter<std::int64_t>("tt.parity_dump_tensor_frames", 2));
++      parity_tensor_frames_ = this->declare_parameter<std::int64_t>("tt.parity_dump_tensor_frames", 2);
 +    } catch (const std::exception & e) {
 +      refuse(std::string("backend tt: a tt.* parameter has the wrong type or value: ") + e.what());
 +      return;
@@ -492,7 +493,7 @@ index b11d0aff4b31d569ec0aee18c09cf2efcd2f5b0d..3ae5f18584996058d1066b85d6851fb1
  cv::Mat TRTBEVFormerNode::cloneAndResize(const sensor_msgs::msg::Image::ConstSharedPtr & msg)
  {
 diff --git a/perception/autoware_tensorrt_bevformer/src/bevformer_node.hpp b/perception/autoware_tensorrt_bevformer/src/bevformer_node.hpp
-index 0395e5c18aea22bff93d76a1cae3998f2c8310b9..9174d9e11b2bb22bbb5e032ab7a64f10c323aa2e 100644
+index 0395e5c18aea22bff93d76a1cae3998f2c8310b9..144cafaf78d3fcd9df1046462528b2c5544e2675 100644
 --- a/perception/autoware_tensorrt_bevformer/src/bevformer_node.hpp
 +++ b/perception/autoware_tensorrt_bevformer/src/bevformer_node.hpp
 @@ -40,6 +40,7 @@
@@ -544,7 +545,7 @@ index 0395e5c18aea22bff93d76a1cae3998f2c8310b9..9174d9e11b2bb22bbb5e032ab7a64f10
 +  FailureLogGate drop_log_;     ///< rate limit of the "implausible box(es) left out" line under tt
 +  FailureLogGate quat_log_;     ///< rate limit of the "ego quaternion w < 0" line under tt
 +  std::string parity_dump_dir_;  ///< tt.parity_dump_dir: empty = off; else the stock host path also runs on the CPU and its numbers are written next to the request
-+  int parity_tensor_frames_ = 2;  ///< the first N frames of a parity dump also get the whole float image tensor (68 MB each)
++  std::int64_t parity_tensor_frames_ = 2;  ///< the first N frames of a parity dump also get the whole float image tensor (68 MB each)
 +  std::int64_t parity_index_ = 0;
 +  rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr pub_tt_roundtrip_;
 +  rclcpp::Publisher<autoware_internal_debug_msgs::msg::Float64Stamped>::SharedPtr pub_tt_server_total_;
@@ -573,10 +574,10 @@ index 0395e5c18aea22bff93d76a1cae3998f2c8310b9..9174d9e11b2bb22bbb5e032ab7a64f10
     * @param msg The input image message.
 diff --git a/perception/autoware_tensorrt_bevformer/src/tt_backend.cpp b/perception/autoware_tensorrt_bevformer/src/tt_backend.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ec2ddda253ae1274295bc945b934462edff1b2a
+index 0000000000000000000000000000000000000000..48e2f07b01302a842f5f9d9d052ca592c1e36736
 --- /dev/null
 +++ b/perception/autoware_tensorrt_bevformer/src/tt_backend.cpp
-@@ -0,0 +1,996 @@
+@@ -0,0 +1,1001 @@
 +// Copyright 2026 tt-autoware contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -604,6 +605,7 @@ index 0000000000000000000000000000000000000000..4ec2ddda253ae1274295bc945b934462
 +#include <algorithm>
 +#include <charconv>
 +#include <chrono>
++#include <cinttypes>
 +#include <cmath>
 +#include <cstdint>
 +#include <cstdio>
@@ -709,6 +711,10 @@ index 0000000000000000000000000000000000000000..4ec2ddda253ae1274295bc945b934462
 +  }
 +  return out;
 +}
++
++// Bound of the reply's angles (yaw, meta.rot): pi plus 1.1e-4. The server wraps yaw into (-pi, pi] and rounds it to 4 decimals (largest value 3.1416) and meta.rot to 5 (3.14159);
++// an unrounded pi (3.14159265...) passes too. The margin only absorbs the rounding; it is not a tolerance for an angle that was not wrapped.
++constexpr double kAngleBound = 3.1417;
 +
 +// the angle of the interval (-pi, pi] that is equal to `a` modulo 2 pi
 +double wrap_pi(double a)
@@ -1326,11 +1332,11 @@ index 0000000000000000000000000000000000000000..4ec2ddda253ae1274295bc945b934462
 +        return tl::make_unexpected(velocity.error());
 +      }
 +      double yaw = 0.0;
-+      if (!finite_number(*yaw_json, yaw) || std::abs(yaw) > 3.1417) {
++      if (!finite_number(*yaw_json, yaw) || std::abs(yaw) > kAngleBound) {
 +        return tl::make_unexpected(at + "yaw is missing, not finite or outside [-pi, pi]");
 +      }
 +      double rot = 0.0;
-+      if (!finite_number((*rot_json)[i], rot) || std::abs(rot) > 3.1417) {
++      if (!finite_number((*rot_json)[i], rot) || std::abs(rot) > kAngleBound) {
 +        return tl::make_unexpected("meta.rot[" + std::to_string(i) + "] is missing, not finite or outside [-pi, pi]");
 +      }
 +      // the two spellings of the angle must agree: the node uses the raw one and applies -r + pi itself (box3DToDetectedObjects); the reply's yaw is that angle already wrapped,
@@ -1530,7 +1536,7 @@ index 0000000000000000000000000000000000000000..4ec2ddda253ae1274295bc945b934462
 +    namespace fs = std::filesystem;
 +    fs::create_directories(dir);
 +    char name[64];
-+    std::snprintf(name, sizeof name, "frame_%04lld", static_cast<long long>(frame.index));
++    std::snprintf(name, sizeof name, "frame_%04" PRId64, frame.index);
 +    json j;
 +    j["index"] = frame.index;
 +    j["ref_time_s"] = frame.ref_time_s;
@@ -2642,10 +2648,10 @@ index 0000000000000000000000000000000000000000..f103c99309e44ea355ff1c9eb2ec161d
 +    main(sys.argv[1] if len(sys.argv) > 1 else ".")
 diff --git a/perception/autoware_tensorrt_bevformer/test/fake_bevformer_server.py b/perception/autoware_tensorrt_bevformer/test/fake_bevformer_server.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..291494bc9bc390e3da1de58324f89c20c245eb3f
+index 0000000000000000000000000000000000000000..9a1512b3d660d5b90535db1868644dfcddcc7c5e
 --- /dev/null
 +++ b/perception/autoware_tensorrt_bevformer/test/fake_bevformer_server.py
-@@ -0,0 +1,884 @@
+@@ -0,0 +1,945 @@
 +#!/usr/bin/env python3
 +# Copyright 2026 tt-autoware contributors
 +#
@@ -2696,7 +2702,7 @@ index 0000000000000000000000000000000000000000..291494bc9bc390e3da1de58324f89c20
 +starting (true: /health says starting and /predict answers 503), service_ms, first_service_ms (extra time of the very first request, the real
 +server's first-request cost), reply (path of a JSON file served verbatim instead of the generated reply, "" = back to generated), release, reset.
 +GET /stats on the control port: connections, predict_count, health_count, peak_inflight, requests (one record per /predict: per image the format,
-+size, byte counts and the crc32 of the decoded pixels for npy, the calibration object, the stream object, the ego object, params, lidar2img, can_bus, use_prev_bev, headers, body
++size, byte counts and the crc32 of the decoded pixels for npy (and of the first PNG_HEAD_ROWS rows for an 8-bit RGB png, decoded here with zlib alone), the calibration object, the stream object, the ego object, params, lidar2img, can_bus, use_prev_bev, headers, body
 +size, connection id), streams (id -> frames seen).
 +"""
 +import argparse
@@ -2771,6 +2777,60 @@ index 0000000000000000000000000000000000000000..291494bc9bc390e3da1de58324f89c20
 +    if raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
 +        raise ValueError("no PNG signature")
 +    return struct.unpack(">II", raw[16:24])
++
++
++PNG_HEAD_ROWS = 16   # rows of a PNG that the fake decodes (an independent check of the channel order; the first rows need no earlier ones)
++
++
++def png_head(raw, rows=PNG_HEAD_ROWS):
++    """The first `rows` rows of an 8-bit RGB (colour type 2), non-interlaced PNG as R, G, B bytes, and the number of rows decoded. Standard library only (zlib and the five PNG
++    scanline filters of the specification): independent of OpenCV, which wrote the file, and of Pillow, which the real server reads it with. ValueError for any other PNG."""
++    pos, ihdr, idat = 8, None, bytearray()
++    while pos + 8 <= len(raw):
++        length, ctype = struct.unpack(">I4s", raw[pos:pos + 8])
++        body = raw[pos + 8:pos + 8 + length]
++        pos += 12 + length
++        if ctype == b"IHDR":
++            ihdr = struct.unpack(">IIBBBBB", body)
++        elif ctype == b"IDAT":
++            idat += body
++        elif ctype == b"IEND":
++            break
++    if ihdr is None:
++        raise ValueError("no IHDR chunk")
++    width, height, depth, ctype_, comp, filt, interlace = ihdr
++    if (depth, ctype_, comp, filt, interlace) != (8, 2, 0, 0, 0):
++        raise ValueError("only 8-bit RGB non-interlaced PNG is decoded (bit depth %d, colour type %d, interlace %d)" % (depth, ctype_, interlace))
++    n = min(rows, height)
++    stride = width * 3
++    data = zlib.decompressobj().decompress(bytes(idat), n * (stride + 1))
++    if len(data) < n * (stride + 1):
++        raise ValueError("the PNG data holds fewer than %d rows" % n)
++    prev, out = bytearray(stride), bytearray()
++    for y in range(n):
++        ftype, line = data[y * (stride + 1)], data[y * (stride + 1) + 1:(y + 1) * (stride + 1)]
++        cur = bytearray(stride)
++        for i in range(stride):
++            a = cur[i - 3] if i >= 3 else 0       # the byte of the pixel to the left
++            b = prev[i]                          # the byte above
++            c = prev[i - 3] if i >= 3 else 0     # the byte above left
++            if ftype == 0:
++                p = 0
++            elif ftype == 1:
++                p = a
++            elif ftype == 2:
++                p = b
++            elif ftype == 3:
++                p = (a + b) >> 1
++            elif ftype == 4:
++                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
++                p = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
++            else:
++                raise ValueError("unknown PNG filter type %d in row %d" % (ftype, y))
++            cur[i] = (line[i] + p) & 255
++        out += cur
++        prev = cur
++    return bytes(out), n
 +
 +
 +def npy_array(raw):
@@ -3091,6 +3151,13 @@ index 0000000000000000000000000000000000000000..291494bc9bc390e3da1de58324f89c20
 +                elif raw[:4] == b"\x89PNG":
 +                    w, h = png_size(raw)
 +                    rec["kind"] = "png"
++                    try:   # the first rows as R, G, B (stdlib decoder): a test can check the channel order without OpenCV
++                        head, n_rows = png_head(raw)
++                        rec["png_head_rows"] = n_rows
++                        rec["png_head_crc32"] = zlib.crc32(head) & 0xffffffff
++                        rec["first_pixel_rgb"] = list(head[:3])
++                    except (ValueError, struct.error, zlib.error) as e:
++                        rec["png_head_error"] = str(e)   # the real server would still read it (Pillow): recorded, not refused
 +                else:
 +                    raise ValueError("cannot identify image file")
 +            except (ValueError, struct.error) as e:
@@ -3532,10 +3599,10 @@ index 0000000000000000000000000000000000000000..291494bc9bc390e3da1de58324f89c20
 +    main()
 diff --git a/perception/autoware_tensorrt_bevformer/test/tt_backend_test.cpp b/perception/autoware_tensorrt_bevformer/test/tt_backend_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9084e0844f3eb6a459df4beab5810f91de42781
+index 0000000000000000000000000000000000000000..5f2a0df5e10d6ca2af2c9c0900c6a7f807597636
 --- /dev/null
 +++ b/perception/autoware_tensorrt_bevformer/test/tt_backend_test.cpp
-@@ -0,0 +1,2405 @@
+@@ -0,0 +1,2413 @@
 +// Copyright 2026 tt-autoware contributors
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -4788,7 +4855,15 @@ index 0000000000000000000000000000000000000000..c9084e0844f3eb6a459df4beab5810f9
 +    cv::cvtColor(frames[k], rgb, cv::COLOR_BGR2RGB);
 +    EXPECT_EQ(im["pixel_crc32"].get<std::uint32_t>(), crc32(rgb.data, rgb.total() * 3)) << "the server decodes exactly the RGB pixels of the node's frame " << k;
 +    EXPECT_EQ(im["first_pixel_rgb"], json::array({30, 20, 10 + static_cast<int>(k)})) << "R, G, B of the first pixel";
-+    EXPECT_EQ(stats["requests"][1]["images"][k]["kind"], "png");
++    // the PNG upload: the fake decodes the first rows with zlib alone (neither OpenCV, which wrote the file, nor Pillow), so this is the PNG specification's R, G, B order seen from outside
++    const json & png_im = stats["requests"][1]["images"][k];
++    EXPECT_EQ(png_im["kind"], "png");
++    ASSERT_FALSE(png_im.contains("png_head_error")) << png_im.value("png_head_error", "");
++    constexpr int kHeadRows = 16;  // PNG_HEAD_ROWS of the fake
++    ASSERT_EQ(png_im["png_head_rows"], kHeadRows);
++    EXPECT_EQ(png_im["png_head_crc32"].get<std::uint32_t>(), crc32(rgb.data, static_cast<std::size_t>(kHeadRows) * TT_IMAGE_WIDTH * 3))
++      << "the first rows of the PNG are the node's frame " << k << " in RGB order";
++    EXPECT_EQ(png_im["first_pixel_rgb"], json::array({30, 20, 10 + static_cast<int>(k)})) << "R, G, B of the first pixel of the PNG";
 +  }
 +}
 +

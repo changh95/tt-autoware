@@ -20,12 +20,18 @@ What "as the node" means (docs/phase3/bevformer-design.md 2 to 6, docs/phase3/be
     --ref-latency-s (default 0.003 s: delivery and callback start, fitted to the TensorRT baseline's boxes of the lane-B bags: mean 0.0044 s on 019 and 0.0018 s on 090, spread -1.5 to +12 ms; the
     0.0285 s measured with the node's own dump on the old camera bag is another case: its messages of a set were stored at one instant and were 6 MB each). It is the one input that is a model and not a read value; ``--ref-latency-s`` varies it, ``--ref-times FILE`` replaces it per
     output (a log of the TT node, or ``--fit-ref-time``, which estimates it from a TensorRT run's boxes); the sensitivity is in the doc.
+  * --ref-time-source front_stamp (wave 2; the node parameter ref_time_source=front_stamp of overlay/patches/0005-bevformer-tt-backend.patch): the node then sets
+    ``ref_time = rclcpp::Time(msg_f_img->header.stamp)``, the header stamp of the FRONT camera image of the set, instead of ``this->now()``. The reference does exactly that: the ref_time of output k is
+    the front camera stamp of key frame k in exact integer nanoseconds (no modelled input is left: it takes no --ref-latency-s and no --ref-times, and gives an error if one is given), the ego pose
+    ``world <- base_link`` is looked up at it, and the six camera poses at their own image stamps, all through the same tf2 linear / slerp interpolation, with the lookups at the exact nanoseconds that tf2 gets from
+    rclcpp::Time (the node-model path keeps its float-second round trip, 0.24 us of resolution, so that its output stays byte-identical to wave 1). Everything else (the can_bus, the history, the decode) is
+    unchanged. Default --ref-time-source node-model: the behaviour above, byte-identical to before this option existed.
   * can_bus: [0:3] position and [3:7] quaternion (w, x, y, z) of the TF ``world <- base_link`` at ref_time (the TF quaternion as it is, NOT forced to w >= 0), [7:10] twist.linear, [10:13] twist.angular,
     [13:16] accel.linear of the KinematicState of the set (the NATURAL fields: the node's own order, which is not the training layout), [16] / [17] the patch angle (rad / deg) from that quaternion. The temporal
     step is the package's (first frame: use_prev_bev 0 and zero position / angle; later: differences to the previous frame, the yaw difference is not wrapped; float64 then float32): the node's rule.
   * history: ONE stream per run, ``reset`` never after the first frame (the node never resets), the previous bev_embed as ``prev_bev``; zeros on the first frame (the node feeds random numbers and
     use_prev_bev 0: VERIFIED bit-identical outputs, docs/phase3/bevformer-baseline-recon.md R1).
-  * frames: the node publishes N-1 sets of an N-key-frame bag (the synchroniser holds the newest set back): the reference runs the first N-1 (--sets all runs every key frame, extrapolating ref_time).
+  * frames: the node publishes N-1 sets of an N-key-frame bag (the synchroniser holds the newest set back): the reference runs the first N-1 (--sets all runs every key frame; under node-model the last one with an extrapolated ref_time, under front_stamp with its own front stamp, which the TF of the lane-B bags reaches).
   * score: decode threshold 0.1 and publication threshold 0.1 (the node run for the comparison uses score_thre 0.1 too); <out>/s0.2/ holds the same run cut at the node's default 0.2.
 --transport lossless      the pixels as they are
 --transport jpeg:Q        what the deployment pass sends: the 1600x900 frame encoded as JPEG quality Q and decoded like the server decodes it (PIL). PIL (libjpeg-turbo 3 in the TT image) produces the SAME bytes as
@@ -36,7 +42,8 @@ What "as the node" means (docs/phase3/bevformer-design.md 2 to 6, docs/phase3/be
 --verify-dump DIR         compare this tool's port of the node's host arithmetic with the values the real node dumped (runs/e_dump of the design task: f000.json ...): ref_time is taken from the dump, so only the
                           arithmetic is tested. Needs the TT image (the package's lidar2img code). Exit 1 when a difference exceeds the tolerances.
 --fit-ref-time RUN_DIR    estimate the node's ref_time per output from a TensorRT (or TT) run's boxes: --ref-run REF_DIR (a run of this tool made with the model ref_time) --out DIR -> ref_times.json
---ref-times FILE          use those ref_times (per output) instead of the model in a run, an export or --sca-capacity
+--ref-time-source SRC     node-model (default) | front_stamp: the TF reference time is the front camera stamp of the key frame (the node parameter ref_time_source of patch 0005); a run, an export or --sca-capacity
+--ref-times FILE          use those ref_times (per output) instead of the model in a run, an export or --sca-capacity (node-model source only)
 --sca-capacity            [--lidar-z Z] for every set of the bag: the number of BEV cells each camera sees under the node's per-frame calibration, against the SCA capacity of the TT server (6,144 per camera; a calibration above it
                           is an HTTP 400 and no output for that set), and the coverage of the 22,500 BEV cells. Needs the TT image (the package's own host.geometry); seconds.
 --no-network              build every frame's request (images, calibration, can_bus) but do not run the network: the path and the numbers up to the network input, in seconds
@@ -67,6 +74,8 @@ CAN_TOPIC = "/nuscenes/can_bus"
 AW_LABEL_ID = {"UNKNOWN": 0, "CAR": 1, "TRUCK": 2, "BUS": 3, "TRAILER": 4, "MOTORCYCLE": 5, "BICYCLE": 6, "PEDESTRIAN": 7}   # autoware_perception_msgs ObjectClassification
 MAX_SET_SPREAD_S = 0.25
 DEFAULT_LATENCY_S = 0.003
+REF_NODE_MODEL, REF_FRONT_STAMP = "node-model", "front_stamp"      # --ref-time-source: the modelled now() of the stock node (wave 1) | the node parameter ref_time_source=front_stamp of patch 0005
+REF_SOURCES = (REF_NODE_MODEL, REF_FRONT_STAMP)
 PINNED_WEIGHTS_SHA256 = "51ba31289d85df5b90da32126bea21f284b03f08521323f6765459f1663c95d7"
 PINNED_WEIGHTS_REVISION = "0e6d9d9c7b8aca95820b264491e19a72d10f0608"
 NODE_HW = (900, 1600)
@@ -273,31 +282,51 @@ class NodeHost:
 
     # ---- tf2 -----------------------------------------------------------------------------------------------------------------------------------
     def pose_at(self, t_s):
-        """tf2 lookup world <- base_link at t: linear translation, slerp rotation between the two samples around t; TfError outside the cache (the node: extrapolation exception)."""
-        tn = int(round(t_s * 1e9))
+        """tf2 lookup world <- base_link at t (seconds as a float): linear translation, slerp rotation between the two samples around t; TfError outside the cache (the node: extrapolation exception).
+        A float64 holds a stamp of 1.5e9 s to about 0.24 us only: the node-model path keeps this float round trip (its output is the reference of the wave 1 floors and stays byte-identical);
+        ``pose_at_ns`` takes the integer nanoseconds tf2 itself receives (the front_stamp path)."""
+        return self.pose_at_ns(int(round(t_s * 1e9)))
+
+    def pose_at_ns(self, tn):
+        """The same lookup at an exact integer time in nanoseconds (what tf2 gets from ``rclcpp::Time(msg->header.stamp)``)."""
+        tn = int(tn)
         if tn < self.tf_t[0] or tn > self.tf_t[-1]:
-            raise TfError("t=%.3f outside [%.3f, %.3f]" % (t_s, self.tf_t[0] / 1e9, self.tf_t[-1] / 1e9))
+            raise TfError("t=%.3f outside [%.3f, %.3f]" % (tn / 1e9, self.tf_t[0] / 1e9, self.tf_t[-1] / 1e9))
         i = min(int(np.searchsorted(self.tf_t, tn, side="right") - 1), len(self.tf_t) - 2)
         u = (tn - self.tf_t[i]) / float(self.tf_t[i + 1] - self.tf_t[i])
         return (1 - u) * self.tf_p[i] + u * self.tf_p[i + 1], slerp(self.tf_q[i], self.tf_q[i + 1], u)
 
     # ---- the node's callback, steps 1 to 5 ----------------------------------------------------------------------------------------------------
-    def node_frame(self, k, ref_time_s=None, latency_s=DEFAULT_LATENCY_S, kin=None, stamps_ns=None):
+    def node_frame(self, k, ref_time_s=None, latency_s=DEFAULT_LATENCY_S, kin=None, stamps_ns=None, ref_source=REF_NODE_MODEL):
         """The numbers the node derives for set k: ``ref_time``, ``ego2global`` at it, the six ``sensor2lidar`` (4x4 camera -> LIDAR_TOP, float32 rounded like the node's members), the node's
-        can_bus BEFORE the temporal step (18 floats), the raw K of every camera as floats, and the count of cameras whose TF lookup failed (the node's silent identity pose)."""
+        can_bus BEFORE the temporal step (18 floats), the raw K of every camera as floats, and the count of cameras whose TF lookup failed (the node's silent identity pose).
+
+        ``ref_source`` is the node parameter ``ref_time_source`` of patch 0005. ``node-model`` (default): ``now()`` of the stock node, a model (``ref_time_s`` / ``latency_s``), float-second lookups, the
+        wave 1 behaviour. ``front_stamp``: ``rclcpp::Time(msg_f_img->header.stamp)``, the FRONT camera's header stamp of this key frame (slot 0 of ``stamps_ns``), in exact integer nanoseconds; the lookups of the
+        camera stamps are exact too (tf2 gets integer nanoseconds from ``rclcpp::Time``); no modelled input is left (``ref_time_s`` and ``latency_s`` must not be given)."""
         if stamps_ns is None:
             stamps_ns, _ = self.set_stamps(k)
         if kin is None:
             _imgs, kin = self.read_set(k)
-        ref = self.ref_time_s(k, latency_s) if ref_time_s is None else ref_time_s
-        e2g_t, e2g_q = self.pose_at(ref)                              # TfError: the node warns and publishes nothing for this set
+        front = ref_source == REF_FRONT_STAMP
+        if ref_source not in REF_SOURCES:
+            raise ValueError("ref_source must be one of %s, got %r" % (REF_SOURCES, ref_source))
+        if front:
+            if ref_time_s is not None:
+                raise ValueError("ref_time_source front_stamp takes no ref_time_s (the stamp of the front camera is the ref_time)")
+            ref_ns = int(stamps_ns[0])                                # image_msgs[0] of the node's callback is the FRONT camera (CAMERAS[0])
+            ref = ref_ns / 1e9
+            e2g_t, e2g_q = self.pose_at_ns(ref_ns)                    # TfError: the node warns and publishes nothing for this set
+        else:
+            ref = self.ref_time_s(k, latency_s) if ref_time_s is None else ref_time_s
+            e2g_t, e2g_q = self.pose_at(ref)                          # TfError: the node warns and publishes nothing for this set
         T_el = T4(*self.static[(self.base, self.lidar)])
         T_wl = T4(e2g_t, e2g_q) @ T_el
         inv_wl = np.linalg.inv(T_wl)
         s2l, silent = {}, 0
         for cam, st in zip(self.cams, stamps_ns):
             try:
-                pt, pq = self.pose_at(st / 1e9)
+                pt, pq = self.pose_at_ns(st) if front else self.pose_at(st / 1e9)
             except TfError:
                 pt, pq, silent = np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0]), silent + 1     # the node: a failed lookup at a camera stamp is an identity ego pose, without an error
             T = inv_wl @ T4(pt, pq) @ T4(*self.static[(self.base, self.cam_frame[cam])])
@@ -316,7 +345,10 @@ class NodeHost:
         for cam in self.cams:
             k9 = self.k[cam]["k"]
             K[cam] = [[float(np.float32(k9[0])), 0.0, float(np.float32(k9[2]))], [0.0, float(np.float32(k9[4])), float(np.float32(k9[5]))], [0.0, 0.0, 1.0]]
-        return {"ref_time_s": ref, "e2g_t": e2g_t, "e2g_q_wxyz": e2g_q, "s2l": s2l, "can_bus": cb, "K": K, "silent_identity_cameras": silent}
+        nf = {"ref_time_s": ref, "e2g_t": e2g_t, "e2g_q_wxyz": e2g_q, "s2l": s2l, "can_bus": cb, "K": K, "silent_identity_cameras": silent}
+        if front:
+            nf["ref_time_ns"] = ref_ns
+        return nf
 
 
 def calibration_block(nf, cams=CAMERAS):
@@ -432,6 +464,29 @@ def ref_time_for(host, i, a, table):
     return None if table is None else table.get(i)
 
 
+def node_frame_for(host, i, a, table, kin, stamps):
+    """host.node_frame for output i under the options of the command line: ``--ref-time-source``, ``--ref-times`` (a table of the node-model source only) and ``--ref-latency-s``."""
+    return host.node_frame(i, ref_time_s=ref_time_for(host, i, a, table), latency_s=a.ref_latency_s, kin=kin, stamps_ns=stamps, ref_source=a.ref_time_source)
+
+
+def check_ref_time_options(a, ap=None):
+    """Resolve and check ``--ref-time-source`` against the options that only the node-model source reads. ``a.ref_latency_s`` is None when the command line did not give it (the default 0.003 s is applied
+    here); an option that the front_stamp source cannot use is an error, not silently ignored: the run would say front_stamp and use a delay."""
+    def fail(msg):
+        if ap is not None:
+            ap.error(msg)
+        raise SystemExit(msg)
+    given_latency = a.ref_latency_s is not None
+    if a.ref_latency_s is None:
+        a.ref_latency_s = DEFAULT_LATENCY_S
+    if a.ref_time_source == REF_FRONT_STAMP:
+        if a.ref_times:
+            fail("--ref-time-source front_stamp takes no --ref-times (the ref_time of output k is the front camera stamp of key frame k)")
+        if given_latency:
+            fail("--ref-time-source front_stamp takes no --ref-latency-s (there is no delay to model: the ref_time is the front camera stamp)")
+    return a
+
+
 def n_run_sets(host, sets, max_frames):
     n = host.n_sets if sets == "all" else host.n_sets - 1
     return min(n, max_frames) if max_frames else n
@@ -449,7 +504,7 @@ def export_frames(a, transport):
         stamps, spread = host.set_stamps(i)
         imgs, kin = host.read_set(i)
         try:
-            nf = host.node_frame(i, ref_time_s=ref_time_for(host, i, a, table), latency_s=a.ref_latency_s, kin=kin, stamps_ns=stamps)
+            nf = node_frame_for(host, i, a, table, kin, stamps)
         except TfError as e:
             print("  set %d: the node would publish nothing (no TF at ref_time: %s): skipped" % (i, e))
             continue
@@ -464,32 +519,66 @@ def export_frames(a, transport):
                 name, fmt = "%03d_%s.jpg" % (i, cam), "jpeg"
                 open(os.path.join(a.out, name), "wb").write(send[cam])
             files[cam] = {"file": name, "format": fmt, "bytes": os.path.getsize(os.path.join(a.out, name))}
-        frames.append({"index": i, "stamp_ns": stamps[0], "ref_time_s": nf["ref_time_s"], "set_spread_s": round(spread, 4), "images": files, "calibration": calibration_block(nf),
-                       "stream": {"T_world_from_ego": pose_matrix(nf)}, "ego": ego_block(nf), "can_bus_node": [float(v) for v in nf["can_bus"]],
-                       "silent_identity_cameras": nf["silent_identity_cameras"]})
-    json.dump({"format": "ttaw-bevformer-frames/1", "bag": os.path.basename(os.path.normpath(a.bag)), "transport": a.transport, "key_frames_in_bag": host.n_sets, "node_sets": host.n_sets - 1,
-               "camera_order": list(CAMERAS), "ref_latency_s": a.ref_latency_s, "frames": frames}, open(os.path.join(a.out, "frames.json"), "w"), indent=1)
+        fr = {"index": i, "stamp_ns": stamps[0], "ref_time_s": nf["ref_time_s"], "set_spread_s": round(spread, 4), "images": files, "calibration": calibration_block(nf),
+              "stream": {"T_world_from_ego": pose_matrix(nf)}, "ego": ego_block(nf), "can_bus_node": [float(v) for v in nf["can_bus"]],
+              "silent_identity_cameras": nf["silent_identity_cameras"]}
+        if "ref_time_ns" in nf:                                  # front_stamp only: the exact nanoseconds (a float64 of seconds holds 0.24 us); the node-model export keeps its keys
+            fr["ref_time_ns"] = nf["ref_time_ns"]
+        frames.append(fr)
+    doc = {"format": "ttaw-bevformer-frames/1", "bag": os.path.basename(os.path.normpath(a.bag)), "transport": a.transport, "key_frames_in_bag": host.n_sets, "node_sets": host.n_sets - 1,
+           "camera_order": list(CAMERAS), "ref_latency_s": a.ref_latency_s if a.ref_time_source == REF_NODE_MODEL else None, "frames": frames}
+    if a.ref_time_source != REF_NODE_MODEL:
+        doc["ref_time_source"] = a.ref_time_source
+    json.dump(doc, open(os.path.join(a.out, "frames.json"), "w"), indent=1)
     print("exported %d frames x 6 cameras (%s) with their per-frame calibration, pose and ego dynamics to %s" % (len(frames), a.transport, a.out))
     return 0
 
 
 # ----------------------------------------------------------------------------------------------------------------- verify against the real node's dump
+def _dump_frame(path, d, host):
+    """One dump file of the real node -> (k, dump values). Two formats: ``f<nnn>.json`` of the private rebuild of the stock node (design 4.6: ref_time, cam_stamps, can_bus_initial, s2l_R, s2l_t, lidar2img,
+    e2g_t, e2g_q; ``ref_time`` is the node's now() and is taken from the dump) and ``frame_<nnnn>.json`` of the parity dump of patch 0005 (``tt.parity_dump_dir``: ref_time_s, front_stamp_ns,
+    camera_stamps_ns, ego_translation, ego_rotation_wxyz, cameras[].{k, sensor2lidar_rotation, sensor2lidar_translation}, can_bus_initial, lidar2img; the set is found by its front stamp)."""
+    if "cam_stamps" in d:
+        return {"format": "f", "k": int(os.path.basename(path)[1:4]), "ref_time": d["ref_time"], "stamps": [int(round(s * 1e9)) for s in d["cam_stamps"]], "e2g_t": d["e2g_t"], "e2g_q": d["e2g_q"],
+                "s2l_R": d["s2l_R"], "s2l_t": d["s2l_t"], "lidar2img": d["lidar2img"], "can_init": d["can_bus_initial"]}
+    ks = [i for i in range(host.n_sets) if host.set_stamps(i)[0][0] == int(d["front_stamp_ns"])]
+    if len(ks) != 1:
+        raise SystemExit("%s: no unique key frame with the front stamp %s" % (path, d["front_stamp_ns"]))
+    cams = d["cameras"]
+    if [c["name"] for c in cams] != list(CAMERAS):
+        raise SystemExit("%s: the cameras of the dump are not in the node's slot order" % path)
+    return {"format": "frame", "k": ks[0], "ref_time": d["ref_time_s"], "front_stamp_ns": int(d["front_stamp_ns"]), "stamps": [int(x) for x in d["camera_stamps_ns"]], "e2g_t": d["ego_translation"],
+            "e2g_q": d["ego_rotation_wxyz"], "s2l_R": [v for c in cams for v in c["sensor2lidar_rotation"]], "s2l_t": [v for c in cams for v in c["sensor2lidar_translation"]],
+            "lidar2img": d["lidar2img"], "can_init": d["can_bus_initial"]}
+
+
 def verify_dump(a):
-    """Port against the node. The dump files f<nnn>.json were written by a private rebuild of the stock node (design 4.6): ref_time, cam_stamps, can_bus_initial, s2l_R, s2l_t, lidar2img, e2g_t, e2g_q."""
+    """Port against the node. The dump files are those of the real node (``_dump_frame``). With ``--ref-time-source node-model`` (default) ref_time is taken from the dump (the node's now(), which this tool only
+    models): the arithmetic is tested. With ``--ref-time-source front_stamp`` the dumps must be the parity dumps of a node run with ref_time_source=front_stamp: ref_time is NOT taken from the dump, it is computed
+    here (the front camera stamp), so ref_time, the ego pose at it, sensor2lidar and the can_bus are all tested end to end, and the dump's own ref_time_s must be that stamp."""
     from tt_bevformer.host import calib as hcal
     host = NodeHost(a.bag)
-    files = sorted(f for f in os.listdir(a.verify_dump) if f.startswith("f") and f.endswith(".json") and len(f) == 9)
+    files = sorted(f for f in os.listdir(a.verify_dump) if ((f.startswith("f") and f.endswith(".json") and len(f) == 9) or (f.startswith("frame_") and f.endswith(".json"))))
     if not files:
-        raise SystemExit("no f<nnn>.json in %s" % a.verify_dump)
+        raise SystemExit("no f<nnn>.json or frame_<nnnn>.json in %s" % a.verify_dump)
+    front = a.ref_time_source == REF_FRONT_STAMP
     worst = {k: 0.0 for k in TOL}
+    worst_ref_ns, worst_ref_dump_s = 0, 0.0
     n, stamp_diff, ref_err = 0, 0, []
     for f in files:
-        d = json.load(open(os.path.join(a.verify_dump, f)))
-        k = int(f[1:4])
-        stamps = [int(round(s * 1e9)) for s in d["cam_stamps"]]
-        nf = host.node_frame(k, ref_time_s=d["ref_time"], stamps_ns=stamps)
-        stamp_diff += int(max(abs(x - y) for x, y in zip(host.set_stamps(k)[0], stamps)) > 2000)              # the pairing of the n-th images gives the stamps the node saw
-        ref_err.append(host.ref_time_s(k, a.ref_latency_s) - d["ref_time"])
+        d = _dump_frame(os.path.join(a.verify_dump, f), json.load(open(os.path.join(a.verify_dump, f))), host)
+        k = d["k"]
+        if front:
+            if d["format"] != "frame":
+                raise SystemExit("--ref-time-source front_stamp needs the parity dump (frame_<nnnn>.json) of a node run with ref_time_source=front_stamp")
+            nf = host.node_frame(k, stamps_ns=d["stamps"], ref_source=REF_FRONT_STAMP)
+            worst_ref_ns = max(worst_ref_ns, abs(nf["ref_time_ns"] - d["front_stamp_ns"]))
+            worst_ref_dump_s = max(worst_ref_dump_s, abs(d["ref_time"] - d["front_stamp_ns"] / 1e9))
+        else:
+            nf = host.node_frame(k, ref_time_s=d["ref_time"], stamps_ns=d["stamps"])
+            ref_err.append(host.ref_time_s(k, a.ref_latency_s) - d["ref_time"])
+        stamp_diff += int(max(abs(x - y) for x, y in zip(host.set_stamps(k)[0], d["stamps"])) > 2000)              # the pairing of the n-th images gives the stamps the node saw
         worst["ref_pose_t"] = max(worst["ref_pose_t"], float(np.abs(nf["e2g_t"] - np.array(d["e2g_t"])).max()))
         worst["ref_pose_q"] = max(worst["ref_pose_q"], float(np.abs(nf["e2g_q_wxyz"] - np.array(d["e2g_q"])).max()))
         for i, cam in enumerate(CAMERAS):
@@ -499,14 +588,18 @@ def verify_dump(a):
         l2i = np.stack([hcal.lidar2img_from_sensor2lidar(nf["s2l"][c][:3, :3], nf["s2l"][c][:3, 3], np.array(nf["K"][c])) for c in CAMERAS]).astype(np.float32).reshape(-1)
         node = np.array(d["lidar2img"], np.float32)
         worst["lidar2img_rel"] = max(worst["lidar2img_rel"], float((np.abs(l2i - node) / np.maximum(np.abs(node), 1.0)).max()))
-        worst["can_init"] = max(worst["can_init"], float(np.abs(nf["can_bus"] - np.array(d["can_bus_initial"], np.float32)).max()))
+        worst["can_init"] = max(worst["can_init"], float(np.abs(nf["can_bus"] - np.array(d["can_init"], np.float32)).max()))
         n += 1
     ok = all(worst[k] <= TOL[k] for k in TOL)
-    print("verify-dump: %d frames of the real node against this port (ref_time from the dump):" % n)
+    print("verify-dump: %d frames of the real node against this port (%s):" % (n, "ref_time computed here: the front camera stamp" if front else "ref_time from the dump"))
     for k, v in worst.items():
         print("  %-14s worst %.3g   tolerance %.1g   %s" % (k, v, TOL[k], "ok" if v <= TOL[k] else "EXCEEDED"))
     print("  the six camera stamps of the n-th-image pairing equal the node's in %d of %d frames" % (n - stamp_diff, n))
-    print("  ref_time MODEL (release of the next set + %g s) minus the node's now(): min %.4f, max %.4f, mean %.4f s (a model, not a read value)" % (a.ref_latency_s, min(ref_err), max(ref_err), sum(ref_err) / len(ref_err)))
+    if front:
+        print("  ref_time computed here minus the node's front stamp: worst %d ns; the dump's own ref_time_s minus that stamp: worst %.2g s (tolerance 1e-6: a float64 of seconds holds 0.24 us)" % (worst_ref_ns, worst_ref_dump_s))
+        ok = ok and worst_ref_ns == 0 and worst_ref_dump_s <= 1e-6
+    else:
+        print("  ref_time MODEL (release of the next set + %g s) minus the node's now(): min %.4f, max %.4f, mean %.4f s (a model, not a read value)" % (a.ref_latency_s, min(ref_err), max(ref_err), sum(ref_err) / len(ref_err)))
     ok = ok and stamp_diff == 0
     print("verify-dump: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
@@ -601,7 +694,7 @@ def sca_capacity(a):
         stamps, _ = host.set_stamps(i)
         kin = host.read_set(i)[1]
         try:
-            nf = host.node_frame(i, ref_time_s=ref_time_for(host, i, a, table), latency_s=a.ref_latency_s, kin=kin, stamps_ns=stamps)
+            nf = node_frame_for(host, i, a, table, kin, stamps)
         except TfError as e:
             print("  set %d: no TF at ref_time (%s): skipped" % (i, e))
             continue
@@ -665,8 +758,8 @@ def run_reference(a, transport):
     stream = {"id": a.stream_id or "ttaw-ref-%s-%d" % (os.path.basename(os.path.normpath(a.bag)), int(time.time() * 1000))}
     run = cd.RunData(label, a.bag)
     run.type_str = "autoware_perception_msgs/msg/DetectedObjects"
-    run.source = "fp32 CPU reference of tt_bevformer.reference (BEVFormerReference), frames of %s, transport %s, stream %s (one stream, reset only on the first frame), ref_latency_s %g" % (
-        a.bag, a.transport, stream["id"], a.ref_latency_s)
+    run.source = "fp32 CPU reference of tt_bevformer.reference (BEVFormerReference), frames of %s, transport %s, stream %s (one stream, reset only on the first frame), %s" % (
+        a.bag, a.transport, stream["id"], "ref_latency_s %g" % a.ref_latency_s if a.ref_time_source == REF_NODE_MODEL else "ref_time_source front_stamp")
     rows, ext, ext_frames = [], [], []
     t0 = time.time()
     prev_abs = None
@@ -674,7 +767,7 @@ def run_reference(a, transport):
         stamps, spread = host.set_stamps(i)
         imgs, kin = host.read_set(i)
         try:
-            nf = host.node_frame(i, ref_time_s=ref_time_for(host, i, a, table), latency_s=a.ref_latency_s, kin=kin, stamps_ns=stamps)
+            nf = node_frame_for(host, i, a, table, kin, stamps)
         except TfError as e:
             print("  set %d: the node would publish nothing (no TF at ref_time: %s): skipped" % (i, e))
             continue
@@ -692,6 +785,8 @@ def run_reference(a, transport):
         row = {"frame": i, "stamp_ns": stamps[0], "ref_time_s": round(nf["ref_time_s"], 4), "use_prev_bev": float(use[0]), "can_bus_step": [float(v) for v in cb_step], "lidar2img_sum": float(fs.lidar2img.astype(np.float64).sum()),
                "request_can_bus_vs_node_max_abs": d_can, "quat_w": float(nf["e2g_q_wxyz"][0]), "silent_identity_cameras": nf["silent_identity_cameras"], "bytes_total": sum(sizes.values()),
                "set_spread_s": round(spread, 4)}
+        if "ref_time_ns" in nf:                                  # front_stamp only: the exact ref_time (the key above is rounded to 0.1 ms)
+            row["ref_time_ns"] = nf["ref_time_ns"]
         if ref is None:
             rows.append(row)
             print("  frame %d/%d (no network): can_bus step %s" % (i + 1, n_run, np.round(cb_step[[0, 1, 2, 16, 17]], 3).tolist()), flush=True)
@@ -711,6 +806,9 @@ def run_reference(a, transport):
             "image_tag": os.environ.get("TTAW_IMAGE_TAG"), "device_nodes_visible": [p for p in os.listdir("/dev") if p.startswith(("tenstorrent", "nvidia"))], "model_load_s": round(t_load, 2),
             "total_wall_s": round(time.time() - t0, 2), "total_cpu_s": round(sum(r.get("cpu_s", 0.0) for r in rows), 2), "no_network": ref is None, "camera_order": list(CAMERAS),
             "k_raw": {c: host.k[c] for c in CAMERAS}, "frames": rows}
+    if a.ref_time_source != REF_NODE_MODEL:                      # the node-model run keeps its keys and values (byte-identical to wave 1); a front_stamp run has no delay to model
+        meta["ref_time_source"] = a.ref_time_source
+        meta["ref_latency_s"] = None
     if ref is None:
         os.makedirs(a.out, exist_ok=True)
         json.dump(meta, open(os.path.join(a.out, "ref_run_info.json"), "w"), indent=1)
@@ -737,7 +835,10 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--max-frames", type=int, default=None)
     ap.add_argument("--sets", choices=("node", "all"), default="node", help="node: the N-1 sets the node publishes (default); all: every key frame (the last one with an extrapolated ref_time)")
-    ap.add_argument("--ref-latency-s", type=float, default=DEFAULT_LATENCY_S, help="delay between the first message of the NEXT set (the release of this set) and the node's now(): default 0.003")
+    ap.add_argument("--ref-time-source", choices=REF_SOURCES, default=REF_NODE_MODEL,
+                    help="the TF reference time of output k, as the node parameter ref_time_source of patch 0005: node-model (default, the wave 1 behaviour: a MODEL of the stock node's now(), see --ref-latency-s / --ref-times) | "
+                         "front_stamp (exactly the header stamp of the FRONT camera image of key frame k: deterministic, nothing is modelled; takes no --ref-latency-s and no --ref-times)")
+    ap.add_argument("--ref-latency-s", type=float, default=None, help="node-model source: delay between the first message of the NEXT set (the release of this set) and the node's now(): default 0.003")
     ap.add_argument("--stream-id", default=None)
     ap.add_argument("--decode-threshold", type=float, default=0.1)
     ap.add_argument("--label", default=None)
@@ -752,7 +853,10 @@ def main(argv=None):
     ap.add_argument("--lidar-z", type=float, default=None, help="--sca-capacity what-if: the height of LIDAR_TOP above base_link (default: the bag's)")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
+    check_ref_time_options(a, ap)
     transport = parse_transport(a.transport)
+    if a.ref_time_source != REF_NODE_MODEL and a.fit_ref_time:
+        ap.error("--ref-time-source front_stamp has no meaning for --fit-ref-time (it estimates a modelled ref_time from a run's boxes)")
     if a.verify_dump:
         if not a.bag:
             ap.error("--bag is required")
@@ -947,6 +1051,59 @@ def selftest():
         errs = [abs(r["estimate_minus_first_message_of_next_set_s"] - true_delay) for r in fit["rows"]]
         ck("--fit-ref-time recovers the delay of a synthetic run (true 7 ms, reference made with 20 ms) to 2 ms on every output", rc == 0 and len(errs) == 3 and max(errs) <= 0.002, "errors %s" % [round(e * 1e3, 2) for e in errs])
         ck("ref_times.json rows feed --ref-times", load_ref_times(os.path.join(out_dir, "ref_times.json")).keys() == {0, 1, 2})
+    # --ref-time-source front_stamp: the node parameter ref_time_source=front_stamp of patch 0005 (ref_time = the front camera's header stamp, exact nanoseconds, no modelled input)
+    front_ns = 1_250_000_137
+    st_f = [front_ns, front_ns + 3_000_000, front_ns + 6_000_000, front_ns - 40_000_000, front_ns - 40_000_000, front_ns - 40_000_000]      # slot 0 = CAM_FRONT; the back cameras 40 ms earlier
+    nfs = h.node_frame(0, kin=kin, stamps_ns=st_f, ref_source=REF_FRONT_STAMP)
+    pf, qf = h.pose_at_ns(front_ns)
+    ck("front_stamp: ref_time is the front camera stamp in exact nanoseconds, ref_time_s its seconds", nfs["ref_time_ns"] == front_ns and nfs["ref_time_s"] == front_ns / 1e9 and "ref_time_ns" not in nf)
+    ck("front_stamp: the ego pose is the TF at that stamp (not at a modelled time)", np.array_equal(nfs["e2g_t"], pf) and np.array_equal(nfs["e2g_q_wxyz"], qf) and np.allclose(pf, [12.5, 1.25, 0.0], atol=1e-6))
+    ck("front_stamp: the front camera does not move between its stamp and ref_time: its sensor2lidar is the static composition",
+       np.allclose(nfs["s2l"]["CAM_FRONT"], want, atol=1e-6) and not np.allclose(nfs["s2l"]["CAM_BACK"], want, atol=1e-3))
+    pb, _qb = h.pose_at_ns(front_ns - 40_000_000)
+    ck("front_stamp: a camera 40 ms earlier sits behind by the ego motion of those 40 ms (the pose at ITS OWN stamp, relative to the pose at ref_time)",
+       np.linalg.norm(pf - pb) > 1.5 and abs(np.linalg.norm(nfs["s2l"]["CAM_BACK"][:3, 3] - np.linalg.inv(T4(*h.static[("base_link", "LIDAR_TOP")])).dot(T4(*h.static[("base_link", "CAM_BACK")]))[:3, 3]) - np.linalg.norm(pf - pb)) < 0.05)
+    for bad in (dict(ref_time_s=1.3), ):
+        try:
+            h.node_frame(0, kin=kin, stamps_ns=st_f, ref_source=REF_FRONT_STAMP, **bad)
+            ck("front_stamp refuses a ref_time_s", False)
+        except ValueError:
+            ck("front_stamp refuses a ref_time_s (nothing is modelled)", True)
+    try:
+        h.node_frame(0, kin=kin, stamps_ns=st_f, ref_source="later")
+        ck("an unknown ref_source is refused", False)
+    except ValueError:
+        ck("an unknown ref_source is refused", True)
+    try:
+        h.node_frame(0, kin=kin, stamps_ns=[int(0.5 * 1e9)] + st_f[1:], ref_source=REF_FRONT_STAMP)
+        ck("front_stamp: a front stamp outside the TF cache raises TfError (the node publishes nothing)", False)
+    except TfError:
+        ck("front_stamp: a front stamp outside the TF cache raises TfError (the node publishes nothing)", True)
+    # the exact-nanosecond lookup against the float-second one at a real stamp size (1.56e9 s: a float64 holds 0.24 us): the position of a straight drive at 8 m/s is linear in time
+    hb = NodeHost.__new__(NodeHost)
+    hb.tf_t = np.arange(10, dtype=np.int64) * 100_000_000 + 1_557_540_817_000_000_000
+    hb.tf_p = np.stack([np.array([0.8 * i, 0.0, 0.0]) for i in range(10)])
+    hb.tf_q = np.array([[1.0, 0.0, 0.0, 0.0]] * 10)
+    tn_b = 1_557_540_817_450_004_053
+    x_exact = 8.0 * (tn_b - hb.tf_t[0]) / 1e9
+    e_ns = abs(float(hb.pose_at_ns(tn_b)[0][0]) - x_exact)
+    e_fl = abs(float(hb.pose_at(tn_b / 1e9)[0][0]) - x_exact)
+    ck("pose_at_ns reproduces a 1.56e9 s stamp exactly (position error < 1e-9 m); the float-second path loses up to 1 um of it (kept for the byte-identity of the node-model path)", e_ns < 1e-9 and 0.0 <= e_fl < 2e-6, "exact %.2e m, float path %.2e m" % (e_ns, e_fl))
+    ck("pose_at is pose_at_ns of the rounded nanoseconds (same arithmetic)", np.array_equal(h.pose_at(1.25)[0], h.pose_at_ns(1_250_000_000)[0]) and np.array_equal(h.pose_at(1.25)[1], h.pose_at_ns(1_250_000_000)[1]))
+    # the option rules: front_stamp takes no delay and no table; the default applies the 0.003 s delay and changes nothing
+    ns = argparse.Namespace
+    r = check_ref_time_options(ns(ref_time_source=REF_NODE_MODEL, ref_latency_s=None, ref_times=None))
+    ck("default node-model: the delay becomes 0.003 s", r.ref_latency_s == DEFAULT_LATENCY_S)
+    r = check_ref_time_options(ns(ref_time_source=REF_NODE_MODEL, ref_latency_s=0.01, ref_times="x.json"))
+    ck("node-model keeps --ref-latency-s and --ref-times", r.ref_latency_s == 0.01 and r.ref_times == "x.json")
+    r = check_ref_time_options(ns(ref_time_source=REF_FRONT_STAMP, ref_latency_s=None, ref_times=None))
+    ck("front_stamp with no delay and no table is accepted", r.ref_time_source == REF_FRONT_STAMP)
+    for kw, what in ((dict(ref_latency_s=0.0, ref_times=None), "--ref-latency-s"), (dict(ref_latency_s=None, ref_times="x.json"), "--ref-times")):
+        try:
+            check_ref_time_options(ns(ref_time_source=REF_FRONT_STAMP, **kw))
+            ck("front_stamp refuses %s" % what, False)
+        except SystemExit as e:
+            ck("front_stamp refuses %s" % what, what in str(e))
     print("selftest: %s" % ("PASS" if ok_all else "FAIL"))
     return 0 if ok_all else 1
 

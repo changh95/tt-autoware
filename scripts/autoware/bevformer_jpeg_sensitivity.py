@@ -6,7 +6,8 @@ The deployment pass of the TT backend sends JPEG q95 (the node's cv::imencode of
 its temporal BEV history is recurrent over the whole sequence, so a small pixel difference of frame k reaches every later frame. This tool measures what JPEG does to the DETECTIONS with the package's own fp32
 CPU reference: reference(JPEG-decoded pixels) against reference(lossless pixels), per quality, on both bags, with the matching of compare_detections.py through compare_bevformer.py (profile bevformer). It
 also measures the sensitivity of the reference to the one modelled input, ref_time (--latency variants): the same lossless frames with the delay between the release of a set and the node's now() moved by
--4.5 ms and +5.5 ms (the range seen in the 15 callbacks of the real node). No chip, no GPU. HEAVY: about 3.3 minutes per variant on this host (10.5 s per frame, 15 frames); the `run` command waits for
+-3 ms (0.000 s) and +7 ms (0.010 s) from the default 0.003 s (the delays fitted to the TensorRT node's boxes span 0.5 to 12 ms on bag 019 and -1.5 to 6 ms on bag 090, i.e. -4.5 to +9 ms from the default; the two test points are
+asymmetric because a slower delivery than modelled is likelier than a faster one). No chip, no GPU. HEAVY: about 3.3 minutes per variant on this host (10.5 s per frame, 15 frames); the `run` command waits for
 $TTAW_HOME/tmp/HOLD_HEAVY to disappear.
 
   source scripts/env.sh

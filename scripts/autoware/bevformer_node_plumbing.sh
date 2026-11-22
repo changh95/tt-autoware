@@ -61,7 +61,7 @@ VERDICT_ONLY=""
 die() { echo "bevformer_node_plumbing.sh: $*" >&2; exit 2; }
 log() { echo "[bevformer_node_plumbing $(date -u +%T)] $*"; }
 run_verdict() {
-python3 -I - "$OUT" "$SERVER" "$NEG" "$FRAMES" "${others:-}" "$RUNS_SPEC" <<'PY'
+TT_FORMAT_CHECK="${FORMAT:-jpeg}" python3 -I - "$OUT" "$SERVER" "$NEG" "$FRAMES" "${others:-}" "$RUNS_SPEC" <<'PY'
 import json, math, os, re, struct, sys, glob
 out, server, neg, frames, others, runs_spec = sys.argv[1:7]
 frames = int(frames)
@@ -530,6 +530,7 @@ NEG=$NEG
 FRAMES=$FRAMES
 RUNS_SPEC="$RUNS_SPEC"
 others="$others"
+FORMAT="${FORMAT:-jpeg}"
 ARGS
 run_verdict | tee "$OUT/verdict.txt"
 exit "${PIPESTATUS[0]}"
