@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rviz_assist.py - make the planning simulator's RViz session useful: goal clicks, dummy cars, pedestrians, traffic, collision report.
 
-Run inside the Autoware container (run_rviz_sim.sh does it). Seven things, each a fix for something the stock tools do not do:
+Run inside the Autoware container (run_rviz_sim.sh does it). Eight things, each a fix for something the stock tools do not do:
 
 1. 2D Goal Pose does nothing once a route exists.
    With a route already SET, the routing adaptor turns the click into a REROUTE request (/api/routing/change_route_points). The planner
@@ -51,13 +51,27 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Seven things, each 
    displays and nothing sends the map again. The node republishes both on /ttaw/map/... (--map-relay, --pcd-relay), and
    run_rviz_sim.sh points the two map displays of RViz at those topics (patch_rviz_config.py), so the map is back within a few seconds (the 28 MB point cloud: --pcd-relay, 6 s).
 
+8. RViz "Reset" starts the scene over. RViz itself only clears its displays: the car, the planner's route lanes and the dummy cars stayed.
+   The trigger is the file /ttaw_logs/rviz_reset.trigger (--reset-file): rviz_reset_watch.py on the host touches it when the Reset button of the RViz
+   window is clicked (run_rviz_sim.sh starts it), and the topic /ttaw/reset (std_msgs/Empty) does the same by hand:
+     ros2 topic pub --once /ttaw/reset std_msgs/msg/Empty '{}'
+   The node does: change_to_stop when the mode is AUTONOMOUS; PARK THE EGO far off the map (--park, default 0 0 0 0, through
+   /api/localization/initialize: the simulator cannot un-initialize, and with the car away the planner's lane markers and the dummy cars, which are
+   only published around the ego, disappear from RViz; --reset-ego start puts it back at the start pose instead: the last 2D Pose Estimate, else the
+   first initialized pose, or --home "x y z yaw"); clear_route and wait for UNSET; publish an EMPTY route on /planning/mission_planning/route (the
+   Diffusion Planner node keeps its last route after clear_route, goes on drawing its route lanes and planning along it, until a new route arrives);
+   remove every dummy car and pedestrian (Delete All Objects). A goal click that was still being worked on is dropped. The mode stays STOP. The next
+   2D Pose Estimate puts the car back, starts the traffic again and becomes the start pose; then set a goal and press AUTO. --no-reset turns it off.
+
   python3 /ttaw_scripts/rviz_assist.py [--traffic 10] [--stuck-timeout 10] [--seed N] [--ped-speed 1.2] [--no-ped-avoid] [--no-goal] [--no-cars] [--no-collision] [--no-loc-recover]
                                        [--map-relay 3.0] [--pcd-relay 6.0] [--map FILE] [--max-dist 5.0] [--route-wait 2.5]
+                                       [--no-reset] [--reset-ego park|start] [--park "x y z yaw"] [--home "x y z yaw"] [--reset-file /ttaw_logs/rviz_reset.trigger]
 """
 import argparse
 import bisect
 import collections
 import math
+import os
 import random
 import signal
 import threading
@@ -69,6 +83,7 @@ from autoware_adapi_v1_msgs.msg import LocalizationInitializationState, Operatio
 from autoware_adapi_v1_msgs.srv import ChangeOperationMode, ClearRoute, InitializeLocalization, SetRoutePoints
 from autoware_lanelet2_extension_python.projection import MGRSProjector
 from autoware_perception_msgs.msg import ObjectClassification, PredictedObjects, Shape
+from autoware_planning_msgs.msg import LaneletRoute
 from autoware_simulation_msgs.msg import SimulatedObject
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from lanelet2.core import BasicPoint2d
@@ -78,7 +93,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2
-from std_msgs.msg import Int32
+from std_msgs.msg import Empty, Int32
 from visualization_msgs.msg import Marker, MarkerArray
 
 from ped_walk import Watchdog, ped_heading                            # next to this file (the script directory is on sys.path)
@@ -356,6 +371,19 @@ class Assist(Node):
         self.loc_recoveries = []
         self.create_subscription(LocalizationInitializationState, "/api/localization/initialization_state", self.on_loc, LATCHED)
         self.cli_init = self.create_client(InitializeLocalization, "/api/localization/initialize")
+        # reset (RViz's Reset button, docstring item 8)
+        self.home = self.parse_home(a.home) if a.home else None   # start pose (x, y, z, qx, qy, qz, qw)
+        self.reset_lock = threading.Lock()                    # held while a reset runs
+        self.park = self.parse_home(a.park)                   # where a reset parks the ego (off the map)
+        self.parked = False                                   # the ego was parked by a reset and no 2D Pose Estimate has put it back yet
+        self.traffic_pending = False                          # a reset removed the traffic: it comes back with the next 2D Pose Estimate
+        self.traffic_restore = 0
+        self.pub_route = self.create_publisher(LaneletRoute, "/planning/mission_planning/route", LATCHED)
+        self.reset_file_mtime = self.reset_mtime()            # a trigger file that is already there is old news
+        if not a.no_reset:
+            self.create_subscription(PoseWithCovarianceStamped, "/initialpose", self.on_initialpose, RELIABLE)
+            self.create_subscription(Empty, "/ttaw/reset", lambda _m: self.start_reset("topic /ttaw/reset"), RELIABLE)
+            self.create_timer(0.5, self.poll_reset_file)
         # map relay (RViz Reset clears the latched map displays; see the docstring)
         self.map_msgs, self.map_pubs = {}, {}
         self.relay_cg = MutuallyExclusiveCallbackGroup()
@@ -391,6 +419,8 @@ class Assist(Node):
             self.replace_ego_t = time.monotonic() + 0.5       # traffic that stands where the ego now is is replaced (after the odometry moved)
         if self.a.no_loc_recover or m.state != LOC.UNINITIALIZED or prev not in (LOC.INITIALIZED, LOC.INITIALIZING) or self.good_pose is None:
             return
+        if self.reset_lock.locked():
+            return                                            # the reset initializes the localization itself
         now = time.monotonic()
         self.loc_recoveries = [t for t in self.loc_recoveries if now - t < 60.0]
         if len(self.loc_recoveries) >= 2:
@@ -401,12 +431,10 @@ class Assist(Node):
         had_route = self.route_state in (RouteState.SET, RouteState.CHANGING) or (self.route_left_set_t is not None and now - self.route_left_set_t < 10.0)
         threading.Thread(target=self.recover_worker, args=(self.route_goal_pose if had_route else None,), daemon=True).start()
 
-    def recover_worker(self, goal):
-        log = self.get_logger()
-        time.sleep(1.0)                                       # let the failed request finish; the user may also have clicked a pose already
-        if self.loc_state != LOC.UNINITIALIZED:
-            return
-        x, y, z, qx, qy, qz, qw = self.good_pose
+    @staticmethod
+    def init_request(pose):
+        """InitializeLocalization request for pose = (x, y, z, qx, qy, qz, qw) in the map frame, the covariance of a 2D Pose Estimate"""
+        x, y, z, qx, qy, qz, qw = pose
         ps = PoseWithCovarianceStamped()
         ps.header.frame_id = "map"
         ps.pose.pose.position.x, ps.pose.pose.position.y, ps.pose.pose.position.z = x, y, z
@@ -417,6 +445,15 @@ class Assist(Node):
         ps.pose.covariance = cov
         req = InitializeLocalization.Request()
         req.pose = [ps]
+        return req
+
+    def recover_worker(self, goal):
+        log = self.get_logger()
+        time.sleep(1.0)                                       # let the failed request finish; the user may also have clicked a pose already
+        if self.loc_state != LOC.UNINITIALIZED:
+            return
+        x, y = self.good_pose[0], self.good_pose[1]
+        req = self.init_request(self.good_pose)
         if not self.cli_init.wait_for_service(2.0):
             log.warn("/api/localization/initialize is not available")
             return
@@ -437,6 +474,140 @@ class Assist(Node):
         req2.option.allow_goal_modification = False
         r2 = self.call(self.cli_set, req2) if self.cli_set.wait_for_service(1.0) else None
         log.info(f"the previous route was set again: {r2.status.success if r2 else 'no answer'} {r2.status.message if r2 else ''} (press AUTO to drive)")
+
+    # ---- reset (RViz's Reset button) ------------------------------------------------------------------------------------------------
+    @staticmethod
+    def parse_home(text):
+        """'x y z yaw' (map frame, yaw in radians) -> (x, y, z, qx, qy, qz, qw)"""
+        x, y, z, yaw = (float(v) for v in text.replace(",", " ").split())
+        return (x, y, z, 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0))
+
+    def on_initialpose(self, m):
+        """every 2D Pose Estimate (the raw click, then the lane-snapped one of snap_initialpose.py) is the new start pose: the last one wins.
+        It also puts the car back after a reset parked it, and the traffic starts again"""
+        self.parked = False
+        if self.traffic_pending:
+            self.traffic_pending = False
+            self.traffic_target = self.traffic_restore
+            if self.traffic_target:
+                self.get_logger().info(f"reset: the car is placed again, the traffic starts again ({self.traffic_target} cars)")
+        if self.a.home:
+            return
+        p = m.pose.pose
+        self.home = (p.position.x, p.position.y, p.position.z, p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w)
+
+    def reset_mtime(self):
+        try:
+            return os.stat(self.a.reset_file).st_mtime_ns
+        except OSError:
+            return None
+
+    def poll_reset_file(self):
+        t = self.reset_mtime()
+        if t != self.reset_file_mtime:
+            self.reset_file_mtime = t
+            if t is not None:
+                self.start_reset("click on RViz Reset")
+
+    def start_reset(self, why):
+        if self.a.no_reset:
+            return
+        if not self.reset_lock.acquire(blocking=False):
+            self.get_logger().info(f"reset ({why}): one is running already")
+            return
+        self.goal_seq += 1                                    # a goal click that still waits for its route is dropped
+        threading.Thread(target=self.reset_worker, args=(why,), daemon=True).start()
+
+    def reset_worker(self, why):
+        log = self.get_logger()
+        try:
+            t0 = time.monotonic()
+            park = self.a.reset_ego == "park"
+            log.info(f"RESET ({why}): the scene starts over: route and goal cleared, every dummy car and pedestrian removed, the ego "
+                     f"{'parked off the map (a 2D Pose Estimate puts it back)' if park else 'back at its start pose'}")
+            if self.mode == OperationModeState.AUTONOMOUS and self.cli_stop.wait_for_service(1.0):
+                r = self.call(self.cli_stop, ChangeOperationMode.Request())
+                log.info(f"reset: change_to_stop: {r.status.success if r else 'no answer'} {r.status.message if r else ''}")
+                self.wait_for(lambda: self.mode != OperationModeState.AUTONOMOUS, 3.0)
+            pose_ok = self.reset_pose()
+            route_ok = self.reset_route()
+            self.reset_objects()
+            e = self.ego
+            log.info(f"RESET done in {time.monotonic() - t0:.1f} s: ego {'at the target pose' if pose_ok else 'NOT moved' if pose_ok is False else 'left where it is (no start pose known)'}"
+                     f"{f' ({e[0]:.1f}, {e[1]:.1f}, {e[3]:.1f} m/s)' if e else ''}, route {'cleared' if route_ok else 'NOT cleared'} (state {self.route_state}), "
+                     f"dummy objects removed; set a goal and press AUTO to drive")
+        except Exception as exc:                              # a thread dies silently otherwise
+            log.error(f"reset failed: {exc!r}")
+        finally:
+            self.reset_lock.release()
+
+    def reset_pose(self):
+        """initialize the localization at the park pose (--reset-ego park) or the start pose (start) -> True (the ego is there), False (failed), None (no start pose known)"""
+        log = self.get_logger()
+        park = self.a.reset_ego == "park"
+        target = self.park if park else self.home             # read once: a 2D Pose Estimate that arrives now must not split the pose and the check
+        if target is None:
+            log.warn("reset: no start pose known (give a 2D Pose Estimate once): the ego stays where it is")
+            return None
+        x, y = target[0], target[1]
+        if not self.cli_init.wait_for_service(2.0):
+            log.warn("reset: /api/localization/initialize is not available")
+            return False
+        self.parked = park                                    # before the call: the fallback start pose must not take the parking spot
+        r = self.call(self.cli_init, self.init_request(target), 10.0)
+        if r is None or not r.status.success:
+            self.parked = False
+            log.warn(f"reset: initializing the localization at ({x:.1f}, {y:.1f}) failed: {r.status.message if r else 'no answer'}")
+            return False
+        ok = self.wait_for(lambda: self.loc_state == LOC.INITIALIZED and self.ego is not None
+                           and math.hypot(self.ego[0] - x, self.ego[1] - y) < 2.0 and abs(self.ego[3]) < 0.5, 8.0)
+        if not ok:
+            log.warn(f"reset: the ego is not at ({x:.1f}, {y:.1f}) 8 s after the initialization (ego {self.ego}, localization {self.loc_state})")
+        if not park:
+            self.replace_ego_t = time.monotonic() + 0.5       # traffic that stands at the start pose is replaced
+        return ok
+
+    def reset_route(self):
+        """clear the route (the goal goes with it) and make the Diffusion Planner forget it -> True when the route state is UNSET"""
+        log = self.get_logger()
+        if self.route_state != RouteState.UNSET:
+            if self.cli_clear.wait_for_service(1.0):
+                end = time.monotonic() + 6.0
+                while True:                                   # the routing node refuses until it has seen STOP and a stopped vehicle
+                    r = self.call(self.cli_clear, ClearRoute.Request())
+                    ok = r is not None and r.status.success
+                    log.info(f"reset: clear_route: {r.status.success if r else 'no answer'} {r.status.message if r else ''}")
+                    if ok or time.monotonic() > end:
+                        break
+                    time.sleep(0.5)
+            else:
+                log.warn("reset: /api/routing/clear_route is not available")
+        ok = self.wait_for(lambda: self.route_state == RouteState.UNSET, 4.0)
+        if ok:
+            # The Diffusion Planner node replaces its route only when a new one arrives: after clear_route it still draws its route lanes
+            # (debug/route_marker, 10 Hz) and plans along the old route. An empty route makes it forget (checked live: 20 markers -> 0).
+            m = LaneletRoute()
+            m.header.frame_id = "map"
+            m.header.stamp = self.get_clock().now().to_msg()
+            self.pub_route.publish(m)
+            self.route_goal = self.route_goal_pose = self.route_left_set_t = None
+        return ok
+
+    def reset_objects(self):
+        """remove every dummy object like the Delete All Objects button; the traffic starts again with the next 2D Pose Estimate (start mode: at once)"""
+        if not self.traffic_pending:
+            self.traffic_restore = self.traffic_target        # a second reset must not forget the target while the traffic is waiting
+        m = SimulatedObject()
+        m.header.frame_id = "map"
+        m.header.stamp = self.get_clock().now().to_msg()
+        m.action = SimulatedObject.DELETE_ALL
+        self.pub.publish(m)
+        time.sleep(0.5)                                       # on_object sees it and sets the traffic target to 0
+        if self.a.reset_ego == "start":
+            self.traffic_pending = False
+            self.traffic_target = self.traffic_restore
+        else:
+            self.traffic_pending = True
 
     # ---- goal fallback ------------------------------------------------------------------------------------------------------------
     def on_route(self, m):
@@ -523,6 +694,9 @@ class Assist(Node):
         self.ego = (p.position.x, p.position.y, yaw_of(p.orientation), m.twist.twist.linear.x)
         if self.loc_state == LOC.INITIALIZED:
             self.good_pose = (p.position.x, p.position.y, p.position.z, p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w)
+            if self.home is None and not self.a.no_reset and not self.parked:     # no 2D Pose Estimate seen by this node (initialized by the API, or the node started later)
+                self.home = self.good_pose
+                self.get_logger().info(f"reset: start pose = the ego pose now ({p.position.x:.1f}, {p.position.y:.1f}), the first one seen while initialized")
 
     def on_perception(self, m):
         out = []
@@ -603,7 +777,9 @@ class Assist(Node):
             with self.lock:
                 self.followers.clear()
                 self.walkers.clear()
-            if self.traffic_target:
+            if self.reset_lock.locked():
+                self.get_logger().info("reset: every dummy object is removed")
+            elif self.traffic_target:
                 self.get_logger().info("Delete All Objects: the traffic is gone and stays away (ros2 topic pub --once /ttaw/traffic/count "
                                        "std_msgs/msg/Int32 '{data: 10}' brings it back)")
             self.traffic_target = 0
@@ -944,9 +1120,21 @@ def main():
     ap.add_argument("--no-loc-recover", action="store_true", help="do not re-initialize the localization after a failed Initialize with GNSS")
     ap.add_argument("--map-relay", type=float, default=3.0, help="seconds between republishing the lanelet map markers on /ttaw/map/... for RViz (0 = only once)")
     ap.add_argument("--pcd-relay", type=float, default=6.0, help="the same for the 28 MB point cloud map (0 = only once)")
+    ap.add_argument("--no-reset", action="store_true", help="RViz's Reset button / the topic /ttaw/reset do not reset the ego, the goal and the route")
+    ap.add_argument("--home", default=None, help='fixed start pose for the reset, "x y z yaw" in the map frame (default: the last 2D Pose Estimate)')
+    ap.add_argument("--reset-ego", choices=["park", "start"], default="park",
+                    help="what a reset does with the ego: park it off the map (default; a 2D Pose Estimate puts it back) or put it back at the start pose")
+    ap.add_argument("--park", default="0 0 0 0", help='parking pose for --reset-ego park, "x y z yaw" in the map frame (far outside the map; default 0 0 0 0)')
+    ap.add_argument("--reset-file", default="/ttaw_logs/rviz_reset.trigger", help="the file whose change means 'Reset was clicked' (touched by rviz_reset_watch.py on the host)")
     ap.add_argument("--route-wait", type=float, default=2.5, help="seconds to wait for the normal reaction to a goal click before taking over")
     ap.add_argument("--goal-tol", type=float, default=8.0, help="a route whose goal is this close to the click counts as set by the click")
     a, ros_args = ap.parse_known_args()
+    for opt, val in (("--home", a.home), ("--park", a.park)):
+        if val:
+            try:
+                Assist.parse_home(val)
+            except ValueError:
+                ap.error(f'{opt} must be "x y z yaw" (four numbers)')
     rclpy.init(args=ros_args)
     node = Assist(a)
     ex = MultiThreadedExecutor(num_threads=4)

@@ -21,9 +21,11 @@
 #     other, the ego and pedestrians; a collision of the ego with an object is logged and shown in RViz (red box + text); "Initialize with GNSS"
 #     (not supported by the simulator, it leaves the localization UNINITIALIZED) re-initializes at the last pose; the map comes back after
 #     RViz's Reset (the map displays read a periodically republished copy: patch_rviz_config.py, a bind-mounted copy of autoware.rviz).
+#     RViz's Reset button also starts the scene over: the ego goes back to its start pose (the last 2D Pose Estimate), the goal and the route
+#     are cleared (rviz_reset_watch.py on the host sees the click, rviz_assist.py does it).
 #     Details and limits: the header of rviz_assist.py. --no-assist skips all of it (and the RViz patch).
 #   * the middle/right mouse buttons are swapped while RViz has the focus (middle = zoom, right = pan), see rviz_mouse.sh; --no-mouse skips it.
-# Stop with:  docker stop <name>   (and scripts/autoware/rviz_mouse.sh stop)
+# Stop with:  docker stop <name>   (and scripts/autoware/rviz_mouse.sh stop, scripts/autoware/rviz_reset_watch.py stop)
 #
 # USAGE  scripts/autoware/run_rviz_sim.sh [--planner diffusion_planner|stock] [--backend tensorrt|tt] [--name ttaw-aw-viz] [--no-mouse] [--no-snap]
 #                                          [--no-assist] [--traffic N] [--strict-goal] [--ped-speed M/S] [--tt-url URL]
@@ -136,4 +138,8 @@ if [ "$ASSIST" = 1 ]; then
   echo "[rviz_sim] rviz_assist: goal clicks, lane-following cars, $TRAFFIC roaming cars, walking pedestrians, collision report, GNSS-init recovery, map relay (log: $LOG_ROOT/rviz_assist.log)" >&2
 fi
 [ "$MOUSE" = 1 ] && "$SCRIPT_DIR/rviz_mouse.sh" start || true
-echo "[rviz_sim] up. Stop with: docker stop $NAME ; $SCRIPT_DIR/rviz_mouse.sh stop$([ "$BACKEND" = tt ] && echo " ; $SCRIPT_DIR/../tt/ttserve.sh stop diffusion-planner")" >&2
+if [ "$ASSIST" = 1 ]; then       # RViz's Reset button also puts the ego, the goal and the route back (rviz_reset_watch.py touches a file, rviz_assist.py does the reset)
+  SIM_LOG_ROOT="$LOG_ROOT" python3 "$SCRIPT_DIR/rviz_reset_watch.py" start >&2 \
+    || echo "[rviz_sim] rviz_reset_watch did not start: the Reset button only clears RViz's displays (the topic /ttaw/reset still resets the scene)" >&2
+fi
+echo "[rviz_sim] up. Stop with: docker stop $NAME ; $SCRIPT_DIR/rviz_mouse.sh stop ; $SCRIPT_DIR/rviz_reset_watch.py stop$([ "$BACKEND" = tt ] && echo " ; $SCRIPT_DIR/../tt/ttserve.sh stop diffusion-planner")" >&2
