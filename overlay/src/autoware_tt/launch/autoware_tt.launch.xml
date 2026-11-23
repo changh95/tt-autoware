@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<launch>
+  <!--
+    autoware_tt.launch.xml - one argument picks the backend of the modules that have an integrated tt launch.
+
+      ros2 launch autoware_tt autoware_tt.launch.xml map_path:=<map dir> backend:=tt
+
+    backend tensorrt (default) starts the stock simulator launch file untouched.
+    backend tt hands the tt parameter files rendered by `bin/autoware-tt backend render` to the stock launch files:
+    $TTAW_TT_PARAM_DIR/diffusion-planner.param.yaml for diffusion_planner_param_path and
+    $TTAW_TT_PARAM_DIR/centerpoint.param.yaml for centerpoint_common_param_path.
+    TTAW_TT_PARAM_DIR is the directory written by that command, as seen INSIDE the container (see README.md).
+    It has no default on purpose: an unset variable makes the launch fail loudly instead of falling back.
+
+    Only the Diffusion Planner and CenterPoint are covered. YOLOX, BEVDet and BEVFormer are replay-only: the name
+    yolox_param_path is declared by three YOLOX launch files (yolox_s_plus_opt, yolox_tiny and the traffic light
+    detector, so one setting would hit all of them), param_file is a generic name shared by the BEVDet and BEVFormer
+    launch files (and camera_bev_detector.launch.xml does not forward it), and autoware_launch includes no BEVFormer
+    launch file. This file deliberately sets neither name.
+
+    UNVERIFIED: no ROS container was started to test this file. It relies on the launch configuration set by the
+    let tags below being kept by the arguments the nested launch files declare with a default (the same mechanism
+    scripts/autoware/run_planning_sim.sh uses when it passes diffusion_planner_param_path:= on the command line).
+    The planner node is only launched with planning_setting:=diffusion_planner; pass it as an extra argument.
+  -->
+  <arg name="backend" default="tensorrt" description="tensorrt (stock) or tt: default of planner_backend and centerpoint_backend"/>
+  <arg name="planner_backend" default="$(var backend)" description="Diffusion Planner backend: tensorrt or tt"/>
+  <arg name="centerpoint_backend" default="$(var backend)" description="CenterPoint backend: tensorrt or tt"/>
+  <arg name="simulator" default="planning_simulator" description="planning_simulator or logging_simulator (a launch file of autoware_launch)"/>
+  <arg name="map_path" description="point cloud and lanelet2 map directory path"/>
+  <arg name="vehicle_model" default="sample_vehicle" description="vehicle model name"/>
+  <arg name="sensor_model" default="sample_sensor_kit" description="sensor model name"/>
+
+  <!-- The two lets are only evaluated when their condition holds, so TTAW_TT_PARAM_DIR is needed only for tt. -->
+  <let name="diffusion_planner_param_path" value="$(env TTAW_TT_PARAM_DIR)/diffusion-planner.param.yaml" if="$(eval &quot;'$(var planner_backend)' == 'tt'&quot;)"/>
+  <let name="centerpoint_common_param_path" value="$(env TTAW_TT_PARAM_DIR)/centerpoint.param.yaml" if="$(eval &quot;'$(var centerpoint_backend)' == 'tt'&quot;)"/>
+
+  <include file="$(find-pkg-share autoware_launch)/launch/$(var simulator).launch.xml">
+    <arg name="map_path" value="$(var map_path)"/>
+    <arg name="vehicle_model" value="$(var vehicle_model)"/>
+    <arg name="sensor_model" value="$(var sensor_model)"/>
+  </include>
+</launch>

@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>autoware_tt</name>
+  <version>0.1.0</version>
+  <description>Launch-only wrapper of the tt-autoware overlay: one backend argument (tensorrt or tt) that hands the rendered tt parameter files of the Diffusion Planner and CenterPoint to the stock Autoware simulator launch files; no code</description>
+  <maintainer email="noreply@example.com">tt-autoware</maintainer>
+  <license>Apache License 2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <exec_depend>autoware_launch</exec_depend>
+  <exec_depend>autoware_tt_client</exec_depend>
+  <exec_depend>autoware_diffusion_planner</exec_depend>
+  <exec_depend>autoware_lidar_centerpoint</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

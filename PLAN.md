@@ -124,10 +124,13 @@ Phase 3 완료 결정(2026-11-23, 사용자): "Phase 3 완료로 하고 다음 P
 
 - [ ] 오버레이 패키지와 launch 설정으로 백엔드 선택을 정리한다.
 - [ ] 모델 서버 실행 구성(docker compose 등)을 만들되, 처음부터 모델마다 칩 번호를 지정할 수 있게 한다. QB2의 칩 배치를 대비한 것이다.
-- [ ] 가중치와 JIT 커널 캐시를 미리 받아두는 스크립트를 만든다. CenterPoint 기준 첫 로드 컴파일이 약 74초라, 전시장에서는 캐시가 반드시 데워져 있어야 한다.
+- [ ] 가중치와 JIT 커널 캐시를 미리 받아두는 스크립트를 만든다. CenterPoint 기준 첫 로드 컴파일이 약 74초라, 전시장에서는 캐시가 반드시 데워져 있어야 한다. (정정 2026-11-23: 74초는 모델 카드 초판 값이다. 이 머신 실측은 CenterPoint base 콜드 30.0초/웜 12.3초, Diffusion Planner 콜드 120.3초/웜 9.3초다. 아래 Phase 4 구현 결과 참조.)
 - [ ] 새 머신에서 설치부터 실행까지 되는 README를 쓴다.
 
 종료 조건: 깨끗한 환경에서 README만 보고 실행되고, 백엔드 전환 diff가 데모 화면용으로 정리되어 있다.
+
+Phase 4 구현 결과(2026-11-23, 칩 없이 만들고 시험함): 새 머신에서 쓰는 명령을 `bin/autoware-tt` 하나로 정리했다(doctor, plan, prefetch, cache-check, warm, up/down/switch/status, launch, backend, demo-diff). 모델별 칩 번호, 포트, 프로파일, 고정 버전, 요청 마감 시간은 `config/autoware_tt.ini` 한 파일이 단일 출처이고, 서버는 기존 `ttserve.sh`를 환경변수(`TTSERVE_DEVICE_ID`, `TTSERVE_PORT`, `TTAW_CHIP_LOCK`)만 바꿔 감싼다. `ttserve.sh`와 동결 파일은 고치지 않았다. 산출물은 루트 `README.md`(새 머신 설치부터 실행까지), `docs/phase4/README.md`(상태, 시험 기록, 소유자 결정 목록), `docs/phase4/backend-switch-diff.md`(시연 화면용 diff 표), `overlay/src/autoware_tt`(백엔드 선택 launch 래퍼), 칩 없는 시험 3종(합계 1,150개 통과)이다. 구현 뒤 독립 검토를 거쳤고, 빈 `TTAW_HOME`에서 README를 그대로 따라 한 칩 없는 시험에서 나온 지적도 고쳤다.
+미충족/미확인: (1) 모델마다 다른 칩에서 서버를 동시에 띄우는 것은 설정만 되고 실행은 안 된다. `ttserve.sh`의 사전 점검이 칩과 상관없이 실행 중인 `tt-model-*` 컨테이너가 있으면 시작을 거부하고(동결 파일이라 고치지 않았다), 칩 번호가 0이 아닌 부팅은 검증된 적이 없다(QB2 첫날 확인 항목). 그래서 두 번째 체크박스는 열어 둔다. (2) `prefetch`와 `warm`은 네트워크나 칩이 필요해 실행하지 않았다. `warm`은 소유자의 플래너 서버를 내려야 한다. (3) `overlay/src/autoware_tt`는 정적 점검만 했고 `aw_ws_tt`에 apply하거나 빌드하지 않았다(소유자의 `ttaw-aw-viz`가 마운트한다). (4) 종료 조건의 "깨끗한 환경에서 README만으로 실행"은 미확인이다. Machine 1에는 이미지와 캐시가 다 있어 깨끗한 환경이 아니고, 별도 계정이나 VM에서 실제 실행을 해 봐야 한다. 백엔드 전환 diff를 데모 화면용으로 정리하는 부분은 `bin/autoware-tt demo-diff`로 되어 있다. 사용자가 정해야 할 것은 `docs/phase4/README.md` 9절에 있다.
 
 ### Phase 5. Machine 1 리허설
 

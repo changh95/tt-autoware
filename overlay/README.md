@@ -7,6 +7,7 @@ compares against and is never edited. The Phase 1 changes live here, in the repo
 | Path | Content | Where it ends up in `aw_ws_tt/src/universe/autoware_universe/` |
 | --- | --- | --- |
 | `src/<package>/` | new ROS 2 packages (`autoware_tt_client`) | `ttaw/<package>/` (below an imported repo on purpose: `overlay_check.py` resolves the package to that repo) |
+| `src/autoware_tt/` | Phase 4: launch-only package, the backend choice wrapper (`ros2 launch autoware_tt autoware_tt.launch.xml backend:=tt`); covers the Diffusion Planner and CenterPoint only; UNVERIFIED end to end (`src/autoware_tt/README.md`) | `ttaw/autoware_tt/` (synced by `overlay_sync.sh apply` like any `src/<package>/`) |
 | `patches/0001-diffusion-planner-tt-backend.patch` | changes to `planning/autoware_diffusion_planner` (`TtInference`, the `tt` backend branch, tests, README) | applied with `git apply` at the pinned commit; written by `overlay_sync.sh export` |
 | `patches/0002-centerpoint-tt-backend.patch` | Phase 3: changes to `perception/autoware_lidar_centerpoint` (`TtDetector`, the `backend` selection in the node, tests, fake server) | applied with `git apply` next to 0001; written by `overlay_sync.sh export --module centerpoint` |
 | `patches/0003-yolox-tt-backend.patch` | Phase 3b: changes to `perception/autoware_tensorrt_yolox` (`TtBackend`, `TrtYoloXDetector::detect_with` + the host-only constructor, the `backend` selection in the node, schema, tests, fake server, fixtures) | applied with `git apply` next to 0001 and 0002; written by `overlay_sync.sh export --module yolox` |
@@ -19,3 +20,4 @@ Workflow, plain-command equivalents and the rules: `docs/phase1/README.md`; desi
 `docs/phase3/bevformer-backend.md` (`scripts/autoware/build_bevformer_node.sh [--tests] [--with-client]`, `scripts/autoware/bevformer_abi_check.sh`, `scripts/autoware/bevformer_node_plumbing.sh`).
 `overlay/src` is the source of truth for new packages (edit here, then `overlay_sync.sh apply`); the planner patch is the source of truth
 for planner changes (edit in `aw_ws_tt`, then `overlay_sync.sh export`).
+Phase 4 packaging (`autoware_tt`, `bin/autoware-tt`, the backend-switch diff for the demo screen): `docs/phase4/README.md`.

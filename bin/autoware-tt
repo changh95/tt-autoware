@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# autoware-tt - the one command of the tt-autoware package (Phase 4): check an install, plan the chips and ports,
+# prefetch weights, warm the JIT cache, start and stop model servers, launch the simulator, show the backend diff.
+#
+# Usage:
+#   bin/autoware-tt [--layout NAME] [--config PATH] [--set KEY=VALUE] [--json] [--dry-run] [-q] VERB [ARGS]
+#   bin/autoware-tt -h            all verbs, options, exit codes and environment variables (text of scripts/tt/autoware_tt.py)
+#   bin/autoware-tt VERB -h       help of one verb
+#   Verbs: doctor plan url prefetch cache-check warm up switch down status backend launch demo-diff
+#
+# This wrapper only sources scripts/env.sh (TTAW_HOME, TTAW_CHIP_LOCK and the real Docker from $TTAW_HOME/env.local.sh),
+# checks for Python >= 3.8 and runs scripts/tt/autoware_tt.py. Every value comes from config/autoware_tt.ini.
+# Exit codes: 0 ok | 1 check or command failed | 2 usage or config error | 3 REFUSED by a guard (also demo-diff --check with
+# no stock parameter file: NOT CHECKED) | 4 server start failed.
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=../scripts/env.sh
+source "$REPO/scripts/env.sh"
+
+if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+  echo "autoware-tt: ERROR: Python >= 3.8 (python3) is required" >&2
+  exit 2
+fi
+exec python3 -B -I "$REPO/scripts/tt/autoware_tt.py" "$@"
