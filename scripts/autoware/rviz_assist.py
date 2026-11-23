@@ -19,6 +19,13 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Seven things, each 
 
 3. "Add Pedestrian" has the default velocity 0, so the pedestrian just stands there (and the planner waits in front of it for good).
    Fix: a pedestrian added with a speed below 0.1 m/s gets --ped-speed (default 1.2 m/s) in its drag direction. 0 keeps the stock behaviour.
+   Pedestrians also walk THROUGH cars (the dummy publisher moves them on a straight line and has no collision model), so this node drives every
+   pedestrian that walks (added with a speed or given --ped-speed) itself, 10 Hz, like the cars: it keeps its drag direction, does not walk up to a
+   parked car or the stopped ego (it stops closing in at about 0.35 m from the body, never into it), slides around the side of the vehicle in its
+   way and walks on in its direction. Only the vehicle poses at that moment count: a car or the ego that drives INTO a pedestrian is not
+   predicted (the cars brake for pedestrians, the ego's planner has to). A pedestrian that no heading frees waits; one is removed after 300 m.
+   Rules and tests: ped_walk.py, test_ped_walk.py. Pedestrians added BEFORE this node started are not known to it (they keep the straight line).
+   --no-ped-avoid restores the old behaviour.
 
 4. Traffic: --traffic N (default 10) dummy cars roam the map on their own. They start on random lanes (not near the ego), take a random lane at
    every junction, drive at 4 to 8 m/s, and when one reaches the end of its route or is stuck for --stuck-timeout seconds (default 10) it is replaced by a new one elsewhere.
@@ -44,7 +51,7 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Seven things, each 
    displays and nothing sends the map again. The node republishes both on /ttaw/map/... (--map-relay, --pcd-relay), and
    run_rviz_sim.sh points the two map displays of RViz at those topics (patch_rviz_config.py), so the map is back within a few seconds (the 28 MB point cloud: --pcd-relay, 6 s).
 
-  python3 /ttaw_scripts/rviz_assist.py [--traffic 10] [--stuck-timeout 10] [--seed N] [--ped-speed 1.2] [--no-goal] [--no-cars] [--no-collision] [--no-loc-recover]
+  python3 /ttaw_scripts/rviz_assist.py [--traffic 10] [--stuck-timeout 10] [--seed N] [--ped-speed 1.2] [--no-ped-avoid] [--no-goal] [--no-cars] [--no-collision] [--no-loc-recover]
                                        [--map-relay 3.0] [--pcd-relay 6.0] [--map FILE] [--max-dist 5.0] [--route-wait 2.5]
 """
 import argparse
@@ -74,6 +81,8 @@ from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Int32
 from visualization_msgs.msg import Marker, MarkerArray
 
+from ped_walk import Watchdog, ped_heading                            # next to this file (the script directory is on sys.path)
+
 DEFAULT_MAP = "/root/autoware_data/maps/sample-map-planning/lanelet2_map.osm"
 VEHICLES = (ObjectClassification.CAR, ObjectClassification.TRUCK, ObjectClassification.BUS, ObjectClassification.TRAILER)
 RELIABLE = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=20)
@@ -82,6 +91,7 @@ EGO_FRONT, EGO_REAR, EGO_HALF_W = 3.79, 1.1, 0.95          # sample_vehicle, bas
 CAR_DIMS = (4.0, 1.8, 1.8)
 IDM_A, IDM_B, IDM_T, IDM_S0 = 2.0, 3.0, 1.2, 2.0           # IDM: max acceleration, comfortable braking, time headway, standstill gap
 LOOK = 70.0                                                # m ahead on the own path that are searched for obstacles
+PED_MAX_WALK = 300.0                                       # m: a walking pedestrian is removed after this distance (the map is smaller)
 LOC = LocalizationInitializationState
 LABEL_NAMES = {ObjectClassification.CAR: "car", ObjectClassification.TRUCK: "truck", ObjectClassification.BUS: "bus",
                ObjectClassification.PEDESTRIAN: "pedestrian", ObjectClassification.MOTORCYCLE: "motorcycle",
@@ -264,6 +274,22 @@ class Follower:
         self.stuck_since = None
 
 
+class Walker:
+    """a dummy pedestrian that walks at its goal heading and goes around vehicles (ped_walk.py); added in RViz"""
+
+    def __init__(self, key, msg, x, y, z, yaw, v0, now):
+        self.key, self.msg = key, msg
+        self.x, self.y, self.z = x, y, z
+        self.goal_yaw, self.yaw, self.v0 = yaw, yaw, v0
+        d = msg.shape.dimensions
+        self.r = min(0.5, max(0.2, 0.5 * max(d.x, d.y)))      # body radius from the shape RViz sent (0.6 x 0.6 gives 0.3)
+        self.side = None                                      # +1 / -1 while it goes around something, see ped_heading
+        self.moved = 0.0
+        self.t = now
+        self.waiting = False
+        self.dog = Watchdog(x, y, now)                        # no headway for a while: walk back out, later give up
+
+
 def idm(v, v0, gap, v_lead):
     free = 1.0 - (v / v0) ** 4 if v0 > 0.1 else 0.0
     if gap is None:
@@ -287,6 +313,7 @@ class Assist(Node):
             f"collision report {'off' if a.no_collision else 'on'}")
         self.lock = threading.Lock()
         self.followers = {}                                   # uuid bytes -> Follower
+        self.walkers = {}                                     # uuid bytes -> Walker (pedestrians added in RViz, driven here)
         self.spawned = collections.deque(maxlen=500)          # ids of the traffic cars this node added (their ADD comes back on the topic)
         self.traffic_target = 0 if a.no_cars else a.traffic
         self.t_start = time.monotonic()
@@ -553,13 +580,14 @@ class Assist(Node):
     def shutdown_cleanup(self):
         """the dummy publisher keeps moving an object in a straight line when nobody updates it: remove the cars this node drives"""
         with self.lock:
-            keys = list(self.followers)
+            keys = list(self.followers) + list(self.walkers)
             self.followers.clear()
+            self.walkers.clear()
         for k in keys:
             self.send_delete(k)
         time.sleep(0.3)
         if keys:
-            self.get_logger().info(f"stopping: removed {len(keys)} car(s) this node was driving")
+            self.get_logger().info(f"stopping: removed {len(keys)} car(s) and pedestrian(s) this node was driving")
 
     def send_delete(self, key):
         out = SimulatedObject()
@@ -574,6 +602,7 @@ class Assist(Node):
         if m.action == SimulatedObject.DELETE_ALL:
             with self.lock:
                 self.followers.clear()
+                self.walkers.clear()
             if self.traffic_target:
                 self.get_logger().info("Delete All Objects: the traffic is gone and stays away (ros2 topic pub --once /ttaw/traffic/count "
                                        "std_msgs/msg/Int32 '{data: 10}' brings it back)")
@@ -582,6 +611,7 @@ class Assist(Node):
         if m.action == SimulatedObject.DELETE:
             with self.lock:
                 self.followers.pop(key, None)
+                self.walkers.pop(key, None)
             return
         if m.action != SimulatedObject.ADD or m.movement_model != SimulatedObject.STRAIGHT_LINE:
             return
@@ -592,6 +622,19 @@ class Assist(Node):
         v = m.initial_state.twist_covariance.twist.linear.x
         x, y, yaw = p.position.x, p.position.y, yaw_of(p.orientation)
         lab = m.classification.label
+        if lab == ObjectClassification.PEDESTRIAN and not self.a.no_ped_avoid:
+            speed = self.a.ped_speed if abs(v) < 0.1 else v
+            if speed < 0.1:
+                return                                        # --ped-speed 0 (or a backwards speed): the stock straight-line object
+            if not (math.isfinite(speed) and math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
+                return
+            w = Walker(key, m, x, y, p.position.z, yaw, speed, time.monotonic())
+            with self.lock:
+                if key in self.walkers:
+                    return                                    # an ADD that arrives twice
+                self.walkers[key] = w
+            self.get_logger().info(f"pedestrian at ({x:.1f}, {y:.1f}) added: walks at {speed:g} m/s and goes around vehicles")
+            return
         if lab == ObjectClassification.PEDESTRIAN:
             if self.a.ped_speed > 0.0 and abs(v) < 0.1:
                 out = SimulatedObject()
@@ -762,8 +805,69 @@ class Assist(Node):
                 self.t_spawn = now
                 if self.spawn_traffic() and n + 1 == self.traffic_target:
                     self.get_logger().info(f"traffic: {self.traffic_target} cars are driving")
+        self.tick_walkers(now, agents)
         if not self.a.no_collision:
             self.collision_check(now, agents)
+
+    def tick_walkers(self, now, agents):
+        """10 Hz: move every pedestrian added in RViz along its goal heading, around vehicles and the ego; re-send its pose like the cars"""
+        with self.lock:
+            items = list(self.walkers.items())
+        if not items:
+            return
+        obstacles = [(a.x, a.y, a.yaw, a.length, a.width) for a in agents
+                     if a.label != ObjectClassification.PEDESTRIAN and all(map(math.isfinite, (a.x, a.y, a.yaw, a.length, a.width)))]
+        done = []
+        for key, w in items:
+            dt = min(now - w.t, 0.3)
+            w.t = now
+            out = SimulatedObject()
+            out.header.frame_id = "map"
+            out.header.stamp = self.get_clock().now().to_msg()
+            out.id.uuid = list(key)
+            try:
+                yaw, w.side = ped_heading(w.x, w.y, w.goal_yaw, w.r, obstacles, w.side, step=w.v0 * dt)
+            except Exception as exc:                          # one bad pedestrian must not stop the 10 Hz loop (traffic, goal, collision report)
+                self.get_logger().error(f"pedestrian at ({w.x:.1f}, {w.y:.1f}): {exc!r}: removed")
+                out.action = SimulatedObject.DELETE
+                self.pub.publish(out)
+                done.append((key, "failed"))
+                continue
+            verdict = w.dog.update(w.x, w.y, now)
+            if verdict == "turn":
+                w.goal_yaw = math.atan2(-math.sin(w.goal_yaw), -math.cos(w.goal_yaw))
+                w.side = None
+                self.get_logger().info(f"pedestrian at ({w.x:.1f}, {w.y:.1f}) makes no headway between vehicles: turns around")
+            if w.moved > PED_MAX_WALK or verdict == "give_up":
+                out.action = SimulatedObject.DELETE
+                done.append((key, f"walked {PED_MAX_WALK:g} m" if w.moved > PED_MAX_WALK else "was stuck between vehicles"))
+            else:
+                if yaw is None:
+                    v = 0.0                                   # enclosed by vehicles on every side: wait until one moves
+                    if not w.waiting:
+                        self.get_logger().info(f"pedestrian at ({w.x:.1f}, {w.y:.1f}) is enclosed by vehicles and waits")
+                else:
+                    v = w.v0
+                    w.yaw = yaw
+                    w.x += v * dt * math.cos(yaw)
+                    w.y += v * dt * math.sin(yaw)
+                    w.moved += v * dt
+                w.waiting = yaw is None
+                out.action = SimulatedObject.MODIFY
+                pose = out.initial_state.pose_covariance.pose
+                pose.position.x, pose.position.y, pose.position.z = w.x, w.y, w.z
+                pose.orientation.z, pose.orientation.w = math.sin(w.yaw / 2.0), math.cos(w.yaw / 2.0)
+                out.initial_state.twist_covariance.twist.linear.x = v
+                out.classification, out.shape = w.msg.classification, w.msg.shape
+                out.max_velocity, out.min_velocity = max(w.msg.max_velocity, w.v0), w.msg.min_velocity
+                out.movement_model = SimulatedObject.STRAIGHT_LINE
+            self.pub.publish(out)
+        if done:
+            with self.lock:
+                for key, _ in done:
+                    self.walkers.pop(key, None)
+            for _, why in done:
+                self.get_logger().info(f"a pedestrian {why}: removed")
 
     def replace_near_ego(self):
         x, y, _, _ = self.ego
@@ -830,6 +934,7 @@ def main():
     ap.add_argument("--map", default=DEFAULT_MAP)
     ap.add_argument("--max-dist", type=float, default=5.0, help="an added vehicle farther than this from every lane keeps the straight-line movement")
     ap.add_argument("--ped-speed", type=float, default=1.2, help="speed [m/s] of a pedestrian added with speed 0 (0 = leave it standing)")
+    ap.add_argument("--no-ped-avoid", action="store_true", help="a pedestrian keeps the stock straight-line movement and walks through vehicles")
     ap.add_argument("--traffic", type=int, default=10, help="number of roaming dummy cars (0 = none)")
     ap.add_argument("--stuck-timeout", type=float, default=10.0, help="a traffic car that stands (below 0.2 m/s) this many seconds is replaced")
     ap.add_argument("--seed", type=int, default=None, help="random seed of the traffic (default: random, logged)")
