@@ -1,0 +1,1181 @@
+{
+  "schema": "ttaw-p5-plan/1",
+  "version": 1,
+  "title": "Phase 5 cycling rehearsal on Machine 1 (one p150a, chip 0, one server at a time)",
+  "note": "Plan as data of bin/ttaw-rehearsal (scripts/tt/ttaw_p5.py). Committed BEFORE the chip session: order, cycles, recipes, marker regexes, thresholds, segment definitions and the pre-registered readiness list. It holds NO measured result. Its sha256 (the file bytes) is recorded at session-begin; report refuses a READY verdict when it differs. Deadlines are not stored here: config/autoware_tt.ini is the single source (deadline_ms_source = ini; read as Model.timeout_ms / Model.timeout_draft through ttaw_config.load, not from `autoware_tt.py --json plan`). Container names are stored only as a consistency check against the ini.",
+  "order": [
+    "planner",
+    "centerpoint",
+    "yolox",
+    "bevdet",
+    "bevformer"
+  ],
+  "cycles_default": 3,
+  "side_swap": {
+    "from": "bevformer:accurate",
+    "to": "bevformer:fast",
+    "module": "bevformer",
+    "step_key": "bevformer-fast",
+    "container": "tt-model-bevformer-p150-fast",
+    "via": "switch",
+    "n": 1,
+    "recipe_from": "bevformer",
+    "url_spec": "bevformer:fast",
+    "label_suffix": "fast",
+    "cache_note": "the JIT cache is shared with the accurate profile and the fast profile is not separately warmed, so this boot is not comparable with a cold or with a fully warm boot; N=1"
+  },
+  "layout": "machine1",
+  "recipe_cwd": "repo",
+  "recipe_cwd_note": "every argv path of the recipes is relative to the repository root and the child runs with cwd = the repository root; absolute paths come only from the placeholders",
+  "load": {
+    "max1": 3.0,
+    "wait_s": 300,
+    "poll_s": 10
+  },
+  "hold": {
+    "max_min": 150
+  },
+  "timeouts_s": {
+    "planner_node": 600,
+    "centerpoint_node": 600,
+    "replay_node": 400,
+    "swap_call": 1800,
+    "lock_pending_cap_s": 1800,
+    "restore_run_rviz": 900,
+    "restore_health_wait_s": 60,
+    "docker_stop_grace_s": 30
+  },
+  "timeout_notes": {
+    "swap_call": "warn only: the call is never forced to stop",
+    "lock_pending_cap_s": "poll a start whose boot outlived the wait of the start call (holder in phase serving; a holder still queued behind the chip lock is cancelled by ttserve, not polled) for this long, then exit 6 with the manual down command; no second start, no forced stop",
+    "restore_run_rviz": "run_rviz_sim.sh gets SIGTERM after this many seconds, nothing stronger"
+  },
+  "check": {
+    "load1_max": 3.0,
+    "disk_free_gb_min": 20,
+    "rmem_max_min_bytes": 5242880,
+    "planner_health_timeout_s": 3.0,
+    "planner_predict_fresh_s": 300,
+    "ttserve_log_age_note_file": "experiments/gr00t/.device_guard.log",
+    "note": "thresholds of the read-only `check` rows. planner_health_timeout_s and planner_predict_fresh_s only classify the owner's planner server as hung|healthy|unknown for the record: that verdict is information, never a refusal."
+  },
+  "estimates": {
+    "session_minutes": [
+      45,
+      75
+    ],
+    "hold_limit_min": 150,
+    "node_run_s_prior": {
+      "planner": 124,
+      "centerpoint": 115,
+      "yolox": 33,
+      "bevdet": 47,
+      "bevformer": 54
+    },
+    "note": "planning figures for `plan` only, NOT criteria and NOT Phase 5 data. node_run_s_prior are wall seconds from the first to the last console line of one earlier run of the same script (planner: aw_sim/rehearsal_n1.console.txt 06:11:15 to 06:13:19; CenterPoint: phase3 p3_w1 lg_tt_base_r1 23:55:24 to 23:57:19; YOLOX: p3b_w1 21:21:24 to 21:21:57; BEVDet: p3c_w1 08:16:14 to 08:17:01; BEVFormer: p3d_w1 17:00:39 to 17:01:33). The session estimate is the lead's, from those runs plus the boots in docs/phase0/tt.md."
+  },
+  "placeholders": {
+    "label": "the step label of the run, e.g. c2-bevdet (letters, digits, dash)",
+    "out": "integrated modules: SIM_LOG_ROOT = S/nodes/<step_id>.a<n>/ itself, which must then hold ONLY the one run sub-directory the script makes (find_run_dir takes exactly one sub-directory); replays: a directory that does not exist yet, for example S/nodes/<step_id>.a<n>/run (the replay scripts refuse a non-empty --out); harness extras (parameter files, GPU evidence) go beside it, never into it",
+    "url": "the node-side URL of the server, from `bin/autoware-tt url <spec>` (http://<container>:<port>)",
+    "param": "the rendered parameter file: S/nodes/<step_id>.a<n>/params/<module>.param.yaml (replay modules only: an integrated module's step directory holds only the run sub-directory)",
+    "bag": "$TTAW_HOME/data/bags/<bag.name>",
+    "home": "$TTAW_HOME",
+    "layout": "plan.layout (machine1)",
+    "deadline_ms": "the request deadline of the module: Model.timeout_ms of config/autoware_tt.ini, loaded by the harness through ttaw_config.load(layout=machine1); Model.timeout_draft says whether it is an unmeasured draft. `autoware_tt.py --json plan` does NOT carry it"
+  },
+  "modules": {
+    "planner": {
+      "label": "Diffusion Planner",
+      "rate_hz": 10.0,
+      "spec": "diffusion-planner",
+      "container": "tt-model-diffusion-planner-p150-default",
+      "node_mode": "integrated",
+      "node_container": "ttaw-p5-sim",
+      "deadline_ms_source": "ini",
+      "recipe": {
+        "argv": [
+          "python3",
+          "-B",
+          "-I",
+          "scripts/tt/autoware_tt.py",
+          "--layout",
+          "{layout}",
+          "launch",
+          "planning",
+          "--backend",
+          "tt",
+          "--",
+          "--no-gpu",
+          "--route",
+          "short",
+          "--name",
+          "ttaw-p5-sim",
+          "--label",
+          "{label}",
+          "--wait",
+          "150",
+          "--drive-timeout",
+          "240"
+        ],
+        "env": {
+          "SIM_LOG_ROOT": "{out}"
+        },
+        "run_dir_discovery": "SIM_LOG_ROOT-one-subdir",
+        "expected_exit": {
+          "0": "ok",
+          "1": "bad_result"
+        },
+        "timeout_key": "planner_node",
+        "note": "`bin/autoware-tt launch planning --backend tt` delegates to scripts/autoware/run_planning_sim.sh with --tt-url of the planner server; everything after the bare -- is passed on. Exit 0 = the route state became ARRIVED. Exit 1 = a result that is not an arrival (RESULT criterion DISTANCE_ONLY, NONE ...): status bad_result, numbers kept, never retried. Any other exit (2 stack not up, 3 refused, 4 container) is infrastructure."
+      },
+      "param_maker": null,
+      "ready_marker": {
+        "regex": "stack ready after (\\d+) s",
+        "source": "console",
+        "note": "sim_wait_stack (scripts/autoware/sim_common.sh) logs '[sim HH:MM:SS] stack ready after N s' when the launch process is alive and the three AD-API services exist. N is the script's own stopwatch from the start of that wait. For an integrated module this is NOT a first output. node_ready_s is measured by the harness from t_node_cmd to the console line carrying this text (the console is line-stamped), so it includes the container start, the health check and the parameter file work of the script before the launch; seconds_group 1 is the script's own N, kept as a cross-check.",
+        "seconds_group": 1,
+        "example": "[sim 06:11:52] stack ready after 16 s",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/aw_sim/rehearsal_n1.console.txt (planner, --no-gpu, N=16)"
+        ]
+      },
+      "teardown_marker": {
+        "regex": "stopping the Autoware stack",
+        "note": "sim_stop_stack logs '[sim HH:MM:SS] stopping the Autoware stack (SIGINT, up to 40 s)' once the run produced its results; node_teardown_prev_s = script exit minus this line; informational.",
+        "example": "[sim 06:13:19] stopping the Autoware stack (SIGINT, up to 40 s)",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/aw_sim/rehearsal_n1.console.txt"
+        ]
+      },
+      "bag": null,
+      "extractor": "planner_drive",
+      "gpu_expect": "no-gpu"
+    },
+    "centerpoint": {
+      "label": "CenterPoint",
+      "rate_hz": 10.0,
+      "spec": "centerpoint:base",
+      "container": "tt-model-centerpoint-p150-base",
+      "node_mode": "integrated",
+      "node_container": "ttaw-p3-sim",
+      "deadline_ms_source": "ini",
+      "recipe": {
+        "argv": [
+          "python3",
+          "-B",
+          "-I",
+          "scripts/tt/autoware_tt.py",
+          "--layout",
+          "{layout}",
+          "launch",
+          "logging",
+          "--backend",
+          "tt",
+          "--profile",
+          "base",
+          "--",
+          "--label",
+          "{label}"
+        ],
+        "env": {
+          "SIM_LOG_ROOT": "{out}"
+        },
+        "run_dir_discovery": "SIM_LOG_ROOT-one-subdir",
+        "expected_exit": {
+          "0": "ok",
+          "1": "bad_result"
+        },
+        "timeout_key": "centerpoint_node",
+        "note": "`bin/autoware-tt launch logging --backend tt --profile base` delegates to scripts/autoware/run_logging_p3.sh (the Autoware logging simulator on the recorded sample bag, GPU-less container, recorder, own verdict). Exit 0 healthy; exit 1 unhealthy or missing = bad_result, never retried; exit 2 (stack or node did not come up) and 3 (refused) are infrastructure."
+      },
+      "param_maker": null,
+      "ready_marker": {
+        "regex": "stack ready after (\\d+) s",
+        "source": "console",
+        "note": "sim_wait_stack (scripts/autoware/sim_common.sh) logs '[sim HH:MM:SS] stack ready after N s' when the launch process is alive and the three AD-API services exist. N is the script's own stopwatch from the start of that wait. For an integrated module this is NOT a first output. node_ready_s is measured by the harness from t_node_cmd to the console line carrying this text (the console is line-stamped), so it includes the container start, the health check and the parameter file work of the script before the launch; seconds_group 1 is the script's own N, kept as a cross-check.",
+        "seconds_group": 1,
+        "example": "[sim 23:55:54] stack ready after 21 s",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3/p3_w1/console/lg_tt_base_r1.a1.txt (integrated CenterPoint on tt, N=21)"
+        ]
+      },
+      "teardown_marker": {
+        "regex": "stopping the Autoware stack",
+        "note": "sim_stop_stack logs '[sim HH:MM:SS] stopping the Autoware stack (SIGINT, up to 40 s)' once the run produced its results; node_teardown_prev_s = script exit minus this line; informational.",
+        "example": "[sim 23:57:19] stopping the Autoware stack (SIGINT, up to 40 s)",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3/p3_w1/console/lg_tt_base_r1.a1.txt"
+        ]
+      },
+      "bag": {
+        "name": "sample-rosbag",
+        "path_note": "$AUTOWARE_DATA/recordings/bags/sample-rosbag (default of run_logging_p3.sh)",
+        "key_frames": null,
+        "n_expected_outputs": null,
+        "lead_in_s": null,
+        "player_delay_s": null,
+        "duration_s": 29.9,
+        "monitor_window_s": 59,
+        "note": "played inside the simulator by the script, not by the harness; the monitor window of the script is 59 s"
+      },
+      "extractor": "cp_monitor",
+      "gpu_expect": "no-gpu",
+      "alt_recipes": {
+        "replay": {
+          "note": "CenterPoint as a bag replay (session-begin --cp-node replay): the same server, a standalone node, GPU hidden",
+          "node_mode": "replay",
+          "node_container": "ttaw-p3-replay",
+          "recipe": {
+            "argv": [
+              "scripts/autoware/replay_cp.sh",
+              "{bag}",
+              "--backend",
+              "tt",
+              "--profile",
+              "base",
+              "--label",
+              "{label}",
+              "--out",
+              "{out}"
+            ],
+            "env": {},
+            "run_dir_discovery": "out-dir",
+            "expected_exit": {
+              "0": "ok"
+            },
+            "timeout_key": "replay_node",
+            "note": "replay_cp.sh exit 0 = done. Any other exit (2 usage, 3 refused, 4 node did not come up, 5 recorder, 7 player) is infrastructure."
+          },
+          "param_maker": null,
+          "ready_marker": {
+            "regex": "node up after (\\d+) s",
+            "source": "inside_log",
+            "note": "the inside script of the replay logs '[replay_<m>_inside HH:MM:SS] node up after N s' when the node's publishers exist (YOLOX and CenterPoint) or when the node process is up and waits for camera_info and TF (BEVDet, BEVFormer). N is the inside script's own stopwatch; node_ready_s is measured by the harness from t_node_cmd to the console line carrying this text (container start, server health check and provenance of the replay script included). The node's own server warm-up request for BEVDet and BEVFormer runs later, inside the bag lead-in: it is NOT in this number. NEVER wait for the BEVFormer 'bevformer tt: ready' line before the player starts (deadlock, decision O5 of Phase 3d).",
+            "seconds_group": 1,
+            "file": "replay_cp_inside.log",
+            "console_fallback": true,
+            "example": "[replay_cp_inside 14:54:16] node up after 4 s (publishers exist)",
+            "calibrated_on": [
+              "$TTAW_HOME/logs/phase3/p3_w1/console/rp_pandaset_019_tt_base_r1.a1.txt"
+            ]
+          },
+          "teardown_marker": {
+            "regex": "play exit code (\\d+)",
+            "note": "'play exit code N' is written by the inside script when the bag player ended: the data are complete. node_teardown_prev_s = script exit minus this line (settle time, recorder stop, node stop, summaries); informational.",
+            "example": "[replay_cp_inside 14:54:33] play exit code 0",
+            "calibrated_on": [
+              "$TTAW_HOME/logs/phase3/p3_w1/console/rp_pandaset_019_tt_base_r1.a1.txt"
+            ]
+          },
+          "bag": {
+            "name": "pandaset_019",
+            "key_frames": 80,
+            "n_expected_outputs": 80,
+            "lead_in_s": 0.05,
+            "player_delay_s": 3.0,
+            "duration_s": 7.95,
+            "rate_hz": 10.0,
+            "topic": "/sensing/lidar/concatenated/pointcloud",
+            "source": "scripts/autoware/replay_cp.sh default --delay 3; conversion_manifest.json and the db3 of the bag (first cloud 0.051 s after the first message, 80 clouds)"
+          },
+          "extractor": "db3_period"
+        }
+      }
+    },
+    "yolox": {
+      "label": "YOLOX",
+      "rate_hz": 10.0,
+      "spec": "yolox",
+      "container": "tt-model-yolox-p150-clip6",
+      "node_mode": "replay",
+      "node_container": "ttaw-p3b-replay",
+      "deadline_ms_source": "ini",
+      "recipe": {
+        "argv": [
+          "scripts/autoware/replay_yolox.sh",
+          "{bag}",
+          "--backend",
+          "tt",
+          "--tt-url",
+          "{url}",
+          "--label",
+          "{label}",
+          "--out",
+          "{out}"
+        ],
+        "env": {},
+        "run_dir_discovery": "out-dir",
+        "expected_exit": {
+          "0": "ok"
+        },
+        "timeout_key": "replay_node",
+        "note": "replay_yolox.sh (patched node in a --no-gpu container, workspace aw_ws_tt, parameter file made inside by make_tt_yolox_param.py; the request deadline is the node's own default = the ini deadline). Exit 0 = done; 2, 3, 4, 5, 7 are infrastructure. Whether the run is a good result (outputs counted against the bag) is decided by the extractor, not by the exit code."
+      },
+      "param_maker": null,
+      "ready_marker": {
+        "regex": "node up after (\\d+) s",
+        "source": "inside_log",
+        "note": "the inside script of the replay logs '[replay_<m>_inside HH:MM:SS] node up after N s' when the node's publishers exist (YOLOX and CenterPoint) or when the node process is up and waits for camera_info and TF (BEVDet, BEVFormer). N is the inside script's own stopwatch; node_ready_s is measured by the harness from t_node_cmd to the console line carrying this text (container start, server health check and provenance of the replay script included). The node's own server warm-up request for BEVDet and BEVFormer runs later, inside the bag lead-in: it is NOT in this number. NEVER wait for the BEVFormer 'bevformer tt: ready' line before the player starts (deadlock, decision O5 of Phase 3d).",
+        "seconds_group": 1,
+        "file": "replay_yolox_inside.log",
+        "console_fallback": true,
+        "example": "[replay_yolox_inside 21:21:35] node up after 4 s (publishers exist)",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3b/p3b_w1/console/p019_front_left.tt_jpeg_1.attempt1.txt (N=4)"
+        ]
+      },
+      "teardown_marker": {
+        "regex": "play exit code (\\d+)",
+        "note": "'play exit code N' is written by the inside script when the bag player ended: the data are complete. node_teardown_prev_s = script exit minus this line (settle time, recorder stop, node stop, summaries); informational.",
+        "example": "[replay_yolox_inside 21:21:51] play exit code 0",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3b/p3b_w1/console/p019_front_left.tt_jpeg_1.attempt1.txt"
+        ]
+      },
+      "bag": {
+        "name": "pandaset_019_yolox_front",
+        "key_frames": 80,
+        "n_expected_outputs": 80,
+        "lead_in_s": 0.001,
+        "player_delay_s": 3.0,
+        "duration_s": 7.9,
+        "rate_hz": 10.0,
+        "topic": "/sensing/camera/camera0/image_rect_color",
+        "source": "scripts/autoware/replay_yolox.sh default --delay 3; db3 of the bag: 80 images, first image 0.001 s after the first message"
+      },
+      "extractor": "db3_period",
+      "gpu_expect": "no-gpu"
+    },
+    "bevdet": {
+      "label": "BEVDet",
+      "rate_hz": 2.0,
+      "spec": "bevdet",
+      "container": "tt-model-bevdet-p150-default",
+      "node_mode": "replay",
+      "node_container": "ttaw-p3c-replay",
+      "deadline_ms_source": "ini",
+      "recipe": {
+        "argv": [
+          "scripts/autoware/replay_bevdet.sh",
+          "{bag}",
+          "--backend",
+          "tt",
+          "--param-file",
+          "{param}",
+          "--tt-url",
+          "{url}",
+          "--rate",
+          "1.0",
+          "--label",
+          "{label}",
+          "--out",
+          "{out}"
+        ],
+        "env": {},
+        "run_dir_discovery": "out-dir",
+        "expected_exit": {
+          "0": "ok"
+        },
+        "timeout_key": "replay_node",
+        "note": "replay_bevdet.sh with the parameter file of param_maker (built into S/nodes/<step>/params/, never into the repository). The tt run is never retried by the script. Exit 0 = done; 2, 3, 4, 5, 7 are infrastructure; the script's own verdict line and the output counts decide ok or bad_result in the extractor."
+      },
+      "param_maker": {
+        "argv": [
+          "python3",
+          "-B",
+          "-I",
+          "scripts/autoware/make_tt_bevdet_param.py",
+          "--src",
+          "{home}/aw_ws_tt/src/universe/autoware_universe/perception/autoware_tensorrt_bevdet/config/bevdet.param.yaml",
+          "--dst",
+          "{param}",
+          "--backend",
+          "tt",
+          "--server-url",
+          "{url}",
+          "--timeout-ms",
+          "{deadline_ms}",
+          "--image-format",
+          "jpeg",
+          "--jpeg-quality",
+          "95"
+        ],
+        "note": "{deadline_ms} is the ini deadline of bevdet (Model.timeout_ms of config/autoware_tt.ini, loaded by the harness through ttaw_config; `autoware_tt.py --json plan` does not carry it). 300 ms is an UNMEASURED DRAFT (timeout_draft = yes in the ini): the rehearsal runs on it and does not settle it."
+      },
+      "ready_marker": {
+        "regex": "node up after (\\d+) s",
+        "source": "inside_log",
+        "note": "the inside script of the replay logs '[replay_<m>_inside HH:MM:SS] node up after N s' when the node's publishers exist (YOLOX and CenterPoint) or when the node process is up and waits for camera_info and TF (BEVDet, BEVFormer). N is the inside script's own stopwatch; node_ready_s is measured by the harness from t_node_cmd to the console line carrying this text (container start, server health check and provenance of the replay script included). The node's own server warm-up request for BEVDet and BEVFormer runs later, inside the bag lead-in: it is NOT in this number. NEVER wait for the BEVFormer 'bevformer tt: ready' line before the player starts (deadlock, decision O5 of Phase 3d).",
+        "seconds_group": 1,
+        "file": "replay_bevdet_inside.log",
+        "console_fallback": true,
+        "example": "    [replay_bevdet_inside 08:16:22] node up after 1 s (it now waits for camera_info and TF from the bag)",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3c/p3c_w1/console/p019.tt_jpeg_1.attempt1.txt (N=1)"
+        ]
+      },
+      "teardown_marker": {
+        "regex": "play exit code (\\d+)",
+        "note": "'play exit code N' is written by the inside script when the bag player ended: the data are complete. node_teardown_prev_s = script exit minus this line (settle time, recorder stop, node stop, summaries); informational.",
+        "example": "    [replay_bevdet_inside 08:16:46] play exit code 0",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3c/p3c_w1/console/p019.tt_jpeg_1.attempt1.txt"
+        ]
+      },
+      "bag": {
+        "name": "pandaset_019_bevdet",
+        "key_frames": 16,
+        "n_expected_outputs": 15,
+        "lead_in_s": 10.0,
+        "player_delay_s": 3.0,
+        "duration_s": 17.58,
+        "rate_hz": 2.0,
+        "topic": "/bboxes (output), /nuscenes/<CAM>/image (input)",
+        "source": "conversion_manifest.json (bevdet_lead_s 10.0) and the db3 of the bag: first image 10.001 s after the first message; 16 key frames, the last set is held back by the ApproximateTime sync, so 15 outputs are expected"
+      },
+      "extractor": "bev_summary",
+      "gpu_expect": "no-gpu"
+    },
+    "bevformer": {
+      "label": "BEVFormer",
+      "rate_hz": 2.0,
+      "spec": "bevformer:accurate",
+      "container": "tt-model-bevformer-p150-accurate",
+      "node_mode": "replay",
+      "node_container": "ttaw-p3d-replay",
+      "deadline_ms_source": "ini",
+      "recipe": {
+        "argv": [
+          "scripts/autoware/replay_bevformer.sh",
+          "{bag}",
+          "--backend",
+          "tt",
+          "--stack",
+          "patched",
+          "--ws-install-ro",
+          "--param-file",
+          "{param}",
+          "--tt-url",
+          "{url}",
+          "--record-debug",
+          "--label",
+          "{label}",
+          "--out",
+          "{out}"
+        ],
+        "env": {},
+        "run_dir_discovery": "out-dir",
+        "expected_exit": {
+          "0": "ok"
+        },
+        "timeout_key": "replay_node",
+        "note": "replay_bevformer.sh with the default ready regex of the script ('BEVFormer Node Initialization Complete'); the plan NEVER passes --ready-regex 'bevformer tt: ready' (that line comes only after the warm-up request, which needs the player: a 300 s deadlock). --ws-install-ro keeps aw_ws_tt/install read-only. --record-debug records the node's four per-request debug topics."
+      },
+      "param_maker": {
+        "argv": [
+          "python3",
+          "-B",
+          "-I",
+          "scripts/autoware/make_tt_bevformer_param.py",
+          "--src",
+          "{home}/aw_ws_tt/src/universe/autoware_universe/perception/autoware_tensorrt_bevformer/config/bevformer.param.yaml",
+          "--dst",
+          "{param}",
+          "--backend",
+          "tt",
+          "--server-url",
+          "{url}",
+          "--timeout-ms",
+          "{deadline_ms}",
+          "--image-format",
+          "jpeg",
+          "--jpeg-quality",
+          "95",
+          "--score-thre",
+          "0.1",
+          "--ref-time-source",
+          "front_stamp"
+        ],
+        "note": "the parameter file of the Phase 3d tt_jpeg runs (score threshold 0.1, ref_time_source front_stamp, JPEG q95). {url} is the URL of the profile that is served: ...-accurate in the cycles, ...-fast in the side step. Never `backend render bevformer` (that file has no front_stamp and no score threshold). {deadline_ms} is the ini deadline of bevformer (Model.timeout_ms of config/autoware_tt.ini, loaded by the harness through ttaw_config; the BEVFormer maker requires --timeout-ms, so a missing value is a refusal before the take-down, never an empty argument)."
+      },
+      "ready_marker": {
+        "regex": "node up after (\\d+) s",
+        "source": "inside_log",
+        "note": "the inside script of the replay logs '[replay_<m>_inside HH:MM:SS] node up after N s' when the node's publishers exist (YOLOX and CenterPoint) or when the node process is up and waits for camera_info and TF (BEVDet, BEVFormer). N is the inside script's own stopwatch; node_ready_s is measured by the harness from t_node_cmd to the console line carrying this text (container start, server health check and provenance of the replay script included). The node's own server warm-up request for BEVDet and BEVFormer runs later, inside the bag lead-in: it is NOT in this number. NEVER wait for the BEVFormer 'bevformer tt: ready' line before the player starts (deadlock, decision O5 of Phase 3d).",
+        "seconds_group": 1,
+        "file": "replay_bevformer_inside.log",
+        "console_fallback": true,
+        "example": "    [replay_bevformer_inside 17:00:47] node up after 1 s; waiting for the ready line /BEVFormer Node Initialization Complete/ (at most 300 s)",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3d/p3d_w1/console/p019.tt_jpeg_1.attempt1.txt (N=1)"
+        ]
+      },
+      "teardown_marker": {
+        "regex": "play exit code (\\d+)",
+        "note": "'play exit code N' is written by the inside script when the bag player ended: the data are complete. node_teardown_prev_s = script exit minus this line (settle time, recorder stop, node stop, summaries); informational.",
+        "example": "    [replay_bevformer_inside 17:01:16] play exit code 0",
+        "calibrated_on": [
+          "$TTAW_HOME/logs/phase3d/p3d_w1/console/p019.tt_jpeg_1.attempt1.txt"
+        ]
+      },
+      "bag": {
+        "name": "pandaset_019_bevformer",
+        "key_frames": 16,
+        "n_expected_outputs": 15,
+        "lead_in_s": 13.0,
+        "player_delay_s": 3.0,
+        "duration_s": 20.75,
+        "rate_hz": 2.0,
+        "topic": "/tensorrt_bevformer/output_boxes (output), /nuscenes/<CAM>/image (input)",
+        "source": "conversion_manifest.json (bevformer_lead_s 10.0 plus bevformer_static_preroll_s 3.0) and the db3 of the bag: first image 13.000 s after the first message; 16 key frames, 15 outputs expected"
+      },
+      "extractor": "bevformer_summary",
+      "gpu_expect": "no-gpu"
+    }
+  },
+  "segments": [
+    {
+      "name": "server_stop_s",
+      "unit": "s",
+      "start_stamp": "down.t0",
+      "end_stamp": "down.t1",
+      "source": "step.calls[down]",
+      "definition": "server_stop_s = down.t1-down.t0 (CLI return, includes ttserve post-checks, CLI start-up ~0.1-0.5 s)",
+      "scope": "stop",
+      "text_source": "design"
+    },
+    {
+      "name": "chip_release_s",
+      "unit": "s",
+      "start_stamp": "down.t0",
+      "end_stamp": "old state t_exit",
+      "source": "step.calls[down] + state_old",
+      "definition": "chip_release_s = old.t_exit - down.t0 (holder exit = container gone AND lock released; independent clock; the pre-registered stop metric, also defined for via switch)",
+      "scope": "stop",
+      "text_source": "design",
+      "headline": true
+    },
+    {
+      "name": "tt_model_stop_s",
+      "unit": "s",
+      "start_stamp": null,
+      "end_stamp": null,
+      "source": "stop log",
+      "definition": "tt_model_stop_s/total_stop_s/clean parsed from the stop log text ('tt-model stop took', 'total stop time' logged BEFORE post-check, 'clean shutdown' vs 'NOT clean')",
+      "scope": "stop",
+      "text_source": "design"
+    },
+    {
+      "name": "total_stop_s",
+      "unit": "s",
+      "start_stamp": null,
+      "end_stamp": null,
+      "source": "stop log",
+      "definition": "tt_model_stop_s/total_stop_s/clean parsed from the stop log text ('tt-model stop took', 'total stop time' logged BEFORE post-check, 'clean shutdown' vs 'NOT clean')",
+      "scope": "stop",
+      "text_source": "design"
+    },
+    {
+      "name": "gap_stop_to_start_s",
+      "unit": "s",
+      "start_stamp": "down.t1",
+      "end_stamp": "up_start.t0",
+      "source": "step.calls",
+      "definition": "gap_stop_to_start_s = up_start.t0 - down.t1 (the harness gap between the stop call returning and the start call beginning)",
+      "scope": "swap",
+      "text_source": "derived"
+    },
+    {
+      "name": "start_cli_s",
+      "unit": "s",
+      "start_stamp": "up_start.t0",
+      "end_stamp": "up_start.t1",
+      "source": "step.calls[up_start]",
+      "definition": "start_cli_s = up_start wall (includes ttserve's 3 s poll)",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "start_to_health_s",
+      "unit": "s",
+      "start_stamp": "up_start.t0",
+      "end_stamp": "poller t_health_ok",
+      "source": "step.calls[up_start] + poller",
+      "definition": "start_to_health_s = poller t_health_ok - up_start.t0 (HEADLINE start, resolution = poll period)",
+      "scope": "start",
+      "text_source": "design",
+      "headline": true
+    },
+    {
+      "name": "pre_spawn_s",
+      "unit": "s",
+      "start_stamp": "up_start.t0",
+      "end_stamp": "state_new t_spawn",
+      "source": "step.calls[up_start] + state_new",
+      "definition": "pre_spawn_s = t_spawn - up_start.t0",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "lock_wait_s",
+      "unit": "s",
+      "start_stamp": "state_new t_spawn",
+      "end_stamp": "state_new t_lock",
+      "source": "state_new",
+      "definition": "lock_wait_s = t_lock - t_spawn",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "preflight_s",
+      "unit": "s",
+      "start_stamp": "state_new t_lock",
+      "end_stamp": "state_new t_serve_start",
+      "source": "state_new",
+      "definition": "preflight_s = t_serve_start - t_lock",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "serve_s",
+      "unit": "s",
+      "start_stamp": "state_new t_spawn",
+      "end_stamp": "state_new t_serve_end",
+      "source": "state_new",
+      "definition": "serve_s = t_serve_end - t_spawn (ttserve's own READY definition)",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "container_to_startup_s",
+      "unit": "s",
+      "start_stamp": "state_new t_container_started",
+      "end_stamp": "state_new t_startup_complete",
+      "source": "state_new",
+      "definition": "container_to_startup_s = t_startup_complete - t_container_started (null if empty)",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "start_excl_lock_s",
+      "unit": "s",
+      "start_stamp": null,
+      "end_stamp": null,
+      "source": "derived",
+      "definition": "start_excl_lock_s = start_to_health_s - lock_wait_s",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "gap_start_to_smoke_s",
+      "unit": "s",
+      "start_stamp": "up_start.t1",
+      "end_stamp": "up_smoke.t0",
+      "source": "step.calls",
+      "definition": "gap_start_to_smoke_s = up_smoke.t0 - up_start.t1 (the harness gap between the boot call returning and the smoke call beginning)",
+      "scope": "swap",
+      "text_source": "derived"
+    },
+    {
+      "name": "first_request_s",
+      "unit": "s",
+      "start_stamp": "up_smoke.t0",
+      "end_stamp": "up_smoke.t1",
+      "source": "step.calls[up_smoke]",
+      "definition": "first_request_s = up_smoke wall = ttserve smoke -n 1 (package smoke_test.py + 1 untimed + 1 timed POST /predict with the package's OWN smoke input, so one-off compiles for the node's real input shape are NOT covered here)",
+      "scope": "start",
+      "text_source": "design"
+    },
+    {
+      "name": "swap_total_s",
+      "unit": "s",
+      "start_stamp": "first call t0",
+      "end_stamp": "last call t1",
+      "source": "step.calls",
+      "definition": "swap_total_s = last call t1 - first call t0 (T1; identity: swap_total_s = sum of call walls + recorded gaps, exact by construction)",
+      "scope": "swap",
+      "text_source": "design",
+      "headline": true
+    },
+    {
+      "name": "health_to_return_s",
+      "unit": "s",
+      "start_stamp": "poller t_health_ok",
+      "end_stamp": "switch.t1",
+      "source": "poller + step.calls[switch]",
+      "definition": "health_to_return_s = switch.t1 - poller t_health_ok (side swap via `switch` only: how long the CLI kept running after /health was ok)",
+      "scope": "swap",
+      "text_source": "derived"
+    },
+    {
+      "name": "health_vs_serve_end_s",
+      "unit": "s",
+      "start_stamp": "state_new t_serve_end",
+      "end_stamp": "poller t_health_ok",
+      "source": "poller + state_new",
+      "definition": "cross-check health_vs_serve_end_s = t_health_ok - t_serve_end must be within +-4 s",
+      "scope": "cross_check",
+      "text_source": "design"
+    },
+    {
+      "name": "gap_swap_to_node_s",
+      "unit": "s",
+      "start_stamp": "swap.t1",
+      "end_stamp": "t_node_cmd",
+      "source": "step records",
+      "definition": "gap_swap_to_node_s = t_node_cmd - swap.t1",
+      "scope": "node",
+      "text_source": "design"
+    },
+    {
+      "name": "node_ready_s",
+      "unit": "s",
+      "start_stamp": "t_node_cmd",
+      "end_stamp": "ready marker line",
+      "source": "node record + console",
+      "definition": "node_ready_s = seconds from the node command (t_node_cmd) to the node's ready marker of the plan (replay: 'node up after N s', the node's publishers exist; integrated: 'stack ready after N s', the 3 AD-API services are up, not a first output); the resolution is in the node record",
+      "scope": "node",
+      "text_source": "derived"
+    },
+    {
+      "name": "swap_to_node_ready_s",
+      "unit": "s",
+      "start_stamp": "swap.t0",
+      "end_stamp": "ready marker line",
+      "source": "swap record + node record",
+      "definition": "swap_to_node_ready_s = swap_total_s + gap_swap_to_node_s + node_ready_s (HEADLINE 'server restart + node restart'; defined for all five modules; for integrated modules the marker is 'stack ready' = 3 AD-API services up, not a first output)",
+      "scope": "node",
+      "text_source": "design",
+      "headline": true
+    },
+    {
+      "name": "first_inference_s",
+      "unit": "s",
+      "start_stamp": "first_input_wall",
+      "end_stamp": "first_output_wall",
+      "source": "node record (recorder)",
+      "definition": "first_inference_s = first_output_wall - first_input_wall (BEVDet, BEVFormer only)",
+      "scope": "node",
+      "text_source": "design"
+    },
+    {
+      "name": "swap_to_first_output_estimate_s",
+      "unit": "s",
+      "start_stamp": null,
+      "end_stamp": null,
+      "source": "derived",
+      "definition": "swap_to_first_output_estimate_s = swap_to_node_ready_s + first_inference_s (BEVDet, BEVFormer only; node-internal warm-up that overlaps the bag lead-in is NOT included, so it may under-count; the bag lead-in and player delay are printed as bag_lead_s and never added)",
+      "scope": "node",
+      "text_source": "design"
+    },
+    {
+      "name": "node_teardown_prev_s",
+      "unit": "s",
+      "start_stamp": "'data complete' marker",
+      "end_stamp": "script exit",
+      "source": "node record + console",
+      "definition": "node_teardown_prev_s (informational, outgoing node: script exit minus its 'data complete' marker; null when the marker is not seen)",
+      "scope": "node",
+      "text_source": "design"
+    },
+    {
+      "name": "bag_lead_s",
+      "unit": "s",
+      "start_stamp": null,
+      "end_stamp": null,
+      "source": "plan bag block",
+      "definition": "bag_lead_s = the lead-in of the replayed bag before its first image plus the player delay (bag.lead_in_s + bag.player_delay_s); an artefact of the replay, printed separately and never added to a swap time",
+      "scope": "node",
+      "text_source": "derived"
+    }
+  ],
+  "segment_notes": [
+    "swap_total_s is T1 and swap_to_node_ready_s is T2 of the swap view; both are measured by the harness from its own call stamps and the ttserve state files.",
+    "Machine 1 swap stops the only server and nothing else runs: it is an upper-bound-like baseline, NOT the QB2 'replace one chip, three keep running' scene time.",
+    "A start measured on the stepwise path is three timed calls (down, up --no-request, up): the boot and the first request are separate segments. The side swap through `switch` is one call and has no separate first_request_s."
+  ],
+  "readiness": {
+    "pre_registration_rule": "These items live in config/ttaw_p5_plan.json (this readiness block) and as a table in docs/phase5/README.md. READINESS_FINGERPRINT (first 16 hex of sha256 of the canonical JSON of this block) is printed in the README and checked by ttaw_p5_report.py and by the tests. They are committed BEFORE the chip session; after the first Phase 5 record exists any change is a numbered REVISION line (plan key `revisions`) with date and reason. The verdict is computed by code from the session files, never typed.",
+    "fake_rule": "A session under --fake or with a fixture flag evaluates NO item.",
+    "kinds": {
+      "MECH": "computed PASS or FAIL",
+      "FLAG": "computed; does not block; is listed",
+      "INFO": "numbers only",
+      "DECISION": "needs a named person; never an automatic PASS"
+    },
+    "verdicts": {
+      "READY": "every MECH item PASS and every DECISION item has its named decider recorded",
+      "READY WITH FLAGS": "same as READY with at least one FLAG raised",
+      "NOT READY": "otherwise; the failed ids are listed",
+      "NOT EVALUATED (fake)": "a session under --fake or with a fixture flag",
+      "PLAN CHANGED AFTER SESSION BEGAN": "the plan sha256 differs from the one recorded at session-begin; the results are written, the verdict is not computed"
+    },
+    "statuses": [
+      "PASS",
+      "FAIL",
+      "FLAG",
+      "INFO",
+      "DECISION",
+      "NOT_EVALUATED"
+    ],
+    "readiness_meaning": "READY is a statement about the rehearsal (procedure and data complete), not about QB2 hardware: moving to Phase 6 stays the lead's and the owner's decision.",
+    "scope_sentence": "Machine 1, one p150a (chip 0), N=3 cycles, one session, single or few runs; nothing about QB2 hardware, concurrency, accuracy or any Phase 3 criterion.",
+    "items": [
+      {
+        "id": "R1",
+        "kind": "MECH",
+        "title": "Node runs on the TT backend with the GPU hidden",
+        "rule": "Node runs on the TT backend with the GPU hidden: each of planner, centerpoint, yolox, bevdet, bevformer has >= 3 node runs with status ok across the cycles (bad_result runs are data but not ok; infra_failed and not_run count as missing). The report prints the mode per module (planner and centerpoint integrated or centerpoint replay if chosen; yolox, bevdet, bevformer bag replay, not integrated).",
+        "thresholds": {
+          "min_ok_runs": 3
+        },
+        "decider": null
+      },
+      {
+        "id": "R1b",
+        "kind": "FLAG",
+        "title": "Node runs with status bad_result are listed",
+        "rule": "Any node run with status bad_result (the script's own verdict failed: planner DISTANCE_ONLY, CenterPoint unhealthy) is listed with its numbers; no retry was made.",
+        "thresholds": {},
+        "decider": null
+      },
+      {
+        "id": "R2",
+        "kind": "MECH",
+        "title": "GPU hidden evidence",
+        "rule": "GPU hidden evidence: every node run has gpu_hidden.verdict PASS (script provenance + docker inspect of the live node container + no node pid among nvidia-smi compute apps) and every server start shows only /dev/tenstorrent/0 and no DeviceRequests. INCOMPLETE or FAIL fails the item.",
+        "thresholds": {
+          "server_devices_allowed": [
+            "/dev/tenstorrent/0"
+          ],
+          "server_device_requests_allowed": 0
+        },
+        "decider": null
+      },
+      {
+        "id": "R3",
+        "kind": "MECH",
+        "title": "Swap times with N",
+        "rule": "Swap times with N: every module has >= 3 server starts (entry or swap) with start_to_health_s, start_cli_s, first_request_s and swap_total_s non-null; chip_release_s non-null for every recorded stop (planner as incoming module has >= 2 stops because cycle 1 is an entry; the others >= 3; the side swap counts for bevformer); server_stop_s non-null for stops made through the stepwise path; health_vs_serve_end_s within 4 s in >= 90 % of the cells; swap_to_node_ready_s non-null for every module in >= 3 cells; definitions text present in results.json. The warm step ran or was skipped with a recorded reason. Lock-waited cells (lock_wait_s > 5 s) are listed and excluded from the pure-swap statistics, not hidden.",
+        "thresholds": {
+          "min_starts": 3,
+          "min_stops": {
+            "planner": 2,
+            "centerpoint": 3,
+            "yolox": 3,
+            "bevdet": 3,
+            "bevformer": 3
+          },
+          "start_fields": [
+            "start_to_health_s",
+            "start_cli_s",
+            "first_request_s",
+            "swap_total_s"
+          ],
+          "stop_fields": [
+            "chip_release_s"
+          ],
+          "stepwise_stop_fields": [
+            "server_stop_s"
+          ],
+          "health_vs_serve_end_limit_s": 4.0,
+          "health_vs_serve_end_min_fraction": 0.9,
+          "lock_wait_pure_limit_s": 5.0,
+          "min_cells_swap_to_node_ready": 3
+        },
+        "decider": null
+      },
+      {
+        "id": "R4",
+        "kind": "MECH",
+        "title": "Per-module latency",
+        "rule": "Per-module latency recorded in >= 3 ok runs each, with the named fields non-null and their definitions beside them: planner = trajectory_period_ms p50/p95/p99/max and inference_time_ms median; centerpoint = processing_time_ms and roundtrip_ms median/p95/max (integrated: p99 declared NOT available) or db3 receive_period p99 (replay); yolox = db3 receive_period p99 and debug processing_time_ms median; bevdet = output_period_ms p99 (flagged n<100) and delay_after_last_image_ms; bevformer = output_period_ms p99 and debug roundtrip_ms median. Items that cannot be measured are listed as 'not measured: reason'. Numbers are never compared across modules or mixed into Phase 3 columns.",
+        "thresholds": {
+          "min_ok_runs": 3,
+          "p99_reliable_min_n": 100,
+          "required_fields": {
+            "planner": [
+              "metrics.trajectory_period_ms.p50",
+              "metrics.trajectory_period_ms.p95",
+              "metrics.trajectory_period_ms.p99",
+              "metrics.trajectory_period_ms.max",
+              "metrics.inference_time_ms.median"
+            ],
+            "centerpoint_integrated": [
+              "metrics.processing_time_ms.median",
+              "metrics.processing_time_ms.p95",
+              "metrics.processing_time_ms.max",
+              "metrics.roundtrip_ms.median",
+              "metrics.roundtrip_ms.p95",
+              "metrics.roundtrip_ms.max"
+            ],
+            "centerpoint_replay": [
+              "metrics.receive_period_ms.p99"
+            ],
+            "yolox": [
+              "metrics.receive_period_ms.p99",
+              "metrics.debug.processing_time_ms.median"
+            ],
+            "bevdet": [
+              "metrics.output_period_ms.p99",
+              "metrics.delay_after_last_image_ms.p50"
+            ],
+            "bevformer": [
+              "metrics.output_period_ms.p99",
+              "metrics.debug.roundtrip_ms.median"
+            ]
+          },
+          "declared_not_available": {
+            "centerpoint_integrated": [
+              "p99 (monitor.json has no p99; the bag uses sim time)"
+            ],
+            "bevdet": [
+              "per-request latency (the script does not record it)"
+            ]
+          }
+        },
+        "decider": null
+      },
+      {
+        "id": "R5",
+        "kind": "MECH",
+        "title": "Every swap stop was verified",
+        "rule": "Every swap stop was verified: after each down docker shows no tt-model-* container, the state file has phase=exited with t_exit, and the stop log has no [FAIL] line.",
+        "thresholds": {
+          "state_phase": "exited",
+          "stop_log_fail_marker": "[FAIL]"
+        },
+        "decider": null
+      },
+      {
+        "id": "R5b",
+        "kind": "FLAG",
+        "title": "Unclean stop or tt-model mesh reset",
+        "rule": "Any 'NOT clean' stop or tt-model mesh reset during the cycles (stop log attached). The take-down stop of the owner's hung planner is reported as an event, not scored.",
+        "thresholds": {},
+        "decider": null
+      },
+      {
+        "id": "R6",
+        "kind": "FLAG",
+        "title": "Timing validity",
+        "rule": "Timing validity: number of cells with load_high (1-min load >= 3.0 at start) listed; any operator gap gap_swap_to_node_s > 5 s listed (T2 not driver-continuous). PASS state = none.",
+        "thresholds": {
+          "load1_high": 3.0,
+          "gap_swap_to_node_max_s": 5.0
+        },
+        "decider": null
+      },
+      {
+        "id": "R7",
+        "kind": "FLAG",
+        "title": "Reproducibility of the boot time",
+        "rule": "Reproducibility: per module max/min of start_to_health_s across cycles <= 1.5; the cycle-1 value is shown separately (cache and first-compile effects are never hidden).",
+        "thresholds": {
+          "max_over_min": 1.5
+        },
+        "decider": null
+      },
+      {
+        "id": "R8",
+        "kind": "INFO",
+        "title": "Warm boots against the PLAN assumption",
+        "rule": "Warm boots: ready_s and start_to_health_s per module against the PLAN assumption 'design the swap scene on warm 9-13 s' (PLAN.md:267): confirmed / above / below per module; YOLOX, BEVDet and BEVFormer boots with populated caches become measured for the first time (open PLAN.md:120 question). The owner decides the swap-scene design.",
+        "thresholds": {
+          "warm_assumption_s": [
+            9,
+            13
+          ],
+          "assumption_source": "PLAN.md:267"
+        },
+        "decider": null
+      },
+      {
+        "id": "R9",
+        "kind": "MECH",
+        "title": "Side swap bevformer accurate -> fast",
+        "rule": "Side swap bevformer accurate -> fast has a complete record via `switch` (chip_release_s, start_to_health_s, swap_total_s, node run) with the cache-state note (JIT cache shared with accurate, fast not separately warmed), N=1; or --side-swap no with a deviation line.",
+        "thresholds": {
+          "n": 1,
+          "required_fields": [
+            "chip_release_s",
+            "start_to_health_s",
+            "swap_total_s"
+          ]
+        },
+        "decider": null
+      },
+      {
+        "id": "R10",
+        "kind": "MECH",
+        "title": "The Phase 4 verbs ran for real",
+        "rule": "The Phase 4 verbs ran for real: warm (or WARM skip with the pre-check), down --include-foreign (or the recorded single fallback), up (both forms), down, switch (side swap), launch planning, launch logging (or centerpoint replay recorded). Any rc != 0 of a Phase 4 verb is listed as a Phase 4 defect candidate with the exact text, never papered over.",
+        "thresholds": {
+          "verbs": [
+            "warm",
+            "down --include-foreign",
+            "up --no-request",
+            "up",
+            "down",
+            "switch",
+            "launch planning",
+            "launch logging"
+          ]
+        },
+        "decider": null
+      },
+      {
+        "id": "R11",
+        "kind": "MECH",
+        "title": "Standard session restored",
+        "rule": "Standard session restored: restore/health.json shows planner server /health ok, ttaw-aw-viz Up with rviz2, autoware_diffusion_planner_node, snap_initialpose.py and rviz_assist.py processes, exit code not in {8, 9, 10}, no node or replay container left, HOLD_HEAVY removed (if created), RESTORE_PENDING file cleared, chain drift clean, nothing new inside the repo from the session; --no-restore = FAIL unless the reason is in deviations.txt. INFO: the OWNER ACTION NEEDED lines (pose, goal, AUTO, buses lost).",
+        "thresholds": {
+          "bad_exit_codes": [
+            8,
+            9,
+            10
+          ],
+          "viz_processes": [
+            "rviz2",
+            "autoware_diffusion_planner_node",
+            "snap_initialpose.py",
+            "rviz_assist.py"
+          ],
+          "planner_health_wait_s": 60
+        },
+        "decider": null
+      },
+      {
+        "id": "R12",
+        "kind": "MECH",
+        "title": "Dashboard draft exists",
+        "rule": "Dashboard draft exists: S/dashboard.html generated by ttaw_dashboard.py from this session's results.json and `ttaw_dashboard.py --verify` passes (self-contained, light and dark, all sections, DRAFT banner, 'not measured' placeholders for null values, QB2 panel labelled UNVERIFIED, no camera imagery, no fake/fixture banner).",
+        "thresholds": {
+          "file": "dashboard.html"
+        },
+        "decider": null
+      },
+      {
+        "id": "R13",
+        "kind": "MECH",
+        "title": "Record integrity",
+        "rule": "Record integrity: plan sha equals the sha recorded at session-begin, no chain pin changed during the session (or every change is a deviation), no fake or fixture flag, every planned step has a record or an explicit not_run with a reason, deviations listed, exclusive-use time recorded.",
+        "thresholds": {},
+        "decider": null
+      },
+      {
+        "id": "R14",
+        "kind": "MECH",
+        "title": "Honest scope",
+        "rule": "Honest scope: report and dashboard contain the test-pinned statements: N per cell, 'one machine, one session, not statistics', which modules were replay and not integrated, the bag lead-in subtracted from the swap estimate, 'QB2 and concurrency are unverified', and the 'what this rehearsal does not say' section.",
+        "thresholds": {
+          "required_statements": [
+            "n_per_cell",
+            "one_machine_one_session_not_statistics",
+            "replay_modules_not_integrated",
+            "bag_lead_in_subtracted_from_swap_estimate",
+            "qb2_and_concurrency_unverified",
+            "what_this_rehearsal_does_not_say"
+          ]
+        },
+        "decider": null
+      },
+      {
+        "id": "D1",
+        "kind": "DECISION",
+        "title": "ttserve.sh pre-flight refuses a second tt-model-* container",
+        "rule": "ttserve.sh pre-flight refuses a second tt-model-* container regardless of chip, so four servers on four chips cannot start; ttserve.sh is frozen (sha-pinned, executed in place by holders).",
+        "thresholds": {},
+        "decider": "owner approves unfreezing; lead implements in Phase 6 with pins and tests updated"
+      },
+      {
+        "id": "D2",
+        "kind": "DECISION",
+        "title": "Booting on a chip above 0 has never been verified",
+        "rule": "Booting on a chip above 0 has never been verified (every package manifest bakes TT_METAL_VISIBLE_DEVICES=0; chip-number mapping; board type p300 or not; `up` needs --allow-untested-chip).",
+        "thresholds": {},
+        "decider": "owner (QB2 access); lead runs the day-1 check"
+      },
+      {
+        "id": "D3",
+        "kind": "DECISION",
+        "title": "Ethernet-dispatch patch on QB2",
+        "rule": "Ethernet-dispatch patch on QB2 (the planner container runs DIFFUSION_PLANNER_DISPATCH=eth): unverified until the board configuration is known.",
+        "thresholds": {},
+        "decider": "lead after the owner supplies the QB2 configuration"
+      },
+      {
+        "id": "D4",
+        "kind": "DECISION",
+        "title": "Host CPU headroom and concurrent-versus-solo latency",
+        "rule": "Host CPU headroom with four servers plus the Autoware stack and concurrent-versus-solo latency (PLAN.md:151-152) are unmeasured; Machine 1 numbers are solo on chip 0; the swap-scene design (stop everything vs replace one chip while three run) rests on Machine 1 numbers only.",
+        "thresholds": {},
+        "decider": "lead measures in Phase 6; owner sets the acceptable margin and reads the result"
+      },
+      {
+        "id": "D5",
+        "kind": "DECISION",
+        "title": "Chip lock identity",
+        "rule": "Chip lock identity: TTAW_CHIP_LOCK (env.local.sh) is experiments/gr00t.p150a.lock but gr00t, pi05 and rldx-1 flock experiments/gr00t/.p150a.lock, so the ttserve flock excludes none of them today (docs/phase4/README.md:50 and the memory note are wrong on this); per-chip lock names for chips above 0 are unverified.",
+        "thresholds": {},
+        "decider": "owner picks the canonical file; lead aligns env.local.sh and docs"
+      },
+      {
+        "id": "D6",
+        "kind": "DECISION",
+        "title": "QB2 layout and chip numbering",
+        "rule": "QB2 layout and chip numbering (config ini [layout.qb2]: chip 0 CenterPoint, 1 BEVFormer with BEVDet as alternative, 2 YOLOX, 3 planner) is the PLAN default, never run.",
+        "thresholds": {},
+        "decider": "owner"
+      },
+      {
+        "id": "D7",
+        "kind": "DECISION",
+        "title": "The planner server hung twice on 2026-11-23",
+        "rule": "The planner server hung twice on 2026-11-23 (about 01:24 and 15:31 KST: /health dead, one thread at 100 % CPU, unclean stop with a tt-model mesh reset); cause unknown. A booth stack needs a watchdog (PLAN.md:175) and the cause or a mitigation.",
+        "thresholds": {},
+        "decider": "lead investigates; owner accepts the residual risk"
+      },
+      {
+        "id": "D8",
+        "kind": "DECISION",
+        "title": "Open Phase 4 owner decisions the session data informs",
+        "rule": "Open Phase 4 owner decisions the session data informs but does not make: BEVFormer demo profile accurate vs fast, BEVDet 300 ms request deadline (unmeasured draft), YOLOX deadline 100 vs 150 ms, exhibition with or without GPU, warm-up request after every start, udev 0666 on the exhibition machine.",
+        "thresholds": {},
+        "decider": "owner"
+      }
+    ]
+  },
+  "revisions": [],
+  "chain_globs": [
+    "scripts/tt/ttaw_p5*.py",
+    "scripts/tt/ttaw_dashboard.py",
+    "scripts/tt/autoware_tt.py",
+    "scripts/tt/ttaw_config.py",
+    "scripts/tt/ttaw_cache.py",
+    "scripts/tt/ttaw_backend.py",
+    "scripts/tt/ttserve.sh",
+    "scripts/env.sh",
+    "config/autoware_tt.ini",
+    "config/ttaw_p5_plan.json",
+    "bin/autoware-tt",
+    "bin/ttaw-rehearsal",
+    "scripts/autoware/replay_*.sh",
+    "scripts/autoware/sim_common.sh",
+    "scripts/autoware/p3_common.sh",
+    "scripts/autoware/p3b_common.sh",
+    "scripts/autoware/p3c_common.sh",
+    "scripts/autoware/p3d_common.sh",
+    "scripts/autoware/run_planning_sim.sh",
+    "scripts/autoware/run_logging_p3.sh",
+    "scripts/autoware/run_rviz_sim.sh",
+    "scripts/autoware/rviz_assist.py",
+    "scripts/autoware/snap_initialpose.py",
+    "scripts/autoware/rviz_mouse.sh",
+    "scripts/autoware/make_tt_bevdet_param.py",
+    "scripts/autoware/make_tt_bevformer_param.py",
+    "scripts/autoware/*_trt_guard.py",
+    "scripts/autoware/*_recorder.py"
+  ]
+}

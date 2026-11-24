@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# ttaw-rehearsal - the operator tool of the Phase 5 rehearsal: swap every module to its Tenstorrent backend in turn, measure the
+# model-swap time, leave the owner's standard session as it was.
+#
+# Usage:
+#   bin/ttaw-rehearsal [--session ID] [--plan FILE] [--fake] [--dry-run] [--set KEY=VALUE] [--json] VERB [FLAGS]
+#   bin/ttaw-rehearsal -h                          the verbs, the exit codes and the safety rules (text of scripts/tt/ttaw_p5.py)
+#   bin/ttaw-rehearsal VERB -h                     the flags of one verb
+#   Verbs: plan check session-begin takedown warm swap run-node drive run session-end status report dashboard
+#   Walk them one by one (check, session-begin, takedown, warm, swap, run-node, ..., session-end, report, dashboard) or run the
+#   whole rehearsal unattended with `run` (session-begin + takedown + drive in one process).
+#
+# This wrapper only sources scripts/env.sh (TTAW_HOME, TTAW_CHIP_LOCK and the real Docker from $TTAW_HOME/env.local.sh), checks for
+# Python >= 3.8 and runs scripts/tt/ttaw_p5.py. Every value comes from config/ttaw_p5_plan.json and config/autoware_tt.ini.
+# Exit codes: 0 done | 1 done, at least one node run was bad_result | 2 usage | 3 REFUSED, nothing changed | 4 a step failed |
+# 5 deferred (hold limit, load policy, chain drift) | 6 two infrastructure failures in a row | 7 the chip is unusable after the take-down |
+# 8 a server may still hold the chip (the planner is NOT restarted) | 9 the planner restart failed | 10 the RViz restore failed |
+# 130 / 143 interrupted (restored).
+set -euo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+# shellcheck source=../scripts/env.sh
+source "$REPO/scripts/env.sh"
+
+if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+  echo "ttaw-rehearsal: ERROR: Python >= 3.8 (python3) is required" >&2
+  exit 2
+fi
+exec python3 -B -I "$REPO/scripts/tt/ttaw_p5.py" "$@"

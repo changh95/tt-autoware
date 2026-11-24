@@ -68,7 +68,11 @@ FILE_MAP = [
     "scripts/tt/test_autoware_tt.py", "scripts/tt/test_autoware_tt_cli.py",
     "README.md", "docs/phase4/README.md", "docs/phase4/backend-switch-diff.md", "scripts/tt/test_autoware_tt_docs.py",
 ]
-ALSO_ALLOWED = ["overlay/README.md", "PLAN.md"]
+# Phase 5 (the cycling rehearsal) adds exactly these thirteen paths; the scope check compares exact paths (and prefixes of allowed entries), not globs.
+ALSO_ALLOWED = ["overlay/README.md", "PLAN.md",
+                "bin/ttaw-rehearsal", "config/ttaw_p5_plan.json", "scripts/tt/ttaw_p5.py", "scripts/tt/ttaw_p5_lib.py", "scripts/tt/ttaw_p5_extract.py",
+                "scripts/tt/ttaw_p5_report.py", "scripts/tt/ttaw_dashboard.py", "scripts/tt/ttaw_p5_testkit.py", "scripts/tt/test_ttaw_p5.py",
+                "scripts/tt/test_ttaw_p5_report.py", "docs/phase5/README.md", "docs/phase5/reference_numbers.json", "docs/phase5/dashboard-draft.html"]
 NEW_SCRIPTS = [p for p in FILE_MAP if p.endswith((".py", ".sh", ".example", ".ini", ".xml")) or p == "bin/autoware-tt"]
 
 # Measured numbers README.md quotes: (text in README.md, text in the cited document, document). The figure must occur in both.
