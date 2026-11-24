@@ -789,6 +789,25 @@ def read_host_stack(run=None):
     return {"kmd_disk": cmd(["modinfo", "-F", "version", "tenstorrent"]), "kmd_loaded": loaded, "sfpi": cmd(["dpkg-query", "-W", "-f=${Version}", "sfpi"])}
 
 
+def host_stack_deviation(stack, expect_kmd, ini_kmd):
+    """The deviation line (None when the host stack is the validated one): the versions in use, the pin in force and where it differs from the ini."""
+    disk, loaded, sfpi = stack.get("kmd_disk"), stack.get("kmd_loaded"), stack.get("sfpi")
+    diffs = []
+    if disk and ini_kmd and disk != ini_kmd:
+        diffs.append("kernel module on disk %s, the ini pins %s" % (disk, ini_kmd))
+    if disk and loaded and disk != loaded:
+        diffs.append("the loaded module is %s, not the one on disk" % loaded)
+    if sfpi and sfpi != SFPI_VALIDATED:
+        diffs.append("SFPI %s, the validated stack has %s" % (sfpi, SFPI_VALIDATED))
+    if (expect_kmd or "") != (ini_kmd or ""):
+        diffs.append("the ttserve.sh pin in force is TTSERVE_EXPECT_KMD=%s (environment), the ini says %s" % (expect_kmd or "(empty: no pin)", ini_kmd or "(empty)"))
+    if not diffs:
+        return None
+    return ("the host stack is not the validated one: " + "; ".join(diffs) + ". The owner accepted this on 2026-11-24 instead of restoring the "
+            "validated versions (the desktop updater upgraded tenstorrent-dkms and sfpi after the host reboot). Boot times, the JIT cache and kernel "
+            "results of this session are not comparable with the Phase 2 and Phase 3 numbers without that caveat")
+
+
 def host_stack_verdict(stack, expect_kmd):
     """(status, text) of the host-stack row. FAIL when ttserve.sh pre-flight would refuse (the module on disk is not the pinned version; an empty
     pin skips it, like TTSERVE_EXPECT_KMD=); WARN when the loaded module differs from the one on disk or the SFPI is not the validated one."""

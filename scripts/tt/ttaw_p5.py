@@ -1905,6 +1905,11 @@ def do_session_begin(ctx, a):
     manifest["mesh_prior"] = {"dirty": bool(prior.get("dirty")), "acknowledged": bool(prior.get("dirty")) and bool(ctx.ack_dirty_mesh),
                               "log": prior.get("log"), "log_utc": lib.iso(prior["mtime"]) if prior.get("mtime") else None, "line": prior.get("line")}
     manifest["load1_session_start"] = ctx.load1()
+    host_stack = None
+    if not ctx.fake:
+        host_stack = lib.read_host_stack()
+        host_stack["expect_kmd"] = ctx.env["TTSERVE_EXPECT_KMD"] if "TTSERVE_EXPECT_KMD" in ctx.env else ctx.cfg().host["expect_kmd"]
+        manifest["host_stack"] = host_stack
     try:
         S = lib.Session.create(directory, manifest, echo=ctx.out)
     except lib.SessionError as exc:
@@ -1919,6 +1924,10 @@ def do_session_begin(ctx, a):
         S.deviation("session begun with %d uncommitted path(s) (--allow-uncommitted): %s" % (len(dirty), "; ".join(dirty[:6])))
     if dirty and ctx.fake:
         S.event("note", text="fake session: %d uncommitted path(s) not judged" % len(dirty))
+    if host_stack:
+        text = lib.host_stack_deviation(host_stack, host_stack["expect_kmd"], ctx.cfg().host["expect_kmd"])
+        if text:
+            S.deviation(text, numeric=True)
     if prior.get("dirty"):
         S.deviation("the chip's mesh was marked dirty by an unclean stop BEFORE this session (%s: '%s') and the operator acknowledged it with "
                     "--ack-dirty-mesh: no automatic retry of the first boot; a failed first boot ends the session with exit 7"

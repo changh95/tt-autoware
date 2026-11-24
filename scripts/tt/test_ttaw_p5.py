@@ -1683,6 +1683,11 @@ def sec_units():
           "host_stack_verdict: modinfo unreadable -> the loaded module is compared, like the ttserve.sh `modinfo || cat /sys/module` chain")
     check(lib.host_stack_verdict({"kmd_disk": None, "kmd_loaded": None, "sfpi": None}, "2.11.0")[0] == "PASS", "host_stack_verdict: nothing readable is not a refusal (ttserve decides under the lock)")
 
+    check(lib.host_stack_deviation(st_ok, "2.11.0", "2.11.0") is None, "host_stack_deviation: the validated stack gives no deviation line")
+    dv = lib.host_stack_deviation(st_up, "2.12.0", "2.11.0")
+    check(dv and "2.12.0" in dv and "7.96.0" in dv and "loaded module is 2.11.0" in dv and "TTSERVE_EXPECT_KMD=2.12.0" in dv and "owner accepted" in dv,
+          "host_stack_deviation: names the module on disk, the loaded module, the SFPI, the pin in force and the owner's acceptance", str(dv))
+
     class _P(object):
         def __init__(self, out):
             self.stdout = out
