@@ -776,7 +776,8 @@ def read_host_stack(run=None):
     def cmd(argv):
         try:
             p = run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=15)
-            return (p.stdout or "").strip() or None
+            lines = (p.stdout or "").strip().splitlines()
+            return lines[0].strip() or None if lines else None
         except (OSError, subprocess.SubprocessError):
             return None
     loaded = None
@@ -792,8 +793,9 @@ def host_stack_verdict(stack, expect_kmd):
     """(status, text) of the host-stack row. FAIL when ttserve.sh pre-flight would refuse (the module on disk is not the pinned version; an empty
     pin skips it, like TTSERVE_EXPECT_KMD=); WARN when the loaded module differs from the one on disk or the SFPI is not the validated one."""
     disk, loaded, sfpi = stack.get("kmd_disk"), stack.get("kmd_loaded"), stack.get("sfpi")
+    compared = disk or loaded        # ttserve.sh: `modinfo -F version tenstorrent || cat /sys/module/tenstorrent/version`
     parts = ["kernel module on disk %s, loaded %s (pinned %s)" % (disk or "?", loaded or "?", expect_kmd or "none"), "SFPI %s (validated stack: %s)" % (sfpi or "?", SFPI_VALIDATED)]
-    if expect_kmd and disk and disk != expect_kmd:
+    if expect_kmd and compared and compared != expect_kmd:
         return "FAIL", ("the ttserve.sh pre-flight would REFUSE every server start: " + "; ".join(parts) +
                         ". Something changed the host stack after it was validated (an apt upgrade of tenstorrent-dkms or sfpi?). Restoring the pinned versions needs sudo "
                         "(the owner); skipping the pin with TTSERVE_EXPECT_KMD= is a decision about an unvalidated stack, not made by this tool")

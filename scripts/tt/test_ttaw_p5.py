@@ -1679,6 +1679,8 @@ def sec_units():
           "host_stack_verdict: the module on disk differs from the pin -> FAIL (ttserve would refuse), the text names both versions, the SFPI and sudo", str(v_fail))
     check(lib.host_stack_verdict(st_up, "")[0] == "WARN", "host_stack_verdict: an empty pin skips the refusal, the differing loaded module and SFPI are still a WARN")
     check(lib.host_stack_verdict({"kmd_disk": "2.11.0", "kmd_loaded": "2.11.0", "sfpi": "7.96.0"}, "2.11.0")[0] == "WARN", "host_stack_verdict: only the SFPI differs -> WARN")
+    check(lib.host_stack_verdict({"kmd_disk": None, "kmd_loaded": "2.12.0", "sfpi": None}, "2.11.0")[0] == "FAIL",
+          "host_stack_verdict: modinfo unreadable -> the loaded module is compared, like the ttserve.sh `modinfo || cat /sys/module` chain")
     check(lib.host_stack_verdict({"kmd_disk": None, "kmd_loaded": None, "sfpi": None}, "2.11.0")[0] == "PASS", "host_stack_verdict: nothing readable is not a refusal (ttserve decides under the lock)")
 
     class _P(object):
@@ -1697,6 +1699,8 @@ def sec_units():
     got = lib.read_host_stack(run=_run)
     check(got["kmd_disk"] == "2.12.0" and got["sfpi"] == "7.96.0" and [a[0] for a in seen] == ["modinfo", "dpkg-query"],
           "read_host_stack: asks only modinfo and dpkg-query (no chip tool), values trimmed", str(got) + str(seen))
+    multi = lib.read_host_stack(run=lambda argv, **k: _P("2.12.0\n2.13.0\n"))
+    check(multi["kmd_disk"] == "2.12.0", "read_host_stack: only the first line of a multi-line answer is used", str(multi))
     check(lib.read_host_stack(run=lambda *a, **k: (_ for _ in ()).throw(OSError("x")))["kmd_disk"] is None, "read_host_stack: a missing tool gives None, not an exception")
     probs = guard_probe(REPO, {"AUTOWARE_TT_TTSERVE": "/usr/bin/env"})
     check(any("AUTOWARE_TT_TTSERVE" in x and "under" in x for x in probs), "fake_guard: AUTOWARE_TT_TTSERVE outside the temp directory is refused", str(probs[:2]))
