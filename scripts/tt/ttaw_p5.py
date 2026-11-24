@@ -2360,7 +2360,8 @@ def server_snapshot(ctx, S, target, state):
 
 
 def smoke_facts(ctx, S, target, d, t0_smoke):
-    """bench.json and smoke.txt of the ttserve smoke call: copied into the serve dir; the p50 round trip of the one request."""
+    """bench.json and smoke.txt of the ttserve smoke call: copied into the serve dir; the p50 round trip of its N timed requests
+    (N = warm_requests of the model in config/autoware_tt.ini, default 1)."""
     run_dir = os.path.join(lib.ttaw_home(ctx.env), "run", "ttserve")
     out = {"n": None, "rtt_ms_p50": None, "bench": None}
     why = None
@@ -2531,7 +2532,7 @@ def run_swap(ctx, S, step_id, attempt, to_module, cycle, via, gate_load=True):
     up_text = ""
     try:
         if via == "switch":
-            S.log("%s: switch %s --yes (stops %s, starts %s, one smoke request inside)" % (step_id, to_spec, inc[2].container, to_t.container), tag=PROG)
+            S.log("%s: switch %s --yes (stops %s, starts %s, ttserve smoke -n <warm_requests of the ini> inside)" % (step_id, to_spec, inc[2].container, to_t.container), tag=PROG)
             with watched(ctx, S, "%s switch" % step_id, swap_limit):
                 call, up_text, _i = run_call(ctx, S, ctx.cli_argv("switch", to_spec, "--yes"), step_id, attempt, "switch")
             rec["calls"].append(call)
@@ -2646,7 +2647,7 @@ def run_swap(ctx, S, step_id, attempt, to_module, cycle, via, gate_load=True):
     # ---- the first request (stepwise only)
     if via == "steps":
         t_smoke0 = lib.now()
-        S.log("%s: first request (up %s on the running server = ttserve smoke -n 1)" % (step_id, to_spec), tag=PROG)
+        S.log("%s: first request (up %s on the running server = ttserve smoke -n <warm_requests of the ini>)" % (step_id, to_spec), tag=PROG)
         with watched(ctx, S, "%s smoke" % step_id, swap_limit):
             call, smoke_text, _i = run_call(ctx, S, ctx.cli_argv("up", to_spec), step_id, attempt, "up_smoke")
         rec["calls"].append(call)

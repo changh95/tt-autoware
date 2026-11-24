@@ -12,7 +12,7 @@ A change in any of these files changes the digests below and makes the check fai
 
 | Input | Path | sha256 (first 12) |
 | --- | --- | --- |
-| layout and pins | `config/autoware_tt.ini` | `9a8a2284beb9` |
+| layout and pins | `config/autoware_tt.ini` | `8287e2d786c6` |
 | stock parameter file, diffusion-planner | `launcher/autoware_launch/autoware_universe_launch/autoware_planning_config/config/neural_net_planner/diffusion_planner.param.yaml` | `727c02f69336` |
 | stock parameter file, centerpoint | `launcher/autoware_launch/autoware_universe_launch/autoware_perception_config/config/object_recognition/detection/lidar_model/centerpoint_common.param.yaml` | `f2dec2014d25` |
 | stock parameter file, yolox | `universe/autoware_universe/perception/autoware_tensorrt_yolox/config/yolox_s_plus_opt.param.yaml` | `9fb3157a2ebd` |

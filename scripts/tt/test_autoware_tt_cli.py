@@ -100,6 +100,24 @@ def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
+# warm_requests is tested on a copy of the ini with this value for YOLOX, never on the shipped stopgap value
+# (test_autoware_tt.py pins that one in its check labelled SHIPPED STOPGAP PIN)
+WARM_TEST_N = "7"
+
+
+def warm_ini(value=WARM_TEST_N):
+    """A copy of the shipped ini whose [model.yolox] has warm_requests = value (replaced or inserted), written under TMP
+    (outside every kit root, so Kit.tree() never sees it); for AUTOWARE_TT_CONFIG."""
+    head = "[model.yolox]\n"
+    pre, body = read(INI).split(head, 1)
+    sec, sep, rest = body.partition("\n[")
+    if re.search(r"(?m)^warm_requests\s*=", sec):
+        sec = re.sub(r"(?m)^warm_requests\s*=.*$", "warm_requests = %s" % value, sec)
+    else:
+        sec = "warm_requests = %s\n" % value + sec
+    return write(os.path.join(TMP, "warm_test_%s.ini" % value), pre + head + sec + sep + rest)
+
+
 # ----------------------------------------------------------------------------------------------- the stub kit
 STUB_HEADER = "#!%s\nimport json, os, sys\n" % (sys.executable or "/usr/bin/python3")
 
@@ -578,6 +596,40 @@ def sec_up_per_call():
     calls = k.ttserve()
     check(r.rc == 0 and [c["verb"] for c in calls] == ["start"] and calls[0]["argv"][:3] == ["start", "centerpoint-p150", "tiny"]
           and calls[0]["argv"][3:5] == ["--wait", "99"], "up MODEL:PROFILE --wait 99 --no-request: one start of that profile, no smoke", str(calls))
+    # warm_requests (on a test ini with YOLOX 7, never on the shipped stopgap value): YOLOX gets -n 7, every other model -n 1;
+    # --no-request sends none
+    wenv = {"AUTOWARE_TT_CONFIG": warm_ini()}
+    k.reset()
+    r = k.run("up", "yolox", env=wenv)
+    calls = k.ttserve()
+    check(r.rc == 0 and [c["verb"] for c in calls] == ["start", "smoke"] and calls[-1]["argv"] == ["smoke", "yolox-p150", "clip6", "-n", WARM_TEST_N],
+          "up yolox (test ini warm_requests = %s): one start, then ONE smoke call `smoke yolox-p150 clip6 -n %s`" % (WARM_TEST_N, WARM_TEST_N),
+          str([c["argv"] for c in calls]))
+    k.reset()
+    r = k.run("up", "yolox", "--no-request", env=wenv)
+    check(r.rc == 0 and [c["verb"] for c in k.ttserve()] == ["start"], "up yolox --no-request: no smoke at all", str([c["argv"] for c in k.ttserve()]))
+    for spec, n in (("yolox", WARM_TEST_N), ("diffusion-planner", "1")):
+        k.reset()
+        r = k.run("up", spec, "--dry-run", env=wenv)
+        argv_lines = [l.strip() for l in r.out.split("\n") if l.strip().startswith("argv:") and " smoke " in l]
+        check(r.rc == 0 and k.ttserve() == [] and len(argv_lines) == 1 and argv_lines[0].endswith(" -n %s" % n),
+              "up %s --dry-run prints the smoke argv with -n %s and calls nothing" % (spec, n), repr(r)[:600])
+    k.reset()
+    r = k.run("up", "yolox", "--no-request", "--dry-run", env=wenv)
+    check(r.rc == 0 and "ttserve smoke" not in r.out and "[dry-run] ttserve start" in r.out, "up yolox --no-request --dry-run prints no smoke call", repr(r)[:400])
+    # the harness path: `up yolox` on a YOLOX server that is ALREADY running sends no start, only the full smoke burst
+    k.reset()
+    k.ps(("tt-model-yolox-p150-clip6", "0"))
+    r = k.run("up", "yolox", env=wenv)
+    check(r.rc == 0 and "already up" in r.low and [c["argv"] for c in k.ttserve()] == [["smoke", "yolox-p150", "clip6", "-n", WARM_TEST_N]],
+          "up yolox on a YOLOX server that is already up: no start, ONE smoke call with -n %s" % WARM_TEST_N, repr(r)[:500])
+    k.ps()
+    # several models in one `up` (qb2, concurrent): each gets its own count
+    k.reset()
+    r = k.run("--layout", "qb2", "up", "yolox", "centerpoint", "--allow-untested-chip", env=wenv)
+    smokes = [(c["argv"][1], c["argv"][3:]) for c in k.ttserve() if c["verb"] == "smoke"]
+    check(r.rc == 0 and smokes == [("yolox-p150", ["-n", WARM_TEST_N]), ("centerpoint-p150", ["-n", "1"])],
+          "qb2: `up yolox centerpoint` sends -n %s to YOLOX and -n 1 to CenterPoint" % WARM_TEST_N, "%s\n%r" % (smokes, r))
     k.reset()
     r = k.run("up", "bev")
     check(r.rc == 0 and k.ttserve()[0]["argv"][:3] == ["start", "bevformer-p150", "accurate"], "up with the alias `bev` starts bevformer on its accurate profile")
@@ -622,6 +674,11 @@ def sec_warm_per_call():
     check(all(c["argv"][3:] == ["--wait", "1500", "--attach-net", "ttaw"] for c in st), "warm start waits boot_timeout_s and attaches the network")
     check(all(c["env"]["TTSERVE_DEVICE_ID"] == "0" and c["env"]["TTSERVE_PORT"] == "20000" for c in calls), "warm calls use the layout chip and port")
     check([c["argv"][-2:] for c in calls if c["verb"] == "smoke"] == [["-n", "1"], ["-n", "1"]], "the warm-up request is `smoke -n 1`")
+    kw = Kit("warm_yolox")
+    r = kw.run("warm", "yolox", env={"AUTOWARE_TT_CONFIG": warm_ini()})
+    check(r.rc == 0 and [(c["verb"], c["argv"][3:]) for c in kw.ttserve() if c["verb"] == "smoke"] == [("smoke", ["-n", "1"])],
+          "warm yolox still sends `smoke -n 1` with warm_requests = %s in the ini (up and switch only: warm stops the server right after)"
+          % WARM_TEST_N, "%s\n%r" % ([c["argv"] for c in kw.ttserve()], r))
     rec = os.path.join(k.stamps, "centerpoint-p150.json")
     check(os.path.isfile(rec) and sorted(json.loads(read(rec))["profiles"]) == ["base", "tiny"] and json.loads(read(rec))["source"] == "warm",
           "warm wrote a source=warm record with both profiles under the temp stamp dir", str(os.listdir(k.stamps)))
@@ -918,6 +975,23 @@ def sec_switch():
     k.state(PLANNER_C, device=0, port=20055)
     r = k.run("switch", "centerpoint", "--dry-run")
     check(r.rc == 0 and k.ttserve() == [] and "[dry-run]" in r.text, "switch --dry-run prints the stop and start calls and calls nothing", repr(r)[:500])
+    # warm_requests (test ini, YOLOX 7): switch sends the same smoke requests as up (YOLOX 7, every other model 1); --no-request none
+    wenv = {"AUTOWARE_TT_CONFIG": warm_ini()}
+    for spec, n in (("yolox", WARM_TEST_N), ("centerpoint", "1")):
+        r = k.run("switch", spec, "--dry-run", env=wenv)
+        argv_lines = [l.strip() for l in r.out.split("\n") if l.strip().startswith("argv:") and " smoke " in l]
+        check(r.rc == 0 and k.ttserve() == [] and len(argv_lines) == 1 and argv_lines[0].endswith(" -n %s" % n),
+              "switch %s --dry-run prints the smoke argv with -n %s and calls nothing" % (spec, n), repr(r)[:600])
+    r = k.run("switch", "yolox", "--yes", env=wenv)
+    calls = k.ttserve()
+    check(r.rc == 0 and [c["verb"] for c in calls] == ["stop", "start", "smoke"]
+          and calls[-1]["argv"] == ["smoke", "yolox-p150", "clip6", "-n", WARM_TEST_N],
+          "switch yolox --yes: stop, start, then ONE smoke call with -n %s" % WARM_TEST_N, "%s\n%r" % ([c["argv"] for c in calls], r))
+    k.reset()
+    k.state(PLANNER_C, device=0, port=20055)
+    r = k.run("switch", "yolox", "--yes", "--no-request", env=wenv)
+    check(r.rc == 0 and [c["verb"] for c in k.ttserve()] == ["stop", "start"], "switch yolox --yes --no-request: stop and start, no smoke",
+          str([c["argv"] for c in k.ttserve()]))
     # qb2: only the incumbent of the target's own chip is stopped
     k.reset()
     k.ps((CP_BASE_C, "0"), (PLANNER_C, "3"))

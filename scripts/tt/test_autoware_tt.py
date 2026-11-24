@@ -228,6 +228,16 @@ def ini_set(text, section_name, key, value):
     return "\n".join(out)
 
 
+def ini_put(text, section_name, key, value):
+    """ini_set for an optional key: when the section has no such key, `key = value` goes right below its header."""
+    head = "[%s]\n" % section_name
+    if re.search(r"(?m)^%s\s*=" % re.escape(key), text.split(head, 1)[-1].split("\n[", 1)[0]):
+        return ini_set(text, section_name, key, value)
+    if head not in text:
+        raise AssertionError("ini_put: no section [%s]" % section_name)
+    return text.replace(head, "%s%s = %s\n" % (head, key, value), 1)
+
+
 _VARIANT_N = [0]
 
 
@@ -363,6 +373,12 @@ def sec_config():
         ("est_cold_s: an entry that is not profile:seconds", lambda: problems_of(ini_set(text, "model.centerpoint", "est_cold_s", "base=30 tiny=18")), "must read"),
         ("est_cold_s: a profile listed twice", lambda: problems_of(ini_set(text, "model.centerpoint", "est_cold_s", "base:30 base:31 tiny:18")), "twice"),
         ("timeout_draft that is not yes or no", lambda: problems_of(ini_set(text, "model.bevdet", "timeout_draft", "maybe")), "timeout_draft"),
+        ("warm_requests 0", lambda: problems_of(ini_put(text, "model.yolox", "warm_requests", "0")), "warm_requests must be in 1..1000, got 0"),
+        ("warm_requests 1001", lambda: problems_of(ini_put(text, "model.yolox", "warm_requests", "1001")), "warm_requests must be in 1..1000, got 1001"),
+        ("warm_requests not a number", lambda: problems_of(ini_put(text, "model.yolox", "warm_requests", "x")), "warm_requests is not an integer: 'x'"),
+        ("warm_requests empty", lambda: problems_of(ini_put(text, "model.yolox", "warm_requests", "")), "warm_requests is not an integer: ''"),
+        ("a misspelt warm_requests key is an unknown key", lambda: problems_of(text.replace("[model.bevdet]\n", "[model.bevdet]\nwarm_request = 5\n", 1)),
+         "unknown key 'warm_request'"),
         ("model without a row", lambda: problems_of(re.sub(r"(?m)^bevdet = chip=0 port=20000\n", "", text, count=1)), "no row|bevdet"),
         ("row for an unknown model", lambda: problems_of(text.replace("bevformer = chip=0 port=20000\n",
                                                                        "bevformer = chip=0 port=20000\nghost = chip=0 port=20000\n", 1)), "unknown model"),
@@ -387,6 +403,23 @@ def sec_config():
     check(total == 361, "the 7 warm boots add up to 361 s (about 6 minutes), the figure the README gives", str(total))
     check(cfg.find("bevdet").timeout_draft and not any(cfg.find(n).timeout_draft for n in MODELS if n != "bevdet"),
           "timeout_draft is yes for BEVDet (the 300 ms draft) and for no other model")
+    # warm_requests: the mechanism is tested on variants of the ini, so the shipped value is pinned by ONE check only
+    check(cfg.find("yolox").warm_requests == 64,
+          "SHIPPED STOPGAP PIN: [model.yolox] warm_requests = 64 in config/autoware_tt.ini (the YOLOX one-time pause, "
+          "docs/phase5/yolox-stall.md); after the revert to 1 this is the one check to update", str(cfg.find("yolox").warm_requests))
+    check(all(cfg.find(n).warm_requests == 1 and "warm_requests" not in cfg.find(n).raw for n in MODELS if n != "yolox"),
+          "warm_requests: every model but YOLOX has no key in the shipped ini and gets the default 1")
+    v7 = load_variant(ini_put(text, "model.yolox", "warm_requests", "7"))
+    wr = dict((n, v7.find(n).warm_requests) for n in MODELS)
+    check(v7.problems() == [] and wr == {"diffusion-planner": 1, "centerpoint": 1, "yolox": 7, "bevdet": 1, "bevformer": 1},
+          "warm_requests: a variant with 7 for YOLOX gives YOLOX 7 and every model without the key 1", str(wr))
+    no_key = load_variant(re.sub(r"(?m)^warm_requests\s*=.*\n", "", text))
+    check(no_key.problems() == [] and all(no_key.find(n).warm_requests == 1 for n in MODELS) and "warm_requests" not in no_key.find("yolox").raw,
+          "warm_requests: an ini without the key is valid and every model gets 1", "\n".join(no_key.problems()))
+    for value, want in (("1", 1), ("1000", 1000)):
+        v = load_variant(ini_put(text, "model.yolox", "warm_requests", value))
+        check(v.problems() == [] and v.find("yolox").warm_requests == want, "warm_requests = %s (a bound of 1..1000) is valid" % value,
+              "\n".join(v.problems()))
 
     # the ini names no path into data or weights
     bad_values = []
@@ -413,6 +446,10 @@ def sec_config():
     check(rc == 0 and "check" in out, "ttaw_config.py -h exits 0")
     rc, out, err = run(cli + ["frobnicate"], env=_clean_env())
     check(rc == 2, "ttaw_config.py with an unknown verb exits 2")
+    bad_ini = write(os.path.join(TMP, "variants", "warm0.ini"), ini_put(text, "model.yolox", "warm_requests", "0"))
+    rc, out, err = run(cli + ["check", "--config", bad_ini], env=_clean_env())
+    check(rc == 2 and "PROBLEM: model.yolox: warm_requests must be in 1..1000, got 0" in err and "config OK" not in out,
+          "ttaw_config.py check flags warm_requests = 0 (exit 2)", "%d %s %s" % (rc, out, err))
 
 
 def _clean_env(**extra):

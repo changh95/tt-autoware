@@ -20,6 +20,8 @@ Library
 Per-model timing: Model.est_cold_s is the SUM of the per-profile estimates; Model.est_cold maps a profile to its own
 estimate in seconds (the ini key est_cold_s is either one number, for a model with one warm profile, or a list of
 <profile>:<seconds> for a model with several). Model.timeout_draft is True when the ini marks timeout_ms as an unmeasured draft.
+Model.warm_requests is the N of `ttserve smoke -n N` that `up` and `switch` run right after a start, and `up` also on a
+server that is already up (ini key warm_requests, 1..1000, default 1).
 
 Typing of Config.host: the numeric keys (min_hugepages_1g, rmem_max_min, boot_timeout_s, warm_lock_wait_s,
 cold_cache_bytes, min_disk_gb) are int, every other key is str. Model is hashable and compares equal to its
@@ -50,6 +52,7 @@ VERSION_RE = re.compile(r"^[0-9][0-9.]*$")
 ROW_KEY_RE = re.compile(r"^(chip|port)=([+-]?[0-9]+)$")
 
 PORT_MIN, PORT_MAX = 1024, 65535
+WARM_REQUESTS_MIN, WARM_REQUESTS_MAX = 1, 1000
 DEFAULT_CHIP_LOCK = "/tmp/ttaw-chip.lock"
 
 # [host] keys with their built-in fallback (the values of config/autoware_tt.ini). A key missing from the ini
@@ -80,9 +83,9 @@ HOST_MAY_BE_EMPTY = ("expect_kmd", "expect_fw")  # empty value = skip that versi
 MODEL_KEYS = (
     "aliases", "package", "revision", "image", "profiles", "serve_profile", "warm_profiles",
     "weights_repo", "weights_revision", "module", "integrated", "stock", "inject", "launch_arg",
-    "timeout_ms", "timeout_draft", "est_cold_s", "diff_doc", "note",
+    "timeout_ms", "timeout_draft", "est_cold_s", "warm_requests", "diff_doc", "note",
 )
-MODEL_OPTIONAL = ("aliases", "note", "timeout_draft")   # may be absent (then empty / no)
+MODEL_OPTIONAL = ("aliases", "note", "timeout_draft", "warm_requests")   # may be absent (then empty / no / 1)
 MODEL_FREE_TEXT = ("note",)                   # exempt from the character-set rule
 MODULES = ("planner", "centerpoint", "yolox", "bevdet", "bevformer")
 INJECT_MODES = ("replace", "after_ros_params")
@@ -160,6 +163,7 @@ class Model(object):
         self.timeout_draft = False
         self.est_cold = {}      # profile -> estimated seconds of a first boot (see est_cold_s in the ini)
         self.est_cold_s = 0     # the sum of est_cold
+        self.warm_requests = 1  # N of `ttserve smoke -n N` after a start (`up`, `switch`) and on a running server (`up`)
         self.diff_doc = ""
         self.note = ""
         self.errors = []   # parse-level problems (missing or non-numeric keys)
@@ -272,6 +276,8 @@ def _build_model(name, items, namespace):
     m.est_cold, est_errors = _parse_est_cold(text("est_cold_s"), m.warm_profiles, where)
     err.extend(est_errors)
     m.est_cold_s = sum(m.est_cold.values())
+    if "warm_requests" in items:
+        m.warm_requests = number("warm_requests")
     m.diff_doc = text("diff_doc")
     m.note = text("note")
     return m
@@ -599,6 +605,10 @@ class Config(object):
                     out.append("%s: warm_profiles lists a profile twice" % w)
             if "timeout_ms" in m.raw and m.timeout_ms <= 0 and _is_int(m.raw["timeout_ms"]):
                 out.append("%s: timeout_ms must be > 0 (always written explicitly), got %d" % (w, m.timeout_ms))
+            if "warm_requests" in m.raw and _is_int(m.raw["warm_requests"]) \
+                    and not WARM_REQUESTS_MIN <= m.warm_requests <= WARM_REQUESTS_MAX:
+                out.append("%s: warm_requests must be in %d..%d, got %d"
+                           % (w, WARM_REQUESTS_MIN, WARM_REQUESTS_MAX, m.warm_requests))
             for prof, secs in m.est_cold.items():
                 if secs < 0:
                     out.append("%s: est_cold_s of profile %s must be >= 0, got %d" % (w, prof, secs))

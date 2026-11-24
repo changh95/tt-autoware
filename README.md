@@ -180,7 +180,7 @@ A cold first load compiles kernels on the host. CenterPoint's cold boot is **not
 
 - Re-warm after any image or tt-metal change: `cache-check` reports STALE when the image id differs from the record.
 - Carrying a warm cache to another machine or to another chip is UNTESTED (every package manifest bakes in `TT_METAL_VISIBLE_DEVICES=0` while `tt-model` is called with `--device-id N`, so whether a server really opens chip N is open until it is measured on a four-chip machine, PLAN.md line 232).
-- READY does not cover a one-off compile for an input the server has not seen: BEVDet 0.2 to 1.6 s for a new calibration (`docs/phase3/bevdet-design.md`), BEVFormer the model card's first-request figure of about 6 s (`docs/phase3/bevformer-design.md`, 2.7 s of numba compile measured on Machine 1). `up` and `warm` send one smoke request with the package sample, not every shape.
+- READY does not cover a one-off compile for an input the server has not seen: BEVDet 0.2 to 1.6 s for a new calibration (`docs/phase3/bevdet-design.md`), BEVFormer the model card's first-request figure of about 6 s (`docs/phase3/bevformer-design.md`, 2.7 s of numba compile measured on Machine 1). `up` and `switch` send `warm_requests` smoke requests (1 unless the ini sets more; see `docs/phase4/README.md` section 9 item 6) and `warm` sends one, all with the package sample, not every shape.
 
 ## 6. Exhibition-day card
 

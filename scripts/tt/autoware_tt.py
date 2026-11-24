@@ -32,9 +32,11 @@ VERBS (every value they use comes from config/autoware_tt.ini)
                       CHIP: boot every warm profile once so the JIT cache is filled; refuses while any
                       tt-model-* container runs
   up [MODEL[:PROFILE]...] [--wait S] [--no-request] [--allow-untested-chip]
-                      CHIP: start the server(s) of the layout on their own chip and port
+                      CHIP: start the server(s) of the layout on their own chip and port, then send the model's
+                      warm_requests smoke requests (ini [model.<name>], default 1); --no-request sends none
   switch MODEL[:PROFILE] [--yes] [--include-foreign]
                       CHIP: stop the server that holds the chip of MODEL (only one this tool started), start MODEL
+                      and send its smoke requests as `up` does
   down [MODEL[:PROFILE]...|--all] [--include-foreign]
                       CHIP: stop servers this tool started (graceful path of scripts/tt/ttserve.sh only)
   status [MODEL...]   phase and /health of the servers that have a ttserve state file
@@ -622,7 +624,8 @@ def ensure_network(ctx, dry_note=True):
 
 
 def up_one(ctx, target, wait_s, no_request, assume_free=False, others=(), network_ready=False):
-    """Start one server (or recognise that it is up) and send one request. Returns an exit code.
+    """Start one server (or recognise that it is up) and send the model's warm_requests smoke requests (ini, default 1;
+    none with no_request). Returns an exit code.
     assume_free is set by `switch` after it stopped the incumbent itself: the start is then not judged again from
     a docker listing (ttserve.sh start runs its own pre-flight and refuses a busy chip). `others` are the
     containers still running on other chips then (only used for the hint after a pre-flight refusal).
@@ -666,7 +669,7 @@ def up_one(ctx, target, wait_s, no_request, assume_free=False, others=(), networ
                 raise CliExit(code, "%s (%s)" % (note, "ttserve exit %d" % rc))
             raise CliExit(code, "%s (ttserve exit %d)" % (note, rc))
     if not no_request:
-        rc, text = run_ttserve(ctx, target, "smoke", ["-n", "1"])
+        rc, text = run_ttserve(ctx, target, "smoke", ["-n", target.model.warm_requests])
         if rc != 0:
             raise CliExit(EXIT_FAIL, "the smoke request to %s failed (ttserve exit %d); the server was left as it is"
                           % (target.container, rc))
@@ -2129,7 +2132,8 @@ def verb_parser(verb):
     elif verb == "up":
         p.add_argument("models", nargs="*", metavar="MODEL[:PROFILE]")
         p.add_argument("--wait", type=int, metavar="S", help="bound on the boot in seconds (default [host] boot_timeout_s)")
-        p.add_argument("--no-request", action="store_true", help="send no smoke request after the start")
+        p.add_argument("--no-request", action="store_true", help="send no smoke request after the start "
+                       "(default: warm_requests of the model in the ini)")
         p.add_argument("--allow-untested-chip", action="store_true", help="allow chips above 0 (UNVERIFIED)")
     elif verb == "switch":
         p.add_argument("model", metavar="MODEL[:PROFILE]")
@@ -2182,10 +2186,10 @@ VERB_HELP = {
     "cache-check": "Is the JIT kernel cache warm? Chip-free and read-only. Exit 0 only when every selected model is WARM.",
     "warm": "CHIP. Boot every warm profile once (ttserve start, one warm-up request, ttserve stop) and record it. "
             "Refused while any tt-model-* container runs.",
-    "up": "CHIP. Start the server of a model on its own chip and port, then send one smoke request. "
-          "No MODEL: the `enabled` models of the layout.",
+    "up": "CHIP. Start the server of a model on its own chip and port, then send its warm_requests smoke requests "
+          "(ttserve smoke -n N, N from [model.<name>] of the ini, default 1). No MODEL: the `enabled` models of the layout.",
     "switch": "CHIP. Stop the server that holds the chip of MODEL (only one this tool started, unless "
-              "--include-foreign) and start MODEL.",
+              "--include-foreign), start MODEL and send its warm_requests smoke requests as `up` does.",
     "down": "CHIP. Stop servers this tool started, with the graceful path of ttserve.sh. A server without a live "
             "ttserve state file is never touched; one this tool did not start is left alone unless --include-foreign.",
     "status": "Phase and /health of the servers that have a ttserve state file.",

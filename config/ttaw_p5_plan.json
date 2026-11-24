@@ -685,7 +685,7 @@
       "start_stamp": "up_smoke.t0",
       "end_stamp": "up_smoke.t1",
       "source": "step.calls[up_smoke]",
-      "definition": "first_request_s = up_smoke wall = ttserve smoke -n 1 (package smoke_test.py + 1 untimed + 1 timed POST /predict with the package's OWN smoke input, so one-off compiles for the node's real input shape are NOT covered here)",
+      "definition": "first_request_s = up_smoke wall = ttserve smoke -n <warm_requests of the model in the ini> (1 for every model except YOLOX, 64: a stopgap, see docs/phase5/yolox-stall.md; package smoke_test.py + 1 untimed + N timed POST /predict with the package's OWN smoke input, so one-off compiles for the node's real input shape are NOT covered here); for YOLOX swap_total_s and swap_to_node_ready_s therefore include about 2 s of warm-up burst and are not comparable with the w2 numbers",
       "scope": "start",
       "text_source": "design"
     },
