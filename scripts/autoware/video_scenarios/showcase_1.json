@@ -1,0 +1,159 @@
+{
+ "name": "showcase_1",
+ "description": "Default demo take: a 350 m route on sample-map-planning (three straight-through junctions, one left turn), one checkpoint, two crossing pedestrians placed so that an ego that does not react overlaps them, a bus pulling out of a side street ahead (and leaving into the next one), a parked car beside the lane, a slow car pulling out from the kerb ahead. No intervention of category 'hard'. Vehicles and the parked car stand in the scene from the start (out of the frame) and start moving at their trigger; the pedestrians appear at the road edge when triggered.",
+ "status": "UNVERIFIED: chosen on the host from lanelet2_map.osm (2026-11-25, round 2 after review: pedestrians ahead 3 m, vehicles placed at the start); not yet driven with the real planner. Whoever runs and adjusts it records the change here and in the notes.",
+ "map": "sample-map-planning",
+ "how_chosen": "video_lib.pick_route(seed=3, min_len=300, max_len=450, require_turn_deg=45, edge_margin=20) = video_scenario.py --pick-route --seed 3 --min-len 300 --max-len 450. Seeds 1..40 were listed; the rule fixed for the default take: the first seed whose route (a) passes no closer than 30 m to the known non-driving start (3700.0, 73726.2), (b) has 1 to 3 turning junctions, (c) has an opposite-direction lane on the right for >= 60 m and (d) a junction-free stretch >= 60 m. Seeds 1 and 2 fail (a) (13 m, 3 m); seed 3 is the first that passes. Its corridor is the one of the 'long' preset (lanelets 133 ... 103), the only long route the Diffusion Planner has completed so far (Phase 0, TensorRT, 415 m ARRIVED).",
+ "start": [
+  3880.656,
+  73752.846,
+  19.754,
+  -2.66066
+ ],
+ "checkpoints": [
+  [
+   3680.039,
+   73648.182,
+   19.423,
+   -2.66096
+  ]
+ ],
+ "goal": [
+  3645.615,
+  73550.908,
+  19.653,
+  -1.44394
+ ],
+ "traffic": 0,
+ "timeout_s": 300,
+ "stuck_s": 40,
+ "route_hint": {
+  "seed": 3,
+  "lanelets": [
+   133,
+   27,
+   115,
+   21,
+   9232,
+   8,
+   137,
+   91,
+   103
+  ],
+  "length_m": 349.6,
+  "checkpoint_s_m": 226.3,
+  "junctions_s": {
+   "27 (straight, side street on the right)": [
+    27.2,
+    43.3
+   ],
+   "21 (straight, side street on the right)": [
+    98.6,
+    114.7
+   ],
+   "8 (straight, side street on the right)": [
+    165.8,
+    181.9
+   ],
+   "91 (left turn onto lanelet 103)": [
+    270.7,
+    294.8
+   ]
+  },
+  "sides": "left-hand traffic: the opposite lane is on the right (l = -3.0 m) along the whole route, the left side is the road edge"
+ },
+ "interventions": [
+  {
+   "name": "parked_1",
+   "kind": "parked_beside",
+   "class": "CAR",
+   "appear": "at_start",
+   "trigger": {
+    "when_ego_passes_s": 0
+   },
+   "placement": {
+    "at_s": 205,
+    "lateral_m": 3.8
+   },
+   "lifetime_s": 300,
+   "label": "Parked car beside the lane",
+   "note": "left road edge of lanelet 137, l = +3.8 m as in the measured 'cars'/'mixed' scenes (clearance 1.85-1.94 m there); part of the scene from the start (205 m away then, out of the frame)"
+  },
+  {
+   "name": "ped_1",
+   "kind": "ped_cross",
+   "class": "PEDESTRIAN",
+   "trigger": {
+    "when_ego_passes_s": 38
+   },
+   "placement": {
+    "ahead_m": 3,
+    "lateral_m": 4.5
+   },
+   "speed_mps": 1.3,
+   "lifetime_s": 25,
+   "label": "Pedestrian crossing ahead",
+   "note": "from the left road edge across both lanes; on the ego's line 3 m ahead of where a non-reacting ego would be (crossing point about s 55.5 on lanelet 115 at 4.2 m/s): an ego that does not react overlaps it"
+  },
+  {
+   "name": "bus_1",
+   "kind": "car_cut_in",
+   "class": "BUS",
+   "appear": "at_start",
+   "trigger": {
+    "when_ego_passes_s": 66
+   },
+   "placement": {
+    "at_s": 105,
+    "lateral_m": -20,
+    "turn_radius_m": 10
+   },
+   "speed_mps": 3.0,
+   "exit_turn": {
+    "at_s": 166,
+    "side": "right",
+    "radius_m": 9
+   },
+   "lifetime_s": 120,
+   "label": "Bus pulling out of a side street",
+   "note": "waits in side street lanelet 112 (s 105, 20 m right of the ego lane) from the start, starts when the ego passes s 66, turns right into the ego lane like lanelet 19 (radius 10), drives 3 m/s, leaves at junction 8 by a right turn like lanelet 11 into side street 109"
+  },
+  {
+   "name": "car_1",
+   "kind": "lead_car_slow",
+   "class": "CAR",
+   "appear": "at_start",
+   "trigger": {
+    "when_ego_passes_s": 190
+   },
+   "placement": {
+    "at_s": 228,
+    "lateral_m": 3.8,
+    "merge_m": 15
+   },
+   "speed_mps": 2.0,
+   "travel_m": 48,
+   "exit_speed_mps": 7.0,
+   "remove_ahead_m": 90,
+   "lifetime_s": 150,
+   "label": "Slow car pulling out ahead",
+   "note": "stands at the left road edge of lanelet 137 (s 228) from the start, pulls out when the ego passes s 190 (38 m behind it), 2 m/s through the left turn 91, then speeds up on 103"
+  },
+  {
+   "name": "ped_2",
+   "kind": "ped_cross",
+   "class": "PEDESTRIAN",
+   "trigger": {
+    "when_ego_passes_s": 302
+   },
+   "placement": {
+    "ahead_m": 3,
+    "lateral_m": -5.2
+   },
+   "speed_mps": 1.3,
+   "lifetime_s": 25,
+   "label": "Pedestrian crossing ahead",
+   "note": "from the right, 0.7 m beyond the outer edge of the opposite lane 102 (its 0.6 m body clear of it), across both lanes; crossing point about s 321.8 on lanelet 103, 28 m before the goal"
+  }
+ ]
+}

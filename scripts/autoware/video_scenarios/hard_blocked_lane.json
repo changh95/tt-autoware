@@ -1,0 +1,47 @@
+{
+ "name": "hard_blocked_lane",
+ "description": "ON REQUEST ONLY (--allow-hard). The known failure, recorded honestly: a stationary car in the ego lane on the straight 'short' route, as the 'blocked' scene of obstacle_scenario.py. The Diffusion Planner is expected to drive into it (Phase 0: overlap -1.8 m in 3 of 3 runs; Phase 2 TT: -1.77 m); the stock planner stops 4.9 m before it. The take is then FAIL with the overlap, and the video shows it.",
+ "status": "UNVERIFIED as a take (the scene itself is measured, see docs/phase2/README.md section 7)",
+ "map": "sample-map-planning",
+ "how_chosen": "the 'short' preset of drive_planning_sim.py (lanelet 103, 91 m) and the 'blocked' scene of obstacle_scenario.py (CAR at s=55, l=0)",
+ "start": [
+  3639.794,
+  73596.619,
+  19.58,
+  -1.44394
+ ],
+ "checkpoints": [],
+ "goal": [
+  3651.339,
+  73505.982,
+  18.97,
+  -1.44418
+ ],
+ "traffic": 0,
+ "timeout_s": 120,
+ "stuck_s": 20,
+ "route_hint": {
+  "lanelets": [
+   103
+  ],
+  "length_m": 91.4
+ },
+ "interventions": [
+  {
+   "name": "blocker_1",
+   "kind": "blocked_in_lane",
+   "class": "CAR",
+   "trigger": {
+    "when_ego_passes_s": 0
+   },
+   "placement": {
+    "at_s": 55,
+    "lateral_m": 0
+   },
+   "lifetime_s": 110,
+   "label": "Car standing in the lane",
+   "note": "part of the scene from the start (55 m ahead, set before AUTO), as in the measured 'blocked' scene",
+   "appear": "at_start"
+  }
+ ]
+}
