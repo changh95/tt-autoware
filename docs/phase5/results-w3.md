@@ -59,7 +59,7 @@ All 16 node runs have GPU-hidden evidence PASS. A p99 over three runs is never c
 - The restore of the owner's objects: RViz objects placed by hand (buses, pedestrians, a parked car) and the 2D Pose Estimate, goal and AUTO are lost at every restore; the harness prints `OWNER ACTION NEEDED` for them. The restored session comes back with the 10 roaming cars only.
 - A server that restarts under a running node: by the once-per-process finding the pause should come again about 40 requests after that restart (one lost output, once per restart; an inference, not measured, see `yolox-stall.md`).
 - Cold boots, other chips, concurrent servers, QB2, accuracy, the first output of the integrated modules, host CPU headroom.
-- The cause of the chip hangs (D7); the logger `ttaw_chipwatch.py` has run since 2026-11-24 23:26 KST and will give the first timeline at the next one.
+- The cause of the chip hangs (D7); the logger `ttaw_chipwatch.py` has run since 2026-11-24 23:26 KST and recorded the fourth one (`results.md` section 9): a PCIe link loss with no precursor.
 
 ## Decisions and open items (who decides)
 
@@ -69,7 +69,7 @@ All 16 node runs have GPU-hidden evidence PASS. A p99 over three runs is never c
 | D2, D3, D6 | Chip above 0 never booted; ethernet dispatch on QB2; QB2 layout and numbering | owner (QB2 access), lead |
 | D4 | Host CPU headroom and concurrent-versus-solo latency | lead measures in Phase 6; owner sets the margin |
 | D5 | Chip lock identity (`TTAW_CHIP_LOCK` is not the file gr00t, pi05, rldx-1 lock) | owner said on 2026-11-24 that those models are not part of the current work; nothing changed; the lock names of chips above 0 stay unverified |
-| D7 | The chip hung three times in 34 to 38 hours (`results.md` section 8: about 01:24 and 15:31 on 11-23, and one between 11:03 and 15:19 on 11-24): all with servers that had been up for hours; `/health` was dead in the two of 11-23 and stayed ok in the last one; the last two needed a host reboot. A QB2 exhibition of 9 hours a day needs a request-level watchdog and a recovery path | lead (watchdog, Phase 8); owner accepts the residual risk |
+| D7 | The chip hung four times in about two days (`results.md` sections 8 and 9: about 01:24 and 15:31 on 11-23, one between 11:03 and 15:19 on 11-24, and one at 02:18 on 11-25, after `w3`): `/health` was dead in the two of 11-23 and stayed ok in the 11-24 one until a request came; every one after the first needed a host reboot. **The fourth is the first with a telemetry timeline: healthy samples up to 02:18:12, the device gone from the PCIe bus at 02:18:42, no precursor (temperature 57 C, power 47 W, heartbeat rising): a PCIe link loss, not a thermal or firmware stall; cause not established** (the same host also lost its NIC's link three times; BIOS 0225 of 2024-07-15; the p150a runs Gen5 x8). A QB2 exhibition of 9 hours a day needs a watchdog on the bus state (it sees the loss within 30 s without a request) and a recovery path | lead (watchdog, Phase 8); owner (BIOS update, slot speed Gen4, QB2 recovery path), who accepts the residual risk |
 | D8 | BEVFormer profile, BEVDet 300 ms deadline, YOLOX 100 or 150 ms (the stopgap keeps 100 ms), exhibition with or without GPU, udev 0666 | owner |
 | host stack | keep `tenstorrent-dkms` 2.12.0 and `sfpi` 7.96.0 with the pin in `env.local.sh`, or restore 2.11.0 and 7.71.0 (needs sudo) | owner (he kept it on 2026-11-24) |
 
