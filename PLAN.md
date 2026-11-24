@@ -134,13 +134,15 @@ Phase 4 구현 결과(2026-11-23, 칩 없이 만들고 시험함): 새 머신에
 
 ### Phase 5. Machine 1 리허설
 
-- [ ] 모듈을 돌아가며 TT로 바꾸는 순환 리허설을 한다.
-- [ ] 모델 교체 절차(서버 재시작, 노드 재시작)에 걸리는 시간을 잰다. QB2의 "한 칩만 교체" 장면의 기준이 된다.
+- [x] 모듈을 돌아가며 TT로 바꾸는 순환 리허설을 한다. (2026-11-24 세션 w2: 5개 모듈 3바퀴와 BEVFormer accurate→fast 교체 1회, 칩 단독 사용 26.5분. YOLOX는 3회 모두 `bad_result`)
+- [x] 모델 교체 절차(서버 재시작, 노드 재시작)에 걸리는 시간을 잰다. QB2의 "한 칩만 교체" 장면의 기준이 된다. (Machine 1 기준선, 모듈당 N=3. QB2 장면의 시간이 아니다)
 - [x] 데모 대시보드 초안(칩 배치도, 모듈별 지연)을 만든다. (초안: 모듈별 숫자는 이전 Phase 값이고, Phase 5 측정 칸은 "측정 안 됨"으로 비어 있다)
 
 종료 조건: 아래 QB2 단계로 넘어갈 준비가 끝난다.
 
-Phase 5 준비 결과(2026-11-24, 칩 없이 만들고 시험함, 측정 세션은 아직 안 함): 리허설 도구 `bin/ttaw-rehearsal`(`scripts/tt/ttaw_p5*.py`), 미리 등록한 준비 완료 체크리스트(`config/ttaw_p5_plan.json`, `docs/phase5/README.md` 7절), 대시보드 생성기와 초안(`scripts/tt/ttaw_dashboard.py`, `docs/phase5/dashboard-draft.html`)을 만들었다. 순환 순서는 Diffusion Planner, CenterPoint, YOLOX, BEVDet, BEVFormer(accurate)이고 3바퀴를 돈 뒤 BEVFormer accurate에서 fast로 바꾸는 교체를 한 번 잰다. 통합 launch가 있는 것은 Diffusion Planner와 CenterPoint뿐이고, YOLOX, BEVDet, BEVFormer는 bag 재생에 TT 노드를 붙여 GPU를 숨기고 돌린다. 교체 시간은 서버 정지, 서버 부팅, 첫 요청, 노드 준비 구간으로 나눠 따로 잰다. 칩 없는 시험 5종(612, 424, 114, 697, 588개)이 통과했고, 가짜 서버로 한 예행 시험에서 정상 실행, 교체 중 실패 뒤 복구, 신호로 중단, 칩 잠금 대기가 통과했다. 미충족/미확인: (1) 첫 두 체크박스는 측정 세션을 해야 채울 수 있어 열어 둔다. 어떤 교체 시간도 아직 잰 적이 없다. (2) 2026-11-24 현재 p150a 보드가 응답하지 않는다. 서버를 정상 절차로 내려도 복구되지 않았고, 호스트 재부팅이 필요하다(소유자 작업, sudo). 재부팅 전에는 측정 세션을 시작하지 않는다. (3) 종료 조건(QB2 단계로 넘어갈 준비)은 주장하지 않는다. 준비 완료 판정은 세션 기록에서 코드로 계산하고, 그것도 Machine 1 리허설에 대한 말일 뿐 QB2 하드웨어와 동시 실행에 대한 말이 아니다. 소유자가 정할 것은 `docs/phase5/README.md` 7절 D1~D8과 11절에 있다.
+Phase 5 준비 결과(2026-11-24, 칩 없이 만들고 시험함. 측정은 아래 측정 결과): 리허설 도구 `bin/ttaw-rehearsal`(`scripts/tt/ttaw_p5*.py`), 미리 등록한 준비 완료 체크리스트(`config/ttaw_p5_plan.json`, `docs/phase5/README.md` 7절), 대시보드 생성기와 초안(`scripts/tt/ttaw_dashboard.py`, `docs/phase5/dashboard-draft.html`)을 만들었다. 순환 순서는 Diffusion Planner, CenterPoint, YOLOX, BEVDet, BEVFormer(accurate)이고 3바퀴를 돈 뒤 BEVFormer accurate에서 fast로 바꾸는 교체를 한 번 잰다. 통합 launch가 있는 것은 Diffusion Planner와 CenterPoint뿐이고, YOLOX, BEVDet, BEVFormer는 bag 재생에 TT 노드를 붙여 GPU를 숨기고 돌린다. 교체 시간은 서버 정지, 서버 부팅, 첫 요청, 노드 준비 구간으로 나눠 따로 잰다. 칩 없는 시험 5종(612, 424, 113, 712, 588개)이 통과했고, 가짜 서버로 한 예행 시험에서 정상 실행, 교체 중 실패 뒤 복구, 신호로 중단, 칩 잠금 대기가 통과했다. 
+
+Phase 5 측정 결과(2026-11-24, 세션 w2, `docs/phase5/results.md`): 서버 교체(정지, 부팅, 첫 요청)는 모듈마다 12.6~16.4초이고 칩 해제 1.4~2.1초(1회 4.1초), 서버 부팅은 9.0~11.5초로 PLAN의 "웜 9~13초" 가정이 맞았다. 노드까지 다시 시작하는 전체 시간은 YOLOX 24초, 플래너 37초, CenterPoint 46초, BEVDet 62초, BEVFormer 67초이고 리플레이 모듈은 노드 쪽이 더 오래 걸린다(BEVDet 45초, BEVFormer 51초). 플래너 궤적 주기는 p99 102~105ms(10.00Hz), CenterPoint 처리 시간 중앙값 73.7ms, BEVFormer 서버 왕복 중앙값 191ms다. 사전에 등록한 준비 완료 판정은 **NOT READY**다(실패 R1, R4, R10, R11). (a) YOLOX 3회가 모두 `bad_result`다: 실행마다 한 번, 27번째 요청 즈음에 100ms 응답 시간 초과가 나서 약 0.4초 분량의 검출이 빠진다(80개 중 76개). 원인은 못 찾았고 YOLOX 클라이언트 패치 0003이 동결 파일이라 건드리지 않았다. (b) 이 세션에서는 소유자의 플래너 서버와 RViz가 이미 내려가 있어서(호스트 재부팅) 하니스의 복구 경로와 실행 중인 서버를 내리는 경로가 실제 하드웨어에서 한 번도 실행되지 않았다. 또 재부팅 뒤 데스크톱 업데이터가 `tenstorrent-dkms`를 2.12.0으로, `sfpi`를 7.96.0으로 올려서(로드된 모듈은 2.11.0 그대로) 소유자가 다운그레이드하지 않기로 했고, 이 머신의 고정값만 `TTSERVE_EXPECT_KMD=2.12.0`으로 두었다. 이 세션의 숫자는 그 단서와 함께 읽는다. 종료 조건(QB2 단계로 넘어갈 준비)은 주장하지 않는다. 판정은 코드가 세션 기록에서 계산했고, READY여도 Machine 1 리허설에 대한 말일 뿐 QB2 하드웨어와 동시 실행에 대한 말이 아니다. 소유자가 정할 것은 `docs/phase5/results.md` 6절에 있다.
 
 ## Machine 2 (QB2): 4칩 통합과 데모 (Phase 6~9)
 

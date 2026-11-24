@@ -1575,7 +1575,8 @@ def sec_git_scope():
     entries = [(ln[:2], ln[3:].strip().strip('"')) for ln in st.stdout.splitlines()]
     changed = [p for c, p in entries if c != "!!"]
     ignored = [p for c, p in entries if c == "!!"]
-    allowed = set(PHASE5_PATHS) | {"scripts/tt/test_autoware_tt_docs.py", "PLAN.md"}
+    # the session write-up of the lead (session w2) lives next to the build files
+    allowed = set(PHASE5_PATHS) | {"scripts/tt/test_autoware_tt_docs.py", "PLAN.md", "docs/phase5/results.md", "docs/phase5/w2-report.md", "docs/phase5/dashboard-w2.html"}
     if not changed:
         skip("git scope: only the Phase 5 paths changed", "nothing is uncommitted (the lead committed)")
     else:

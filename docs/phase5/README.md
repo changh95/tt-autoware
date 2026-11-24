@@ -1,6 +1,6 @@
 # Phase 5: Machine 1 cycling rehearsal (`ttaw-rehearsal`) - working page
 
-Written 2026-11-24 for PLAN.md Phase 5 on Machine 1. **No Phase 5 chip session has run. This page describes a tool that was built and tested chip-free, the procedure for the lead, and the pre-registered readiness checklist. It contains no measurement; the result sections at the end are empty on purpose.**
+Written 2026-11-24 for PLAN.md Phase 5 on Machine 1. **This page describes a tool that was built and tested chip-free, the procedure for the lead, and the pre-registered readiness checklist. It contains no measurement; the result sections at the end are empty on purpose. The first chip session (`w2`, 2026-11-24, verdict NOT READY) is written up in `docs/phase5/results.md`; the page below was not edited with results.**
 
 Evidence tags used on this page: **VERIFIED** = seen in this repository, or in the output of a chip-free command run for this page; **REPORTED** = taken from a cited document, from a lane report or from the lead's brief, not re-checked here; **INFERENCE** = derived, not measured; **NOT RUN** = no run exists.
 
@@ -8,10 +8,10 @@ Evidence tags used on this page: **VERIFIED** = seen in this repository, or in t
 
 | Item (PLAN.md Phase 5) | State | Where |
 | --- | --- | --- |
-| 1. Cycling rehearsal that swaps every module to its Tenstorrent backend in turn | The tool is built and was tested chip-free. The rehearsal itself is **NOT RUN**: no server was started or stopped, no chip was opened, no result exists. Only the Diffusion Planner and CenterPoint have an integrated launch; YOLOX, BEVDet and BEVFormer run as bag replay with the TT node, GPU hidden | sections 2, 3, 8 |
-| 2. Measure the model-swap time (server restart plus node restart) | The procedure, the segment definitions and the pre-registered checklist are written. **No swap time was measured by anything in this phase** | sections 5, 7 |
+| 1. Cycling rehearsal that swaps every module to its Tenstorrent backend in turn | **Run once: session `w2`, 2026-11-24, 3 cycles over all five modules plus one BEVFormer `accurate` to `fast` side swap, 26.5 minutes of exclusive chip use.** Four modules have 3 ok runs; YOLOX has 3 `bad_result` runs (a once-per-run timeout, cause not established). Only the Diffusion Planner and CenterPoint have an integrated launch; YOLOX, BEVDet and BEVFormer ran as bag replay with the TT node, GPU hidden. The restore path of the harness was not exercised on hardware | `results.md`, sections 1, 4, 5 |
+| 2. Measure the model-swap time (server restart plus node restart) | **Measured once (N=3 per module, N=1 side swap, Machine 1).** Server part 12.6 to 16.4 s; server plus node restart 24 s (YOLOX) to 67 s (BEVFormer), dominated by the node for the replay modules. Host stack was not the validated one (deviation) | `results.md`, section 2 |
 | 3. Demo dashboard draft (chip layout diagram, per-module latency) | A generator and a committed draft exist. The draft was made without a Phase 5 session: every Phase 5 cell reads "not measured", the reference numbers come from earlier phases with their sources, and the page says DRAFT | `scripts/tt/ttaw_dashboard.py`, `docs/phase5/dashboard-draft.html` |
-| Exit condition (ready to move to the QB2 phases) | **NOT CLAIMED.** The verdict is computed by code from a session directory (section 7); no session exists. Even a computed READY is a statement about the rehearsal, not about QB2 hardware; moving to Phase 6 stays the decision of the lead and the owner | sections 7, 11, 12 |
+| Exit condition (ready to move to the QB2 phases) | **NOT CLAIMED. The computed verdict of `w2` is NOT READY** (failed R1, R4, R10, R11; flags R1b, R6). Even a computed READY is a statement about the rehearsal, not about QB2 hardware; moving to Phase 6 stays the decision of the lead and the owner | `results.md`, section 6 |
 
 ## 1. Scope and honest limits
 

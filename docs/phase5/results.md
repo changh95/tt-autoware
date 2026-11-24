@@ -1,0 +1,97 @@
+# Phase 5 results: Machine 1 cycling rehearsal, session w2 (2026-11-24)
+
+Written by the lead from the computed files of session `w2` (`$TTAW_HOME/logs/p5_w2/`: `results.json`, `readiness.json`, `summary.md`; the report is copied to `docs/phase5/w2-report.md` and the generated page to `docs/phase5/dashboard-w2.html`). Every number below is copied from those files; none was typed from memory. The pre-registered readiness checklist (`docs/phase5/README.md` section 7, fingerprint `1b6523c876619625`, tag `p5-plan`) was not changed after the session began.
+
+## Verdict (computed, not typed)
+
+**NOT READY.** Failed items: R1, R4, R10, R11. Flags raised: R1b, R6.
+
+Scope sentence printed with the verdict: Machine 1, one p150a (chip 0), N=3 cycles, one session, single or few runs; nothing about QB2 hardware, concurrency, accuracy or any Phase 3 criterion. `READY` would have been a statement about the rehearsal, not about QB2 hardware; this verdict is not READY, and moving to Phase 6 stays the decision of the lead and the owner.
+
+| Item | Status | Why |
+| --- | --- | --- |
+| R1 Node runs with the GPU hidden, >= 3 ok per module | FAIL | YOLOX has 0 ok runs of 3. All three were `bad_result` (below). Planner, CenterPoint, BEVDet and BEVFormer have 3 ok runs each |
+| R4 Per-module latency in >= 3 ok runs | FAIL | the same YOLOX runs; the other four modules have all named fields in 3 of 3 runs |
+| R10 The Phase 4 verbs ran for real | FAIL | `down --include-foreign` never ran: the owner's planner server was not running (the host had been rebooted). `warm`, `up` (both forms), `down`, `switch`, `launch planning` and `launch logging` ran for real, rc 0 |
+| R11 Standard session restored | FAIL | the restore did not run (`not_run`): nothing of the owner's was up at the start (the host reboot at 07:56 KST had already closed RViz and the planner server), so the harness had nothing to restore. **The restore code path was therefore never exercised on real hardware.** The standard RViz TT session was brought up by hand afterwards (section 7) |
+| R1b FLAG | raised | the three YOLOX `bad_result` runs are listed with their numbers; no retry was made (design rule) |
+| R6 FLAG | raised | 2 of 16 node cells started with a 1-minute load >= 3.0: `c2.centerpoint.node`, `c3.bevformer.node` |
+| R2, R3, R5, R5b, R7, R9, R12, R13, R14 | PASS | GPU hidden evidence for 16 of 16 node runs; swap times with N; every one of 16 stops verified clean, no mesh reset; boot times reproducible (max/min <= 1.14); side swap complete; dashboard verified; record integrity; scope statements |
+| R8 INFO, D1 to D8 DECISION | open | section 6 |
+
+## 1. What was run
+
+- Session `w2`, `bin/ttaw-rehearsal --session w2 run --cycles 3`, git head `10adb86` (clean tree), 01:35:10 to 02:01:38 UTC. **Exclusive chip use: 26.5 minutes.** 1-minute host load at the first start: 0.47.
+- Order planner, CenterPoint `base`, YOLOX, BEVDet, BEVFormer `accurate`, three cycles, then one side swap BEVFormer `accurate` to `fast` (N=1): 15 swaps and 15 node runs plus the side swap and its node run (16 node runs in all). The cycle-1 planner cell is an entry from an empty chip (no stop).
+- Planner and CenterPoint were integrated launches (`launch planning`, `launch logging`, TT backend, GPU hidden). YOLOX, BEVDet and BEVFormer were bag replays with the TT node in a container without the GPU, **not** integrated launches.
+- Every swap was measured as three separately timed calls (`down`, `up --no-request`, `up` = smoke request) on the harness clock, cross-checked against ttserve's own state file: 16 of 16 cells within 4 s (0.04 to 0.42 s).
+
+**Host stack was not the validated one (deviation, tagged `[numeric]` in the record).** After the 07:56 host reboot the desktop updater (09:14 to 09:16 KST) upgraded `tenstorrent-dkms` 2.11.0 to 2.12.0 and `sfpi` 7.71.0 to 7.96.0. The loaded kernel module is still 2.11.0; the one on disk is 2.12.0, and the `ttserve.sh` pre-flight compares the one on disk, so the first attempt (session `w1`) was refused before anything started. The owner decided not to downgrade (2026-11-24). The pin in force for this machine is `TTSERVE_EXPECT_KMD=2.12.0` in the untracked `$TTAW_HOME/env.local.sh`; the project ini still says 2.11.0. Firmware stayed 19.15.0.0. Boot times, JIT cache behaviour and kernel results of this session carry that caveat when compared with the Phase 2 and Phase 3 numbers. The JIT cache was already populated (all 21 server containers of the session (5 warm boots, 15 swap starts, 1 side swap) logged a 100 % JIT cache hit), so no recompilation happened.
+
+## 2. Swap times (the headline of PLAN.md Phase 5, second box)
+
+Definitions are in `docs/phase5/w2-report.md` (section "Definitions of the swap segments"). `swap_to_node_ready_s` = server stop + server start + first request + operator gap + node start up to the node's ready marker. Values are min / median / max over N cells; the raw lists are in `results.json`. Machine 1, one session, **not statistics**.
+
+| incoming module | N | chip release | server start to /health ok | first request (smoke) | server swap total | node ready | **server + node restart** |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| planner | 3 (2 for stop and totals) | 1.9 s | 9.0 / 9.5 / 9.5 s | 0.5 s | 12.9 / 13.0 / 13.0 s | 24.0 / 24.1 / 26.2 s | 37.0 / 37.1 / 37.1 s |
+| CenterPoint `base` | 3 | 1.4 / 1.6 / 4.1 s | 10.2 / 10.7 / 11.6 s | 0.6 s | 15.5 / 15.7 / 18.2 s | 30.0 / 30.3 / 31.4 s | 45.6 / 46.1 / 49.6 s |
+| YOLOX | 3 | 1.5 / 1.6 / 1.7 s | 9.0 / 9.5 / 10.0 s | 0.6 s | 12.6 / 12.7 / 12.9 s | 11.1 / 11.3 / 11.9 s | 24.0 / 24.1 / 24.6 s |
+| BEVDet | 3 | 1.5 / 1.6 / 1.7 s | 11.5 s | 1.3 s | 16.4 / 16.4 / 16.6 s | 45.0 / 45.3 / 45.6 s | 61.7 / 61.8 / 62.2 s |
+| BEVFormer `accurate` | 3 | 1.6 / 1.8 / 2.1 s | 9.3 / 9.4 / 9.8 s | 2.8 / 2.8 / 3.3 s | 15.0 / 15.2 / 16.2 s | 51.3 / 51.3 / 51.9 s | 66.4 / 67.3 / 67.7 s |
+| side swap `accurate` to `fast` (via `switch`) | 1 | 1.5 s | 9.2 s | n/a (inside `switch`) | 16.9 s | 52.0 s | 69.1 s |
+
+What the table says (and what it does not):
+
+- **The server part of a swap is 12.6 to 16.4 s for every module** (chip release about 1.5 s, boot to /health about 9 to 11.5 s, first request under 1 s except BEVFormer 2.8 to 3.3 s). The PLAN.md assumption "design the swap scene on warm 9 to 13 s" is **confirmed for the boot itself** (9.0 to 11.5 s medians) and slightly exceeded by the whole server swap (12.6 to 16.4 s). Boot times were reproducible across cycles (max/min 1.00 to 1.14; cycle 1 was not slower, because the caches were warm). First measured warm boots of YOLOX, BEVDet and BEVFormer: 9.0 to 11.5 s (this answers the open question of PLAN.md line 120).
+- **The node restart, not the server, dominates the total** for the three replay modules: BEVDet 45 s and BEVFormer 51 s of node start up to the ready marker, against 12.6 to 16.4 s for the server. The replay marker is "the node process is up and waits for camera_info and TF" (plan `ready_marker`); what takes those 45 to 51 s (container start, node initialisation) was not broken down, and an integrated deployment may differ. The planner (24 s) and CenterPoint (30 s) are the integrated stack start (the three AD-API services up, **not** a first output).
+- **First output after a restart is not measured** for the integrated modules. For BEVDet and BEVFormer the first output came 0.61 and 0.71 s after the first image at the recorder, giving a swap-to-first-output estimate of 62.3 and 67.1 to 68.4 s; the bag lead-in (13 and 16 s) is printed apart and is not part of it, and node-internal warm-up that overlaps the lead-in is not included, so these may under-count.
+- The "first request" column is the package's own smoke input (`smoke -n 1`), so a one-off cost for the node's real input shape is not in it (see the YOLOX finding, section 4).
+- The side swap booted `fast` on the JIT cache shared with `accurate` (the `fast` profile was never warmed separately: event `cache_not_warm`). N=1.
+- This is a Machine 1 baseline: a swap stops the only server and nothing else runs. It is **not** the QB2 scene time ("replace one chip, three keep running"); that scene was never run.
+
+## 3. Per-module latency (ok runs, min / median / max over N=3 runs)
+
+Each run replays one input (about 35 s drive or one bag) once, so these are single runs, not a distribution. A p99 over three runs is never computed. These numbers are not accuracy results and are never compared across modules.
+
+| module (mode) | request deadline | numbers |
+| --- | --- | --- |
+| Diffusion Planner (integrated) | 80 ms | `/planning/trajectory` period p50 100.0 ms, p95 101.1 / 101.6 / 102.3, p99 102.3 / 104.3 / 105.0, max 106.1 / 106.5 / 106.8, 10.00 Hz, 0 gaps above 110 ms in all three; the node's `inference_time` median 39.8 / 40.1 / 40.4 ms; time to first motion 2.5 / 2.6 / 2.6 s |
+| CenterPoint `base` (integrated) | 150 ms | node `processing_time` median 73.2 / 73.7 / 76.3 ms (p95 78.6 / 78.8 / 83.0, max 85.6 / 87.5 / 88.9), round trip median 69.2 / 69.8 / 72.4 ms, server total median 62.9 / 63.7 / 66.2 ms, wall period p50 98.8 / 99.4 / 99.5 ms, 100 % non-empty object lists. A p99 is not available (the monitor records none) |
+| BEVDet (replay) | 300 ms (**unmeasured draft**) | output period p50 498.2 / 499.7 / 501.3 ms, max 507.6 / 509.1 / 510.6 ms (14 gaps per run: p99 is the maximum, not reliable below 100); delay after the last image of a set 524.2 / 527.3 / 528.6 ms (includes the hold-back of about one period); 206 objects per frame; per-request latency is not recorded by the script |
+| BEVFormer `accurate` (replay) | 450 ms | output period p50 497.2 / 498.3 / 499.5 ms, max 504.4 / 504.6 / 514.1 ms; round trip median 189.8 / 191.3 / 191.4 ms, server total median 183.2 / 184.1 / 185.1 ms, encode 6.5 / 7.3 / 7.5 ms, request 3.52 MB |
+| YOLOX (replay) | 100 ms | **no ok run** (section 4). Kept from the three `bad_result` runs: output period p50 99.7 / 99.8 / 99.9 ms, round trip median 28.2 / 28.5 / 29.5 ms, server total median 25.8 / 25.9 / 26.8 ms |
+
+All 16 node runs have GPU-hidden evidence PASS (script provenance, `docker inspect` of the live node container, no node process among the `nvidia-smi` compute apps), and every server start shows only `/dev/tenstorrent/0` and no device requests.
+
+## 4. Finding: YOLOX loses about 0.4 s of detections once per run, deterministically
+
+All three YOLOX replays (cycles 1, 2, 3) ended `bad_result` by the replay script's own verdict, and they look the same: one `detection failed: timeout: no reply within 100 ms` line in the node log, 76 of 80 expected outputs, exactly one output gap of 497.5 / 499.6 / 500.0 ms (the rest of the gaps stay at about 100 ms, p99 102.4 to 103.6 ms), and the client state machine going back up afterwards.
+
+What the server log of the first run shows (`$TTAW_HOME/logs/p5_w2/serve/tt-model-yolox-p150-clip6.1795484443.972847455/container.log`): 26 requests were answered on one connection (source port 41304), then no `/predict` for 0.5 s, then the requests continue on a **new connection** (source port 41318). The two warm-up requests before the node started took 34.3 and 29.6 ms, the steady request round trip is about 28 ms, so this is not a slow inference.
+
+**Cause not established.** The pattern (a fixed point in the run, 3 of 3, a new client connection right after the timeout) fits a stale or closed keep-alive connection on the 27th request, but nothing here proves it; the YOLOX client is in `overlay/patches/0003-yolox-tt-backend.patch`, which is frozen (tag `p3c-freeze`), and was not touched. Phase 3b recorded "two unexplained 140 and 214 ms stalls" for the same module; this one is a different size and is reproducible, so it is a better lead. **Consequence for the QB2 scene:** after every YOLOX swap a viewer would see a gap of about 0.4 s in the detections early in the run. Whether this also happens in the integrated traffic-light pipeline is not known. Decision for the owner: unfreeze patch 0003 to investigate, or accept it.
+
+## 5. What was not verified
+
+- **The restore path on real hardware** (`session-end`, `run_rviz_sim.sh` from the harness, R11): it never ran, because nothing of the owner's was up (section 1, R11). It was exercised only against stubs (the two Phase 5 suites, 712 and 588 checks, and the stub dry runs).
+- **The take-down of a running planner server** (`down --include-foreign`, R10), and so the 2 minutes 46 seconds expected for a hung server: never exercised. The earlier hung state needed a host reboot.
+- Cold boots, other chips, concurrent servers, QB2, accuracy, the first output of the integrated modules.
+
+## 6. Decisions and open items (who decides)
+
+| Id | Item | Decider |
+| --- | --- | --- |
+| new | Host stack policy: the desktop updater upgraded `tenstorrent-dkms` and `sfpi` after validation. Keep the machine-local pin `TTSERVE_EXPECT_KMD=2.12.0`, or restore 2.11.0 and 7.71.0 (needs sudo) and `apt-mark hold` them. A reboot will load 2.12.0 | owner |
+| new | YOLOX once-per-run timeout (section 4): unfreeze `0003` to investigate? | owner |
+| new | Close R10 and R11 with a second, short session (`--cycles 1 --side-swap no`) while the standard RViz session is up: it stops RViz and the healthy planner server (about 20 minutes) and then restores them for real | owner picks the time; the lead runs it |
+| D1 | `ttserve.sh` pre-flight refuses a second `tt-model-*` container (blocks four servers on four chips) | owner approves unfreezing; lead implements in Phase 6 |
+| D2, D3, D6 | Chip above 0 never booted; ethernet dispatch on QB2; QB2 layout and numbering | owner (QB2 access), lead |
+| D4 | Host CPU headroom and concurrent-versus-solo latency | lead measures in Phase 6; owner sets the margin |
+| D5 | Chip lock identity: `TTAW_CHIP_LOCK` is `experiments/gr00t.p150a.lock`, but gr00t, pi05 and rldx-1 lock `experiments/gr00t/.p150a.lock`, so the ttserve lock excludes none of them | owner picks the file |
+| D7 | The planner server hung twice on 2026-11-23 (cause unknown; no hang in this session's 21 server boots) | lead investigates; owner accepts the residual risk |
+| D8 | BEVFormer demo profile accurate or fast, BEVDet 300 ms deadline, YOLOX 100 or 150 ms, exhibition with or without GPU, warm-up request after every start, udev 0666. This session's data informs but does not decide them | owner |
+
+## 7. State left behind
+
+The harness left nothing running and nothing stopped (no `tt-model-*` container, `HOLD_HEAVY` removed). At 11:03 KST the standard session was brought up by hand with `scripts/autoware/run_rviz_sim.sh --backend tt --traffic 10 --ped-speed 1.2` (planner server on the TT backend READY in 18.8 s, stack ready after 29 s, RViz on `DISPLAY=:1`; checked afterwards: `rviz2`, `autoware_diffusion_planner_node`, `snap_initialpose.py`, `rviz_assist.py` and the Reset watcher are running, both containers Up); pose, goal, AUTO and the objects added in RViz were lost at the reboot and have to be set again.
