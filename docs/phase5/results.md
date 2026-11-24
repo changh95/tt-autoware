@@ -1,5 +1,7 @@
 # Phase 5 results: Machine 1 cycling rehearsal, session w2 (2026-11-24)
 
+> **Superseded by `results-w3.md` (session `w3`, 2026-11-25, READY WITH FLAGS).** This page is the write-up of the first session `w2` (NOT READY) and its same-day addendum; it is kept as the record.
+
 Written by the lead from the computed files of session `w2` (`$TTAW_HOME/logs/p5_w2/`: `results.json`, `readiness.json`, `summary.md`; the report is copied to `docs/phase5/w2-report.md` and the generated page to `docs/phase5/dashboard-w2.html`). Every number below is copied from those files; none was typed from memory. The pre-registered readiness checklist (`docs/phase5/README.md` section 7, fingerprint `1b6523c876619625`, tag `p5-plan`) was not changed after the session began.
 
 ## Verdict (computed, not typed)
