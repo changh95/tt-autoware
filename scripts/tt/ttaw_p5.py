@@ -3909,15 +3909,19 @@ def next_step_text(ctx, S):
     flags = flags_of(S)
     if not os.path.isfile(S.path("owner_stopped.txt")):
         return "session-begin did not finish", ctx.cmd("session-begin")
-    if not step_done(S, "takedown") or flags.get("restore_done"):
+    if not step_done(S, "takedown"):
         return "the owner's stack is still up", ctx.cmd("takedown")
     cycles, side = int(st.get("cycles") or plan["cycles_default"]), bool(st.get("side_swap", True))
     for it in lib.planned_steps(plan, cycles, side):
-        if it["kind"] == "warm" and not step_done(S, it["step_id"]):
+        if it["kind"] not in ("warm", "swap", "entry", "node") or step_done(S, it["step_id"]):
+            continue
+        if flags.get("restore_done"):
+            # the owner's stack was restored before the planned steps finished: continuing means taking it down again
+            return "the owner's stack was restored before %s was done" % it["step_id"], ctx.cmd("takedown")
+        if it["kind"] == "warm":
             return "warm is not done", ctx.cmd("warm")
-        if it["kind"] in ("swap", "entry", "node") and not step_done(S, it["step_id"]):
-            verb = "swap" if it["kind"] in ("swap", "entry") else "run-node"
-            return "%s is not done" % it["step_id"], ctx.cmd("%s %s%s" % (verb, it["module"], "" if it["cycle"] is None else " --cycle %d" % it["cycle"]))
+        verb = "swap" if it["kind"] in ("swap", "entry") else "run-node"
+        return "%s is not done" % it["step_id"], ctx.cmd("%s %s%s" % (verb, it["module"], "" if it["cycle"] is None else " --cycle %d" % it["cycle"]))
     if not step_done(S, "final.stop") or flags.get("restore_pending"):
         return "the cycles are done", ctx.cmd("session-end")
     return "the session is complete", ctx.cmd("report")
@@ -4170,6 +4174,12 @@ def unexpected_error(ctx, exc):
                 S.echo = echo
             try:
                 S.event("note", text="traceback", tb=tb[-1500:])
+            except Exception:
+                pass
+            try:
+                # session-end --restore-only writes exit_code 0 afterwards; the crash stays visible in its own fields
+                S.update(exit_code=lib.EXIT_STEP_FAILED, crash_exit_code=lib.EXIT_STEP_FAILED, crash_verb=ctx.verb,
+                         crash_error="%s: %s" % (type(exc).__name__, exc), crash_utc=lib.iso())
             except Exception:
                 pass
     except Exception:

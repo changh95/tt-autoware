@@ -1449,6 +1449,8 @@ def sec_resume_by_hand():
     check(set(want) <= got, "drive --resume: every planned step has a record at the end", str(sorted(set(want) - got)))
     check(k.running() == [CONTAINERS["planner"], "ttaw-aw-viz"] and not os.path.exists(k.pending_file()), "drive --resume: ends restored")
     check("next:" in res["status"].out and res["status"].rc == 0, "status prints next:")
+    nxt = [ln for ln in res["status"].out.splitlines() if ln.startswith("next:")]
+    check(bool(nxt) and " report" in nxt[-1] and "takedown" not in nxt[-1], "status on a finished and restored session suggests report, not takedown", str(nxt))
     check(res["status"].out.splitlines()[0].startswith("session") or "OWNER STACK DOWN" not in res["status"].out, "status after the restore does not say OWNER STACK DOWN", res["status"].out[:200])
 
 
@@ -1669,6 +1671,12 @@ def sec_units():
         check(s["dirty"] is False and "/info" in (s["superseded"] or ""), "mesh_prior_state: a server that reached /info after the stop clears it (and says so)", str(s))
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    probs = guard_probe(REPO, {"AUTOWARE_TT_TTSERVE": "/usr/bin/env"})
+    check(any("AUTOWARE_TT_TTSERVE" in x and "under" in x for x in probs), "fake_guard: AUTOWARE_TT_TTSERVE outside the temp directory is refused", str(probs[:2]))
+    plan_ = json.load(open(PLAN_PATH))
+    reps = [(m, v["recipe"]["argv"]) for m, d in plan_["modules"].items() for v in ([d["alt_recipes"]["replay"]] if d.get("alt_recipes", {}).get("replay") else [])]
+    reps += [(m, d["recipe"]["argv"]) for m, d in plan_["modules"].items() if d.get("node_mode") == "replay" and d.get("recipe")]
+    check(len(reps) >= 4 and all("--tt-url" in a and "{url}" in a for _m, a in reps), "every replay recipe (centerpoint replay included) passes --tt-url {url}", str([m for m, a in reps if "--tt-url" not in a]))
 
 
 def sec_mesh_prior():
@@ -1736,6 +1744,9 @@ def sec_hand_crash():
     check("OWNER STACK DOWN" in res["status"].out, "status says OWNER STACK DOWN", res["status"].out[:300])
     e = res["end"]
     b = res["restored"]
+    sj = tk.jload(os.path.join(k.sdir(sid), "session.json"), {})
+    check(sj.get("crash_exit_code") == 4 and sj.get("crash_verb") == "takedown" and "MemoryError" in str(sj.get("crash_error")),
+          "after the error session.json records the crash (crash_exit_code 4, the verb, the error) and the later restore-only does not erase it", str(sj)[:300])
     check(e.rc == 0 and not b["pending"] and b["flags"].get("restore_done") is True and b["running"] == [CONTAINERS["planner"], "ttaw-aw-viz"],
           "`session-end --restore-only` brings the owner's stack back", "%s %s" % (repr(e)[-400:], b))
 
@@ -2077,9 +2088,9 @@ def sec_recipes_real_scripts():
         if key == "bevformer":
             check("--ready-regex" not in " ".join(argv) and "bevformer tt: ready" not in r.out, "real bevformer: the recipe never waits for the 'bevformer tt: ready' line (deadlock)")
     alt = PLAN["modules"]["centerpoint"]["alt_recipes"]["replay"]
-    argv = expand(alt["recipe"]["argv"], {"bag": os.path.join(home, "data", "bags", alt["bag"]["name"]), "label": "c1-cp", "out": os.path.join(tmp, "out_cp")})
+    argv = expand(alt["recipe"]["argv"], {"bag": os.path.join(home, "data", "bags", alt["bag"]["name"]), "label": "c1-cp", "out": os.path.join(tmp, "out_cp"), "url": urls["centerpoint"]})
     r = sh(argv + ["--dry-run"])
-    check(r.rc == 0 and "--backend tt" in r.out, "real centerpoint replay option: replay_cp.sh --dry-run accepts the recipe argv", repr(r)[-400:])
+    check(r.rc == 0 and "--backend tt" in r.out and urls["centerpoint"] in r.out, "real centerpoint replay option: replay_cp.sh --dry-run accepts the recipe argv and uses the plan's server URL", repr(r)[-400:])
     # --- the integrated launches: the CLI's delegation equals the recipe
     for key, verb_args in (("planner", ["launch", "planning", "--backend", "tt"]), ("centerpoint", ["launch", "logging", "--backend", "tt", "--profile", "base"])):
         rec = PLAN["modules"][key]["recipe"]["argv"]

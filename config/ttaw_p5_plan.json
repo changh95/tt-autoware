@@ -232,6 +232,8 @@
               "{bag}",
               "--backend",
               "tt",
+              "--tt-url",
+              "{url}",
               "--profile",
               "base",
               "--label",

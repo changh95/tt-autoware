@@ -986,7 +986,7 @@ def parse_flags(argv):
     pos, flags, i = [], {}, 0
     valued = ("--backend", "--tt-url", "--param-file", "--label", "--out", "--rate", "--stack", "--profile", "--name", "--route", "--wait",
               "--drive-timeout", "--tt-timeout-ms", "--src", "--dst", "--server-url", "--timeout-ms", "--image-format", "--jpeg-quality",
-              "--score-thre", "--ref-time-source")
+              "--score-thre", "--ref-time-source", "--traffic", "--ped-speed")
     while i < len(argv):
         a = argv[i]
         if a in valued and i + 1 < len(argv):

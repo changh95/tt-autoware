@@ -129,7 +129,7 @@ COMPLETED_STATUSES = ("ok", "bad_result")      # the first completed attempt of 
 STEP_KINDS = ("swap", "entry", "warm", "node", "stop", "takedown", "restore")
 FLAG_NAMES = ("viz_stopped", "planner_stopped", "planner_stop_unclean", "hold_created", "restore_pending", "restore_done")
 TOP_MUTABLE = ("t_exclusive_start", "t_exclusive_end", "exit_code", "finished_utc", "chain_pins", "owner_start", "git",
-               "settings", "plan", "deviations")      # `fake` is fixed at creation
+               "settings", "plan", "deviations", "crash_exit_code", "crash_verb", "crash_error", "crash_utc")      # `fake` is fixed at creation
 SESSION_SUBDIRS = ("steps", "console", "serve", "nodes", "owner", "restore")
 
 # placeholders a recipe template may use (filled by the verbs): {label} {out} {url} {param} {bag} {home} {layout}
@@ -817,6 +817,8 @@ def fake_guard(env, fake_flag, argv_sets=(), models=INI_MODELS):
     elif _real(ttserve) == _real(os.path.join(repo_root(), "scripts", "tt", "ttserve.sh")):
         problems.append("AUTOWARE_TT_TTSERVE is the REAL scripts/tt/ttserve.sh: a fake session must never use it")
     tmp = tempfile.gettempdir()
+    if ttserve and os.path.isfile(ttserve) and not _under(os.path.dirname(os.path.abspath(ttserve)), tmp):
+        problems.append("--fake needs AUTOWARE_TT_TTSERVE under %s (got %s)" % (tmp, ttserve))
     for name in FAKE_PATH_ENV:
         value = env.get(name)
         if not value:
