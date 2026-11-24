@@ -763,6 +763,48 @@ def planned_steps(plan, cycles=None, side_swap=True):
     return steps
 
 
+# ------------------------------------------------------------------------------------------ host stack versions
+SFPI_VALIDATED = "7.71.0"      # the host SFPI of the validated stack (docs/phase0/tt-stack-update.md); information only, ttserve.sh has no pin for it
+
+
+def read_host_stack(run=None):
+    """The kernel-module version on disk (what ttserve.sh pre-flight compares: `modinfo -F version tenstorrent`), the version of the module
+    that is LOADED (/sys/module/tenstorrent/version) and the installed SFPI package. Files and package metadata only: the chip is never opened.
+    Each value is None when it cannot be read."""
+    run = run or subprocess.run
+
+    def cmd(argv):
+        try:
+            p = run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=15)
+            return (p.stdout or "").strip() or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    loaded = None
+    try:
+        with open("/sys/module/tenstorrent/version", "r") as fh:
+            loaded = fh.read(64).strip() or None
+    except OSError:
+        pass
+    return {"kmd_disk": cmd(["modinfo", "-F", "version", "tenstorrent"]), "kmd_loaded": loaded, "sfpi": cmd(["dpkg-query", "-W", "-f=${Version}", "sfpi"])}
+
+
+def host_stack_verdict(stack, expect_kmd):
+    """(status, text) of the host-stack row. FAIL when ttserve.sh pre-flight would refuse (the module on disk is not the pinned version; an empty
+    pin skips it, like TTSERVE_EXPECT_KMD=); WARN when the loaded module differs from the one on disk or the SFPI is not the validated one."""
+    disk, loaded, sfpi = stack.get("kmd_disk"), stack.get("kmd_loaded"), stack.get("sfpi")
+    parts = ["kernel module on disk %s, loaded %s (pinned %s)" % (disk or "?", loaded or "?", expect_kmd or "none"), "SFPI %s (validated stack: %s)" % (sfpi or "?", SFPI_VALIDATED)]
+    if expect_kmd and disk and disk != expect_kmd:
+        return "FAIL", ("the ttserve.sh pre-flight would REFUSE every server start: " + "; ".join(parts) +
+                        ". Something changed the host stack after it was validated (an apt upgrade of tenstorrent-dkms or sfpi?). Restoring the pinned versions needs sudo "
+                        "(the owner); skipping the pin with TTSERVE_EXPECT_KMD= is a decision about an unvalidated stack, not made by this tool")
+    notes = []
+    if disk and loaded and disk != loaded:
+        notes.append("the module on disk is not the loaded one (a reboot would load %s)" % disk)
+    if sfpi and sfpi != SFPI_VALIDATED:
+        notes.append("the SFPI differs from the validated one: kernel JIT results may differ (record it with the numbers)")
+    return ("WARN" if notes else "PASS"), "; ".join(parts) + ("; " + "; ".join(notes) if notes else "")
+
+
 # ----------------------------------------------------------------------------------------------- fake guard
 FAKE_ONLY_ENV = ("TTAW_P5_NODE_SCRIPTS", "TTAW_P5_RUN_RVIZ_SIM", "TTAW_P5_CLOCK_FILE")
 FAKE_ENV_PREFIX = "TTAW_P5_FAKE_"

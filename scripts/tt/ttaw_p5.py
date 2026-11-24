@@ -799,6 +799,7 @@ ROW_DOC = (
     ("chip.gr00t_lock", "experiments/gr00t/.p150a.lock: inode, holders, age of .device_guard.log"),
     ("chip.lock_identity", "TTAW_CHIP_LOCK is the file the other chip users lock (decision D5; WARN with the text when it is not)"),
     ("chip.pins", "firmware and kernel-module pins from the cached reading (file read only; the chip is never read)"),
+    ("chip.host_stack", "the kernel module on disk (modinfo, what the ttserve.sh pre-flight compares) against its pin, the loaded module and the installed SFPI (package metadata only); FAIL = ttserve would refuse every start"),
     ("chip.mesh_state", "the newest ttserve stop log does not say 'mesh is still dirty ... reboot the HOST' (an unclean stop BEFORE this session; "
                         "log files only, the chip is never read); FAIL unless a host boot or a later server boot superseded it, or --ack-dirty-mesh"),
     ("owner.planner", "the owner's planner server: /health, last POST /predict, verdict hung|healthy|unknown (information)"),
@@ -1239,6 +1240,20 @@ def row_pins(ctx, R, st):
               ", %.0f h old" % (age / 3600.0) if age is not None else ""), {"firmware": fw, "kmd": kmd})
 
 
+def row_host_stack(ctx, R, st):
+    """The live host stack against the pins: the cached firmware reading in chip.pins is hours old and says nothing about a package upgrade that
+    happened since (2026-11-24: tenstorrent-dkms 2.11.0 -> 2.12.0 and sfpi 7.71.0 -> 7.96.0 by the desktop updater made the ttserve.sh pre-flight
+    refuse every start, after the take-down had begun). Reads `modinfo` and package metadata only."""
+    if ctx.fake:
+        R.add("chip.host_stack", "SKIP", doc_of("chip.host_stack"), "fake session")
+        return
+    cfg = ctx.cfg()
+    expect = ctx.env["TTSERVE_EXPECT_KMD"] if "TTSERVE_EXPECT_KMD" in ctx.env else cfg.host["expect_kmd"]
+    stack = lib.read_host_stack()
+    status, text = lib.host_stack_verdict(stack, expect)
+    R.add("chip.host_stack", status, doc_of("chip.host_stack"), text, stack)
+
+
 def row_mesh_state(ctx, R, st):
     """The chip may already be in the state 'mesh still dirty, reboot the host before the next boot' from an unclean stop that happened
     BEFORE this tool looked (the owner's planner server, a stop of an earlier session). Nothing else flags it: the take-down skips a stop of
@@ -1529,7 +1544,7 @@ CHECK_ROW_FUNCS = (
     ("cli.plan", row_cli_plan), ("cli.status", row_cli_status), ("cli.cache_check", row_cli_cache),
     ("containers.running", row_containers), ("hold.heavy", row_hold), ("host.load", row_load), ("host.disk", row_disk),
     ("host.rmem", row_rmem), ("chip.users", row_chip_users), ("chip.lock_file", row_chip_lock_file),
-    ("chip.gr00t_lock", row_gr00t_lock), ("chip.lock_identity", row_lock_identity), ("chip.pins", row_pins),
+    ("chip.gr00t_lock", row_gr00t_lock), ("chip.lock_identity", row_lock_identity), ("chip.pins", row_pins), ("chip.host_stack", row_host_stack),
     ("chip.mesh_state", row_mesh_state), ("owner.planner", row_owner_planner), ("data.bags", row_data_bags), ("data.sample_rosbag", row_data_sample),
     ("data.maps", row_data_maps), ("data.ml_models", row_data_models), ("data.stock_params", row_data_stock),
     ("data.hf_weights", row_data_hf), ("param.makers", row_param_makers), ("nodes.dry_run", row_nodes_dry),
