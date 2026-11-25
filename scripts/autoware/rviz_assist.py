@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rviz_assist.py - make the planning simulator's RViz session useful: goal clicks, dummy cars, pedestrians, traffic, collision report.
 
-Run inside the Autoware container (run_rviz_sim.sh does it). Eight things, each a fix for something the stock tools do not do:
+Run inside the Autoware container (run_rviz_sim.sh does it). Nine things, each a fix for something the stock tools do not do:
 
 1. 2D Goal Pose does nothing once a route exists.
    With a route already SET, the routing adaptor turns the click into a REROUTE request (/api/routing/change_route_points). The planner
@@ -34,7 +34,8 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Eight things, each 
    through pedestrians. Not covered: right of way at junctions (two cars may block each other; the stuck rule resolves it), lane changes, overtaking.
    When the ego is moved by a 2D Pose Estimate, the traffic cars within 15 m of its new position are replaced. "Delete All Objects" also removes
    the traffic and it stays away; bring it back with
-     ros2 topic pub --once /ttaw/traffic/count std_msgs/msg/Int32 '{data: 10}'     (0 removes it again)
+     ros2 topic pub --once /ttaw/traffic/count std_msgs/msg/Int32 '{data: 10}'     (0 removes it again; a lower number removes the farthest cars)
+   Buses and walking pedestrians are added the same way (item 9).
 
 5. Collision report. The simulator has no collision model: the ego drives through whatever the planner does not avoid and nothing says so.
    The node compares the ego footprint (3.79 m ahead of base_link, 1.1 m behind, half width 0.95 m) with every object of
@@ -63,19 +64,54 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Eight things, each 
    remove every dummy car and pedestrian (Delete All Objects). A goal click that was still being worked on is dropped. The mode stays STOP. The next
    2D Pose Estimate puts the car back, starts the traffic again and becomes the start pose; then set a goal and press AUTO. --no-reset turns it off.
 
-  python3 /ttaw_scripts/rviz_assist.py [--traffic 10] [--stuck-timeout 10] [--seed N] [--ped-speed 1.2] [--no-ped-avoid] [--no-goal] [--no-cars] [--no-collision] [--no-loc-recover]
+9. Only cars roamed the map; buses and pedestrians had to be clicked in one by one. The scene now also has, by default, --buses 2 dummy buses
+   (10.5 x 2.5 m, the size of RViz's "2D Dummy Bus") that roam like the traffic cars (random lanes, IDM distance keeping to cars, the ego and
+   pedestrians, the stuck rule; 3 to 6 m/s; not within 30 m of the ego or its start pose) and --pedestrians 6 dummy pedestrians that walk by
+   themselves: about a third of the new ones cross the road at a crosswalk of the map (2 m before its near end to 2 m beyond its far end; at most
+   a third of them cross at a time, a crosswalk is used again after 20 s, no crossing starts with a vehicle within 15 m of it), the others walk
+   25 to 80 m along a road edge, 1.2 m outside the curb (a map without crosswalks gets crossings straight across a lane instead, with a WARN
+   line). At the end of its route a pedestrian walks on: along the road edge after a crossing, round the corner or across a crosswalk that
+   starts there after a road edge. They are driven like the pedestrians of item 3 (ped_walk.py: around vehicles), at 0.9 to 1.5 m/s, start at
+   least 20 m from the ego and its start pose, 8 m from vehicles and 3 m from other pedestrians, and are replaced when there is nothing to walk
+   on to (within 30 m of the ego a pedestrian at a dead end walks back instead), when they make no headway for 6 s (they do not turn around),
+   are pushed 6 m off their route, leave the map or take more than twice their walking time (the 300 m limit of item 3 is for pedestrians
+   added in RViz only).
+   A bus swings out of its lane in a turn: a traffic car or bus of the scene next to a vehicle longer than 6 m also stops when its footprint a
+   moment ahead would come within 0.3 m of the other body and that body's centre is ahead of its own, or that body stands, or comes the other
+   way (of two moving the same way, one goes on; a bus and an oncoming car in a tight turn may wait for each other until the stuck rule
+   replaces them). Vehicles added in RViz are not held by this rule.
+   --scene off|light|demo sets the three counts at once (light: 5 cars, 1 bus, 3 pedestrians; demo: 10, 2, 6 = the defaults); an explicit
+   --traffic/--buses/--pedestrians wins. Without --scene, --map-relay 0 --pcd-relay 0 (no RViz: run_obstacle_scenes.sh, the headless Phase 2
+   'traffic' scene) makes buses and pedestrians default to 0, as that scene was measured; the start-up line says so. At runtime, like the traffic:
+     ros2 topic pub --once /ttaw/buses/count std_msgs/msg/Int32 '{data: 2}'          (0 removes them and keeps them away)
+     ros2 topic pub --once /ttaw/pedestrians/count std_msgs/msg/Int32 '{data: 6}'
+   Delete All Objects keeps all three away until their topic is set again; RViz Reset removes them and the next 2D Pose Estimate brings back the
+   numbers before the reset (or the last number sent while the car was parked); while the reset deletes, nothing new is added. New objects are
+   added one per second (buses every 2 s), with back-off up to 30 s while no free spot is found; never more than the target (a lower target
+   removes the farthest at once; at most 100 cars, 20 buses, 50 pedestrians). Every --stats-every minutes (default 5) one "scene after ... h"
+   line logs the live/target counts, what was added and removed since the start and why, and the size of the node's tables.
+   The scene code must not stop the node: a failure in it is logged once with its traceback and turns that kind (buses or pedestrians) off for
+   good (also 20 failing pedestrians within 10 minutes); cars, goal, reset and collision report go on. Any other failure in the 10 Hz loop is
+   logged once per place in the code and the loop goes on (the summary line counts the failed ticks). Rules and tests: scene_seed.py,
+   test_scene_seed.py, test_rviz_scene.py (this node with stubbed ROS on the sample map). --no-cars also turns the buses off, --no-ped-avoid the
+   pedestrians. With --buses 0 --pedestrians 0 and no pedestrians or long vehicles added in RViz, the traffic cars are what they were before.
+
+  python3 /ttaw_scripts/rviz_assist.py [--traffic 10] [--buses 2] [--pedestrians 6] [--scene off|light|demo] [--stats-every 5]
+                                       [--stuck-timeout 10] [--seed N] [--ped-speed 1.2] [--no-ped-avoid] [--no-goal] [--no-cars] [--no-collision] [--no-loc-recover]
                                        [--map-relay 3.0] [--pcd-relay 6.0] [--map FILE] [--max-dist 5.0] [--route-wait 2.5]
                                        [--no-reset] [--reset-ego park|start] [--park "x y z yaw"] [--home "x y z yaw"] [--reset-file /ttaw_logs/rviz_reset.trigger]
 """
 import argparse
 import bisect
 import collections
+import contextlib
 import math
 import os
 import random
 import signal
 import threading
 import time
+import traceback
 
 import lanelet2
 import rclpy
@@ -96,6 +132,7 @@ from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Empty, Int32
 from visualization_msgs.msg import Marker, MarkerArray
 
+import scene_seed as ss                                                # next to this file too: the scene rules (docstring item 9)
 from ped_walk import Watchdog, ped_heading                            # next to this file (the script directory is on sys.path)
 
 DEFAULT_MAP = "/root/autoware_data/maps/sample-map-planning/lanelet2_map.osm"
@@ -104,8 +141,13 @@ RELIABLE = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPol
 LATCHED = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 EGO_FRONT, EGO_REAR, EGO_HALF_W = 3.79, 1.1, 0.95          # sample_vehicle, base_link = rear axle
 CAR_DIMS = (4.0, 1.8, 1.8)
+BUS_DIMS = (10.5, 2.5, 3.5)                                # RViz's "2D Dummy Bus" defaults
+PED_DIMS = (0.6, 0.6, 2.0)                                 # RViz's "2D Dummy Pedestrian" (a cylinder)
+SCENE_FOLLOWER = {"traffic": "car", "bus": "bus"}          # Follower.kind of the scene vehicles -> scene_seed kind
+TRIM_NAMES = {"car": "traffic car(s)", "bus": "bus(es)", "ped": "pedestrian(s)"}
 IDM_A, IDM_B, IDM_T, IDM_S0 = 2.0, 3.0, 1.2, 2.0           # IDM: max acceleration, comfortable braking, time headway, standstill gap
 LOOK = 70.0                                                # m ahead on the own path that are searched for obstacles
+LONG_BODY = 6.0                                            # m: a vehicle longer than this (a bus) also gets the footprint check in leader()
 PED_MAX_WALK = 300.0                                       # m: a walking pedestrian is removed after this distance (the map is smaller)
 LOC = LocalizationInitializationState
 LABEL_NAMES = {ObjectClassification.CAR: "car", ObjectClassification.TRUCK: "truck", ObjectClassification.BUS: "bus",
@@ -270,6 +312,28 @@ class Lanes:
             out += c
         return Path(out)
 
+    def scene_geometry(self):
+        """plain lists for scene_seed.PedRoutes: the drivable lanelets with their bounds (in the driving direction) and the crosswalks.
+        self.subtype_unread counts the lanelets whose subtype could not be read (then a missing crosswalk may be a reading problem)"""
+        self.subtype_unread = 0
+
+        def attr(prim, key):
+            try:
+                return str(prim.attributes[key])
+            except Exception:                                 # no such attribute
+                if key == "subtype":
+                    self.subtype_unread += 1
+                return ""
+
+        def pts(ls):
+            return [(p.x, p.y, p.z) for p in ls]
+        roads = [dict(id=ll.id, centre=self.centre(ll), left=pts(ll.leftBound), right=pts(ll.rightBound), left_id=ll.leftBound.id,
+                      right_id=ll.rightBound.id, left_virtual=attr(ll.leftBound, "type") == "virtual",
+                      right_virtual=attr(ll.rightBound, "type") == "virtual") for ll in self.roads]
+        crosswalks = [dict(id=ll.id, centre=self.centre(ll)) for ll in self.map.laneletLayer
+                      if attr(ll, "subtype") == "crosswalk" and len(ll.centerline) >= 2]
+        return roads, crosswalks
+
 
 class Agent:
     """something a car must not hit: centre pose, footprint, speed along its heading"""
@@ -290,12 +354,14 @@ class Follower:
 
 
 class Walker:
-    """a dummy pedestrian that walks at its goal heading and goes around vehicles (ped_walk.py); added in RViz"""
+    """a dummy pedestrian that walks at its goal heading and goes around vehicles (ped_walk.py); added in RViz (kind 'user') or by the scene
+    (kind 'scene': it follows `route`, see scene_seed.follow)"""
 
-    def __init__(self, key, msg, x, y, z, yaw, v0, now):
+    def __init__(self, key, msg, x, y, z, yaw, v0, now, kind="user", route=None, walk=None, deadline=None):
         self.key, self.msg = key, msg
+        self.kind, self.route, self.walk, self.deadline, self.s = kind, route, walk, deadline, 0.0
         self.x, self.y, self.z = x, y, z
-        self.goal_yaw, self.yaw, self.v0 = yaw, yaw, v0
+        self.goal_yaw, self.yaw, self.v0, self.v = yaw, yaw, v0, v0
         d = msg.shape.dimensions
         self.r = min(0.5, max(0.2, 0.5 * max(d.x, d.y)))      # body radius from the shape RViz sent (0.6 x 0.6 gives 0.3)
         self.side = None                                      # +1 / -1 while it goes around something, see ped_heading
@@ -324,18 +390,53 @@ class Assist(Node):
         self.lanes = Lanes(a.map)
         self.get_logger().info(
             f"map {a.map}: {len(self.lanes.map.laneletLayer)} lanelets ({len(self.lanes.roads)} drivable); goal fallback {'off' if a.no_goal else 'on'}, "
-            f"lane-following cars {'off' if a.no_cars else 'on'}, pedestrian speed {a.ped_speed} m/s, traffic {a.traffic} cars (seed {self.seed}), "
+            f"lane-following cars {'off' if a.no_cars else 'on'}, pedestrian speed {a.ped_speed} m/s, traffic {a.traffic} cars, {a.buses} buses, "
+            f"{a.pedestrians} pedestrians (seed {self.seed}{f'; {a.scene_note}' if getattr(a, 'scene_note', '') else ''}), "
             f"collision report {'off' if a.no_collision else 'on'}")
         self.lock = threading.Lock()
         self.followers = {}                                   # uuid bytes -> Follower
-        self.walkers = {}                                     # uuid bytes -> Walker (pedestrians added in RViz, driven here)
-        self.spawned = collections.deque(maxlen=500)          # ids of the traffic cars this node added (their ADD comes back on the topic)
-        self.traffic_target = 0 if a.no_cars else a.traffic
+        self.walkers = {}                                     # uuid bytes -> Walker (pedestrians added in RViz or by the scene, driven here)
+        self.spawned = collections.deque(maxlen=500)          # ids of the objects this node added (their ADD comes back on the topic)
+        # the wanted numbers of traffic cars, buses and scene pedestrians (scene_seed.Targets; Delete All / Reset / 2D Pose Estimate rules there)
+        self.targets = ss.Targets({"car": a.traffic, "bus": a.buses, "ped": a.pedestrians},
+                                  disabled=(("car", "bus") if a.no_cars else ()) + (("ped",) if a.no_ped_avoid else ()))
         self.t_start = time.monotonic()
         self.t_spawn = 0.0
+        # the scene (docstring item 9): own random streams, so the cars of a seed do not depend on the buses and pedestrians
+        self.rng_bus = random.Random(f"{self.seed}:bus")
+        self.rng_ped = random.Random(f"{self.seed}:ped")
+        self.ped_routes = None
+        if not a.no_ped_avoid:
+            try:
+                self.ped_routes = ss.PedRoutes(*self.lanes.scene_geometry())
+                pr = self.ped_routes
+                at_crosswalks = any(t.startswith("crosswalk") for t, _ in pr.crossings)
+                self.get_logger().info(f"scene pedestrians: {len(pr.crossings)} crossings {'at crosswalks' if at_crosswalks else 'across lanes'}, "
+                                       f"{len(pr.sidewalks)} road-edge pieces ({sum(q.length for q in pr.sidewalks):.0f} m)")
+                if not at_crosswalks:
+                    why = (f"the subtype of {self.lanes.subtype_unread} lanelets could not be read" if self.lanes.subtype_unread
+                           else "the map has no crosswalk lanelet")
+                    self.get_logger().warn(f"scene pedestrians: no crosswalk ({why}): they cross lanes at random places instead")
+                if not pr.crossings and not pr.sidewalks:
+                    self.ped_routes = None
+            except Exception as exc:                          # a map this code does not understand must not stop the node
+                self.get_logger().error(f"scene pedestrians: no walking routes from the map ({exc!r})\n{traceback.format_exc()}")
+                self.ped_routes = None
+            if self.ped_routes is None:
+                self.targets.disable("ped")
+                self.get_logger().warn("scene pedestrians are off: the map gave no place to walk")
+        self.spawn_backoff = {"bus": ss.Backoff(2.0, 30.0, self.t_start + 4.0), "ped": ss.Backoff(1.0, 30.0, self.t_start + 5.0)}
+        self.stats = ss.Stats(a.stats_every * 60.0, self.t_start)
+        self.scene_errors = set()                             # the scene code sites whose failure was logged (each traceback once)
+        self.tick_errors, self.tick_failures = set(), 0       # the same for the 10 Hz loop as a whole (at most 50 sites), and how often it failed
+        self.ped_breaker = ss.Breaker(20, 600.0)              # 20 failing scene pedestrians within 10 min turn the scene pedestrians off
+        self.spawn_hold = False                               # a reset is deleting every object: no new object and no pose update until it is done
+        self.delete_all_seen = False                          # on_object has seen a DELETE_ALL (the reset waits for its own)
         self.pub = self.create_publisher(SimulatedObject, "/simulation/dummy_perception_publisher/object_info", RELIABLE)
         self.create_subscription(SimulatedObject, "/simulation/dummy_perception_publisher/object_info", self.on_object, RELIABLE)
         self.create_subscription(Int32, "/ttaw/traffic/count", self.on_count, RELIABLE)
+        self.create_subscription(Int32, "/ttaw/buses/count", lambda m: self.on_count(m, "bus"), RELIABLE)
+        self.create_subscription(Int32, "/ttaw/pedestrians/count", lambda m: self.on_count(m, "ped"), RELIABLE)
         self.create_timer(0.1, self.tick)
         # what is around
         self.ego = None                                       # (x, y, yaw, v)
@@ -376,8 +477,6 @@ class Assist(Node):
         self.reset_lock = threading.Lock()                    # held while a reset runs
         self.park = self.parse_home(a.park)                   # where a reset parks the ego (off the map)
         self.parked = False                                   # the ego was parked by a reset and no 2D Pose Estimate has put it back yet
-        self.traffic_pending = False                          # a reset removed the traffic: it comes back with the next 2D Pose Estimate
-        self.traffic_restore = 0
         self.pub_route = self.create_publisher(LaneletRoute, "/planning/mission_planning/route", LATCHED)
         self.reset_file_mtime = self.reset_mtime()            # a trigger file that is already there is old news
         if not a.no_reset:
@@ -484,13 +583,14 @@ class Assist(Node):
 
     def on_initialpose(self, m):
         """every 2D Pose Estimate (the raw click, then the lane-snapped one of snap_initialpose.py) is the new start pose: the last one wins.
-        It also puts the car back after a reset parked it, and the traffic starts again"""
+        It also puts the car back after a reset parked it, and the traffic (cars, buses, pedestrians) starts again"""
         self.parked = False
-        if self.traffic_pending:
-            self.traffic_pending = False
-            self.traffic_target = self.traffic_restore
-            if self.traffic_target:
-                self.get_logger().info(f"reset: the car is placed again, the traffic starts again ({self.traffic_target} cars)")
+        if self.targets.pose_estimate():
+            t = self.targets.target
+            if any(t.values()):
+                self.get_logger().info(f"reset: the car is placed again, the traffic starts again ({t['car']} cars, {t['bus']} buses, {t['ped']} pedestrians)")
+            for kind in ss.KINDS:
+                self.trim(kind, "2D Pose Estimate after a reset")   # never more than the target (normally nothing to remove)
         if self.a.home:
             return
         p = m.pose.pose
@@ -595,19 +695,25 @@ class Assist(Node):
 
     def reset_objects(self):
         """remove every dummy object like the Delete All Objects button; the traffic starts again with the next 2D Pose Estimate (start mode: at once)"""
-        if not self.traffic_pending:
-            self.traffic_restore = self.traffic_target        # a second reset must not forget the target while the traffic is waiting
         m = SimulatedObject()
         m.header.frame_id = "map"
         m.header.stamp = self.get_clock().now().to_msg()
         m.action = SimulatedObject.DELETE_ALL
-        self.pub.publish(m)
-        time.sleep(0.5)                                       # on_object sees it and sets the traffic target to 0
-        if self.a.reset_ego == "start":
-            self.traffic_pending = False
-            self.traffic_target = self.traffic_restore
-        else:
-            self.traffic_pending = True
+        try:                                                  # the hold is released whatever happens (else tick() would stand still for good)
+            with self.lock:
+                # the 10 Hz loop must not add an object between here and the moment on_object has seen the DELETE_ALL: its ADD could reach the
+                # dummy publisher after the DELETE_ALL, the echo would clear it from the tables, and it would drive on in a straight line for good
+                self.spawn_hold = True
+                self.delete_all_seen = False
+                self.targets.reset_begin()                    # a second reset must not forget the targets while the traffic is waiting
+                self.targets.delete_all()
+                self.pub.publish(m)
+            time.sleep(0.5)                                   # on_object sees it and clears the tables
+            if not self.wait_for(lambda: self.delete_all_seen, 2.5):
+                self.get_logger().warn("reset: the DELETE_ALL did not come back within 3 s")
+        finally:
+            self.targets.reset_end(self.a.reset_ego == "start")
+            self.spawn_hold = False
 
     # ---- goal fallback ------------------------------------------------------------------------------------------------------------
     def on_route(self, m):
@@ -723,6 +829,10 @@ class Assist(Node):
         x, y, _, yaw = f.path.pose_at(f.s)
         return Agent(f.key.hex()[:8] + "-own", x, y, yaw, f.length, f.width, f.v, ObjectClassification.CAR)
 
+    @staticmethod
+    def walker_agent(w):
+        return Agent(w.key.hex()[:8] + "-own", w.x, w.y, w.yaw, 2.0 * w.r, 2.0 * w.r, w.v, ObjectClassification.PEDESTRIAN)
+
     def all_agents(self):
         ag = list(self.perc) if time.monotonic() - self.perc_t < 1.0 else []
         e = self.ego_agent()
@@ -730,26 +840,75 @@ class Assist(Node):
             ag.append(e)
         with self.lock:
             ag += [self.follower_agent(f) for f in self.followers.values()]
+            # the pedestrians this node drives, also where the perception does not publish them (far from the ego): the cars brake for them
+            ag += [self.walker_agent(w) for w in self.walkers.values()]
         return ag
 
     # ---- dummy objects ------------------------------------------------------------------------------------------------------------
-    def on_count(self, m):
-        if self.a.no_cars:
+    def on_count(self, m, kind="car"):
+        """/ttaw/traffic/count, /ttaw/buses/count, /ttaw/pedestrians/count (std_msgs/Int32)"""
+        n = self.targets.set(kind, m.data)
+        if n is None:
+            if kind != "car":                                 # --no-cars ignored the traffic count silently, as before
+                self.get_logger().info(f"{ss.TOPICS[kind]} ignored: the scene {ss.NAMES[kind]} are off (--no-cars / --no-ped-avoid / no walking routes, "
+                                       f"or turned off after a failure)")
             return
-        self.traffic_target = max(0, int(m.data))
-        self.get_logger().info(f"traffic target set to {self.traffic_target} cars")
-        if self.traffic_target == 0:
-            self.remove_traffic("traffic count 0")
+        self.get_logger().info(f"traffic target set to {n} cars" if kind == "car" else f"{ss.NAMES[kind]} target set to {n}")
+        self.trim(kind, f"{'traffic' if kind == 'car' else ss.NAMES[kind]} count {n}")
 
-    def remove_traffic(self, why):
-        with self.lock:
-            keys = [k for k, f in self.followers.items() if f.kind == "traffic"]
+    def scene_items(self, kind):
+        """[(key, x, y)] of the scene objects of one kind, in the order they were added (call with self.lock held)"""
+        if kind == "ped":
+            return [(k, w.x, w.y) for k, w in self.walkers.items() if w.kind == "scene"]
+        fk = "traffic" if kind == "car" else "bus"
+        return [(k, *f.path.pose_at(f.s)[:2]) for k, f in self.followers.items() if f.kind == fk]
+
+    def trim(self, kind, why):
+        """remove the scene objects of a kind above its target: all of them for 0 (in the order they were added), else the farthest from the ego"""
+        with self.scene_guard(() if kind == "car" else (kind,), f"removing {ss.NAMES[kind]} above the target"):
+            ego = (self.ego[0], self.ego[1]) if self.ego is not None else None
+            with self.lock:
+                keys = self.targets.trim(kind, self.scene_items(kind), ego)
+                for k in keys:
+                    self.followers.pop(k, None)
+                    self.walkers.pop(k, None)
             for k in keys:
-                self.followers.pop(k, None)
-        for k in keys:
-            self.send_delete(k)
-        if keys:
-            self.get_logger().info(f"removed {len(keys)} traffic car(s): {why}")
+                self.send_delete(k)
+            if keys:
+                self.stats.remove(kind, "count", len(keys))
+                self.get_logger().info(f"removed {len(keys)} {TRIM_NAMES[kind]}: {why}")
+
+    @contextlib.contextmanager
+    def scene_guard(self, kinds, what):
+        """the scene code (docstring item 9) must never stop the node (an exception in a callback ends rclpy's spin): a failure is logged once
+        with its traceback and the scene kinds in `kinds` are turned off for good. Not to be entered with self.lock held when kinds is not empty"""
+        try:
+            yield
+        except Exception as exc:
+            self.scene_failed(kinds, what, exc)
+
+    def scene_failed(self, kinds, what, exc=None):
+        log = self.get_logger()
+        if what not in self.scene_errors:
+            self.scene_errors.add(what)
+            log.error(f"scene: {what} failed" + (f": {exc!r}\n{traceback.format_exc()}" if exc is not None else ""))
+        off = [k for k in kinds if k not in self.targets.disabled]
+        for k in off:
+            self.targets.disable(k)
+        if off:
+            log.error(f"scene: the {' and '.join(ss.NAMES[k] for k in off)} are turned off for good (cars and everything else go on; "
+                      f"restart rviz_assist.py to get them back)")
+            for k in off:
+                self.trim(k, "turned off")                    # guarded itself; the kind is disabled already, so no recursion
+
+    def live_counts(self):
+        """scene objects per kind (call with self.lock held)"""
+        n = {k: 0 for k in ss.KINDS}
+        for f in self.followers.values():
+            if f.kind in SCENE_FOLLOWER:
+                n[SCENE_FOLLOWER[f.kind]] += 1
+        n["ped"] = sum(1 for w in self.walkers.values() if w.kind == "scene")
+        return n
 
     def shutdown_cleanup(self):
         """the dummy publisher keeps moving an object in a straight line when nobody updates it: remove the cars this node drives"""
@@ -774,26 +933,41 @@ class Assist(Node):
     def on_object(self, m):
         key = bytes(m.id.uuid)
         if m.action == SimulatedObject.DELETE_ALL:
+            self.delete_all_seen = True
+            gone = {}
             with self.lock:
+                with self.scene_guard((), "counting the scene objects"):
+                    gone = self.live_counts()
                 self.followers.clear()
                 self.walkers.clear()
-            if self.reset_lock.locked():
+            resetting = self.reset_lock.locked()
+            for kind, n in gone.items():
+                self.stats.remove(kind, "reset" if resetting else "delete_all", n)
+            before = self.targets.delete_all()
+            if resetting:
                 self.get_logger().info("reset: every dummy object is removed")
-            elif self.traffic_target:
-                self.get_logger().info("Delete All Objects: the traffic is gone and stays away (ros2 topic pub --once /ttaw/traffic/count "
-                                       "std_msgs/msg/Int32 '{data: 10}' brings it back)")
-            self.traffic_target = 0
+            else:
+                if before["car"]:
+                    self.get_logger().info("Delete All Objects: the traffic is gone and stays away (ros2 topic pub --once /ttaw/traffic/count "
+                                           "std_msgs/msg/Int32 '{data: 10}' brings it back)")
+                if before["bus"] or before["ped"]:
+                    self.get_logger().info(f"Delete All Objects: the buses and pedestrians stay away too (ros2 topic pub --once /ttaw/buses/count "
+                                           f"std_msgs/msg/Int32 '{{data: {before['bus'] or ss.DEFAULTS['bus']}}}', the same with /ttaw/pedestrians/count "
+                                           f"'{{data: {before['ped'] or ss.DEFAULTS['ped']}}}' brings them back)")
             return
         if m.action == SimulatedObject.DELETE:
             with self.lock:
-                self.followers.pop(key, None)
-                self.walkers.pop(key, None)
+                f = self.followers.pop(key, None)
+                w = self.walkers.pop(key, None)
+            kind = SCENE_FOLLOWER.get(f.kind) if f is not None else "ped" if w is not None and w.kind == "scene" else None
+            if kind:
+                self.stats.remove(kind, "other")              # deleted by somebody else (this node pops its own before it sends DELETE)
             return
         if m.action != SimulatedObject.ADD or m.movement_model != SimulatedObject.STRAIGHT_LINE:
             return
         with self.lock:
             if key in self.followers or key in self.spawned:
-                return                                        # our own traffic car
+                return                                        # our own traffic car, bus or pedestrian
         p = m.initial_state.pose_covariance.pose
         v = m.initial_state.twist_covariance.twist.linear.x
         x, y, yaw = p.position.x, p.position.y, yaw_of(p.orientation)
@@ -839,33 +1013,35 @@ class Assist(Node):
         self.get_logger().info(f"vehicle at ({x:.1f}, {y:.1f}) v={v:.1f} -> lanelet {ll.id}, follows the lane for {path.length:.0f} m")
 
     # ---- traffic ------------------------------------------------------------------------------------------------------------------
-    def clear_at(self, x, y, others):
+    def clear_at(self, x, y, others, rule=ss.VEHICLE["car"], home=None):
         e = self.ego
-        if e is not None and math.hypot(e[0] - x, e[1] - y) < 25.0:
-            return False
-        return all(math.hypot(a.x - x, a.y - y) > 12.0 for a in others)
+        return ss.spot_clear(x, y, (e[0], e[1]) if e is not None else None, [(a.x, a.y) for a in others], rule["ego_r"], rule["r"], home)
 
-    def spawn_traffic(self):
+    def spawn_traffic(self, kind="car"):
+        """one roaming car (kind 'car', the --traffic cars) or bus ('bus', docstring item 9) on a random lane -> True when it was added"""
+        rule = ss.VEHICLE[kind]
+        rng = self.rng if kind == "car" else self.rng_bus     # the cars keep the stream they always had for a seed
+        home = (self.home[0], self.home[1]) if kind != "car" and self.home is not None else None
         others = self.all_agents()
         for _ in range(30):
-            ll = self.rng.choice(self.lanes.roads)
+            ll = rng.choice(self.lanes.roads)
             pts = self.lanes.centre(ll)
             total = Path(pts).length
             if total < 6.0:
                 continue
-            pr = project(pts, *self.point_on(pts, self.rng.uniform(0.0, total * 0.7)))
+            pr = project(pts, *self.point_on(pts, rng.uniform(0.0, total * 0.7)))
             x, y, yaw = pr[3], pr[4], pr[6]
-            if not self.clear_at(x, y, others):
+            if not self.clear_at(x, y, others, rule, home):
                 continue
             # a random walk over the lanes often ends in a dead end: of a few walks keep the longest, so the cars do not vanish at once
-            path = max((self.lanes.chain(ll, pr, 1500.0, self.rng) for _ in range(6)), key=lambda p: p.length)
-            if path.length < 150.0:
+            path = max((self.lanes.chain(ll, pr, 1500.0, rng) for _ in range(6)), key=lambda p: p.length)
+            if path.length < rule["min_path"]:
                 continue
-            v0 = self.rng.uniform(4.0, 8.0)
+            v0 = rng.uniform(*rule["speed"])
             m = SimulatedObject()
             m.header.frame_id = "map"
             m.header.stamp = self.get_clock().now().to_msg()
-            key = bytes(self.rng.getrandbits(8) for _ in range(16))
+            key = bytes(rng.getrandbits(8) for _ in range(16))
             m.id.uuid = list(key)
             m.action = SimulatedObject.ADD
             m.movement_model = SimulatedObject.STRAIGHT_LINE
@@ -874,17 +1050,64 @@ class Assist(Node):
             pose.position.x, pose.position.y, pose.position.z = x0, y0, z0
             pose.orientation.z, pose.orientation.w = math.sin(yaw0 / 2.0), math.cos(yaw0 / 2.0)
             m.initial_state.twist_covariance.twist.linear.x = 0.8 * v0
-            m.classification.label, m.classification.probability = ObjectClassification.CAR, 1.0
+            m.classification.label = ObjectClassification.CAR if kind == "car" else ObjectClassification.BUS
+            m.classification.probability = 1.0
             m.shape.type = Shape.BOUNDING_BOX
-            m.shape.dimensions.x, m.shape.dimensions.y, m.shape.dimensions.z = CAR_DIMS
+            m.shape.dimensions.x, m.shape.dimensions.y, m.shape.dimensions.z = CAR_DIMS if kind == "car" else BUS_DIMS
             m.max_velocity, m.min_velocity = v0 + 1.0, -0.1
-            f = Follower(key, "traffic", m, path, v0, 0.8 * v0, time.monotonic())
+            f = Follower(key, "traffic" if kind == "car" else "bus", m, path, v0, 0.8 * v0, time.monotonic())
             with self.lock:
+                if self.spawn_hold:
+                    return False                              # a reset is deleting everything (see reset_objects)
                 self.followers[key] = f
                 self.spawned.append(key)
-            self.pub.publish(m)
+                self.pub.publish(m)
+            self.stats.add(kind)
             return True
         return False
+
+    def spawn_pedestrian(self, now, target):
+        """one walking pedestrian of the scene (docstring item 9; where: scene_seed.PedRoutes) -> True when it was added"""
+        agents = self.all_agents()
+        vehicles = [(a.x, a.y) for a in agents if a.label != ObjectClassification.PEDESTRIAN]
+        peds = [(a.x, a.y) for a in agents if a.label == ObjectClassification.PEDESTRIAN]
+        with self.lock:
+            crossing = sum(1 for w in self.walkers.values() if w.walk == "cross")
+        ego = (self.ego[0], self.ego[1]) if self.ego is not None else None
+        home = (self.home[0], self.home[1]) if self.home is not None else None
+        got = self.ped_routes.pick(self.rng_ped, now, ego, home, vehicles, peds, crossing, max(1, target // 3))
+        if got is None:
+            return False
+        route, walk, tag = got
+        v0 = self.rng_ped.uniform(*ss.PED_SPEED)
+        x, y, z = route.point(0.0)
+        yaw = route.heading(0.0)
+        m = SimulatedObject()
+        m.header.frame_id = "map"
+        m.header.stamp = self.get_clock().now().to_msg()
+        key = bytes(self.rng_ped.getrandbits(8) for _ in range(16))
+        m.id.uuid = list(key)
+        m.action = SimulatedObject.ADD
+        m.movement_model = SimulatedObject.STRAIGHT_LINE
+        pose = m.initial_state.pose_covariance.pose
+        pose.position.x, pose.position.y, pose.position.z = x, y, z
+        pose.orientation.z, pose.orientation.w = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+        m.initial_state.twist_covariance.twist.linear.x = v0
+        m.classification.label, m.classification.probability = ObjectClassification.PEDESTRIAN, 1.0
+        m.shape.type = Shape.CYLINDER
+        m.shape.dimensions.x, m.shape.dimensions.y, m.shape.dimensions.z = PED_DIMS
+        m.max_velocity, m.min_velocity = v0 + 1.0, -0.1
+        w = Walker(key, m, x, y, z, yaw, v0, now, kind="scene", route=route, walk=walk, deadline=now + ss.ped_deadline(route, v0))
+        with self.lock:
+            if self.spawn_hold:
+                return False                                  # a reset is deleting everything (see reset_objects)
+            self.walkers[key] = w
+            self.spawned.append(key)
+            self.pub.publish(m)
+        if walk == "cross":
+            self.ped_routes.note_crossing(tag, now)
+        self.stats.add("ped")
+        return True
 
     @staticmethod
     def point_on(pts, s):
@@ -894,12 +1117,35 @@ class Assist(Node):
     # ---- the 10 Hz loop -----------------------------------------------------------------------------------------------------------
     def leader(self, f, agents):
         """(gap, speed of the obstacle along our path) of the nearest obstacle ahead on the path of f, or (None, 0)"""
-        px, py, _, _ = f.path.pose_at(f.s)
+        px, py, _, pyaw = f.path.pose_at(f.s)
         own = f.key.hex()[:8] + "-own"
         best = (None, 0.0)
+        # farthest path point project_near below can return (whole segments past f.s + LOOK) and the lateral test: an object farther from us
+        # than that cannot pass the tests, so it is skipped before the projection (same result, less work with many objects)
+        n = len(f.path.s)
+        s_far = f.path.s[min(bisect.bisect_right(f.path.s, f.s + LOOK), n - 2) + 1] if n > 1 else 0.0
+        reach = max(2.0, s_far - f.s) + 0.5 + f.width / 2.0
+        # a long vehicle (a bus) swings out of its lane in a turn, and a body beside it is not "ahead on the path" for the rule below: a scene
+        # vehicle (traffic car or bus) in a pair with a vehicle longer than LONG_BODY stops when its footprint a moment ahead would come within
+        # 0.3 m of the other body and that body's centre is ahead of its own, or it stands, or it comes the other way (two moving the same way:
+        # one goes on; two that hold each other are replaced by the stuck rule). Vehicles added in RViz are not held by it
+        body = None
         for a in agents:
-            if a.key == own or math.hypot(a.x - px, a.y - py) < 1.5 + 0.2 * f.v:
+            d = math.hypot(a.x - px, a.y - py)
+            if a.key == own or d < 1.5 + 0.2 * f.v:
                 continue                                      # ourselves (also as seen by the perception)
+            if (f.kind in SCENE_FOLLOWER and (f.length > LONG_BODY or a.length > LONG_BODY) and d < 0.5 * (f.length + a.length) + 3.0 + f.v
+                    and ((a.x - px) * math.cos(pyaw) + (a.y - py) * math.sin(pyaw) > 0.0 or abs(a.v) < 0.2 or math.cos(a.yaw - pyaw) < -0.5)):
+                if body is None:
+                    body = tuple(rect(bx, by, byaw, f.length / 2.0, f.length / 2.0, f.width / 2.0)
+                                 for bx, by, _, byaw in (f.path.pose_at(f.s), f.path.pose_at(f.s + max(1.5, f.v))))   # now, a moment ahead
+                other = rect(a.x, a.y, a.yaw, a.length / 2.0, a.length / 2.0, a.width / 2.0)
+                g_ahead = sat_gap(body[1], other)
+                if g_ahead < 0.3 and g_ahead < sat_gap(body[0], other) - 1e-3:
+                    best = (0.0, 0.0)
+                    continue
+            if d > reach + 0.5 * (a.length + a.width) + 1.2 * abs(a.v):
+                continue
             # an object that is moving across the path is also looked at where it will be soon
             tests = [(a.x, a.y)]
             if abs(a.v) > 0.5:
@@ -922,6 +1168,24 @@ class Assist(Node):
         return best
 
     def tick(self):
+        """the 10 Hz loop. An exception in it must not end rclpy's spin (and with it the node): it is logged once per place in the code with its
+        traceback (and counted in the summary line), and the next tick runs again"""
+        if self.spawn_hold:
+            return                                            # a reset is deleting every object (reset_objects): nothing to move or add
+        try:
+            self.tick_body()
+        except Exception as exc:
+            self.tick_failures += 1
+            frames = traceback.extract_tb(exc.__traceback__)
+            own = [f for f in frames if os.path.abspath(f.filename) == os.path.abspath(__file__)]   # the deepest place in this file
+            frame = (own or frames)[-1]
+            site = f"{frame.name}:{frame.lineno}"
+            if site not in self.tick_errors and len(self.tick_errors) < 50:
+                self.tick_errors.add(site)
+                self.get_logger().error(f"the 10 Hz loop failed in {site}: {exc!r} (logged once for this place; the loop goes on)\n"
+                                        f"{traceback.format_exc()}")
+
+    def tick_body(self):
         now = time.monotonic()
         agents = self.all_agents()
         jump = self.ego is not None and (self.ego_prev is None or math.hypot(self.ego[0] - self.ego_prev[0], self.ego[1] - self.ego_prev[1]) > 15.0)
@@ -952,10 +1216,10 @@ class Assist(Node):
             out.id.uuid = list(key)
             if f.s >= f.path.length - 1.0:
                 out.action = SimulatedObject.DELETE
-                done.append((key, "reached the end of its route"))
-            elif f.kind == "traffic" and f.stuck_since is not None and now - f.stuck_since > self.a.stuck_timeout:
+                done.append((key, "reached the end of its route", f.kind, "end"))
+            elif f.kind in SCENE_FOLLOWER and f.stuck_since is not None and now - f.stuck_since > self.a.stuck_timeout:
                 out.action = SimulatedObject.DELETE
-                done.append((key, f"stuck for {self.a.stuck_timeout:g} s"))
+                done.append((key, f"stuck for {self.a.stuck_timeout:g} s", f.kind, "stuck"))
             else:
                 x, y, z, yaw = f.path.pose_at(f.s)
                 out.action = SimulatedObject.MODIFY
@@ -969,31 +1233,96 @@ class Assist(Node):
             self.pub.publish(out)
         if done:
             with self.lock:
-                for key, _ in done:
+                for key, _, _, _ in done:
                     self.followers.pop(key, None)
-            for _, why in done:
-                self.get_logger().info(f"a vehicle {why}: removed")
+            for _, why, fk, reason in done:
+                self.get_logger().info(f"a {'bus' if fk == 'bus' else 'vehicle'} {why}: removed")
+                if fk in SCENE_FOLLOWER:
+                    self.stats.remove(SCENE_FOLLOWER[fk], reason)
         # keep the traffic at its target, one new car per second, after the first 3 s
         if now - self.t_start > 3.0 and now - self.t_spawn > 1.0:
             with self.lock:
                 n = sum(1 for f in self.followers.values() if f.kind == "traffic")
-            if n < self.traffic_target and self.lanes.roads:
+            if n < self.targets.target["car"] and self.lanes.roads:
                 self.t_spawn = now
-                if self.spawn_traffic() and n + 1 == self.traffic_target:
-                    self.get_logger().info(f"traffic: {self.traffic_target} cars are driving")
+                if self.spawn_traffic() and n + 1 == self.targets.target["car"]:
+                    self.get_logger().info(f"traffic: {self.targets.target['car']} cars are driving")
+        self.tick_scene(now)
         self.tick_walkers(now, agents)
         if not self.a.no_collision:
             self.collision_check(now, agents)
 
+    def tick_scene(self, now):
+        """the buses and pedestrians of the scene (docstring item 9): one new one when it is due (Backoff), and the summary line"""
+        t = self.targets.target
+        for kind in ("bus", "ped"):
+            if not t[kind]:
+                continue
+            with self.scene_guard((kind,), f"adding {'a bus' if kind == 'bus' else 'a pedestrian'}"):
+                with self.lock:
+                    live = self.live_counts()[kind]
+                if live < t[kind] and self.spawn_backoff[kind].due(now):
+                    if kind == "bus":
+                        ok = bool(self.lanes.roads) and self.spawn_traffic("bus")
+                    else:
+                        ok = self.ped_routes is not None and self.spawn_pedestrian(now, t["ped"])
+                    self.spawn_backoff[kind].record(ok, now)
+                    if not ok:
+                        self.stats.spawn_failed(kind)
+                    elif live + 1 == t[kind]:
+                        self.get_logger().info(f"scene: {t[kind]} {ss.NAMES[kind]} are {'driving' if kind == 'bus' else 'walking'}")
+        if self.stats.due(now):
+            with self.scene_guard((), "the scene summary line"):
+                with self.lock:
+                    live = self.live_counts()
+                    user = {"vehicles": sum(1 for f in self.followers.values() if f.kind == "user"),
+                            "pedestrians": sum(1 for w in self.walkers.values() if w.kind == "user")}
+                    sizes = {"vehicles": len(self.followers), "pedestrians": len(self.walkers), "id ring": f"{len(self.spawned)}/{self.spawned.maxlen}",
+                             "collision memory": len(self.hits), "crossing memory": len(self.ped_routes.last_cross) if self.ped_routes else 0,
+                             "failed ticks": self.tick_failures}
+                self.get_logger().info(self.stats.line(now, live, dict(t), user, sizes))
+
+    def scene_walk(self, w, now, vehicles):
+        """a scene pedestrian: head for its route (scene_seed.follow) -> None, or (reason, text) when it is to be replaced"""
+        goal, w.s, state = ss.follow(w.route, w.x, w.y, w.s)
+        if state == "end":                                    # walk on: along the road edge after a crossing, across a crosswalk after a road edge
+            with self.lock:
+                crossing = sum(1 for o in self.walkers.values() if o.walk == "cross" and o is not w)
+            ego = (self.ego[0], self.ego[1]) if self.ego is not None else None
+            home = (self.home[0], self.home[1]) if self.home is not None else None
+            nxt = self.ped_routes.next_route(self.rng_ped, now, w.x, w.y, w.z, w.walk, w.route.heading(w.route.length), ego, home, vehicles,
+                                             crossing, max(1, self.targets.target["ped"] // 3))
+            if nxt is None and ego is not None and math.hypot(w.x - ego[0], w.y - ego[1]) < ss.VANISH_R:
+                back = self.ped_routes.continuation(self.rng_ped, w.x, w.y, w.z, None)     # a dead end near the ego: walk back, do not vanish
+                nxt = (back, "walk", "road edge") if back is not None else None
+            if nxt is not None:
+                w.route, w.walk, w.deadline = nxt[0], nxt[1], now + ss.ped_deadline(nxt[0], w.v0)
+                if nxt[1] == "cross":
+                    self.ped_routes.note_crossing(nxt[2], now)
+                goal, w.s, state = ss.follow(w.route, w.x, w.y, 0.0)
+        if state == "end":
+            return "end", "reached the end of its route"
+        if state == "off_route":
+            return "off_route", f"was pushed more than {ss.MAX_DEV:g} m off its route"
+        if not self.ped_routes.index.on_map(w.x, w.y):
+            return "off_map", "left the map"
+        if now > w.deadline:
+            return "too_old", "took more than twice its walking time"
+        w.goal_yaw = goal
+        w.z = w.route.point(w.s)[2]
+        return None
+
     def tick_walkers(self, now, agents):
-        """10 Hz: move every pedestrian added in RViz along its goal heading, around vehicles and the ego; re-send its pose like the cars"""
+        """10 Hz: move every walking pedestrian (added in RViz: along its goal heading; of the scene: along its route) around vehicles and the ego;
+        re-send its pose like the cars"""
         with self.lock:
             items = list(self.walkers.items())
         if not items:
             return
         obstacles = [(a.x, a.y, a.yaw, a.length, a.width) for a in agents
                      if a.label != ObjectClassification.PEDESTRIAN and all(map(math.isfinite, (a.x, a.y, a.yaw, a.length, a.width)))]
-        done = []
+        vehicles = [(ob[0], ob[1]) for ob in obstacles]
+        done, tripped = [], False
         for key, w in items:
             dt = min(now - w.t, 0.3)
             w.t = now
@@ -1002,21 +1331,32 @@ class Assist(Node):
             out.header.stamp = self.get_clock().now().to_msg()
             out.id.uuid = list(key)
             try:
-                yaw, w.side = ped_heading(w.x, w.y, w.goal_yaw, w.r, obstacles, w.side, step=w.v0 * dt)
+                gone = self.scene_walk(w, now, vehicles) if w.route is not None else None
+                if gone is None:
+                    yaw, w.side = ped_heading(w.x, w.y, w.goal_yaw, w.r, obstacles, w.side, step=w.v0 * dt)
             except Exception as exc:                          # one bad pedestrian must not stop the 10 Hz loop (traffic, goal, collision report)
-                self.get_logger().error(f"pedestrian at ({w.x:.1f}, {w.y:.1f}): {exc!r}: removed")
+                if w.kind == "scene":                         # the first one with its traceback; many within a minute turn them off (below)
+                    self.scene_failed((), "moving a scene pedestrian", exc)
+                    tripped |= self.ped_breaker.record(now)
+                else:
+                    self.get_logger().error(f"pedestrian at ({w.x:.1f}, {w.y:.1f}): {exc!r}: removed")
+                gone = ("failed", "failed")
+            if gone is not None:
                 out.action = SimulatedObject.DELETE
                 self.pub.publish(out)
-                done.append((key, "failed"))
+                done.append((key, gone[1], w.kind, gone[0]))
                 continue
             verdict = w.dog.update(w.x, w.y, now)
+            if verdict == "turn" and w.route is not None:
+                verdict = "give_up"                           # a scene pedestrian is replaced elsewhere instead of turning around
             if verdict == "turn":
                 w.goal_yaw = math.atan2(-math.sin(w.goal_yaw), -math.cos(w.goal_yaw))
                 w.side = None
                 self.get_logger().info(f"pedestrian at ({w.x:.1f}, {w.y:.1f}) makes no headway between vehicles: turns around")
-            if w.moved > PED_MAX_WALK or verdict == "give_up":
+            far = w.route is None and w.moved > PED_MAX_WALK  # a scene pedestrian has no distance limit (routes, deadlines and the watchdog end it)
+            if far or verdict == "give_up":
                 out.action = SimulatedObject.DELETE
-                done.append((key, f"walked {PED_MAX_WALK:g} m" if w.moved > PED_MAX_WALK else "was stuck between vehicles"))
+                done.append((key, f"walked {PED_MAX_WALK:g} m" if far else "was stuck between vehicles", w.kind, "end" if far else "stuck"))
             else:
                 if yaw is None:
                     v = 0.0                                   # enclosed by vehicles on every side: wait until one moves
@@ -1029,6 +1369,7 @@ class Assist(Node):
                     w.y += v * dt * math.sin(yaw)
                     w.moved += v * dt
                 w.waiting = yaw is None
+                w.v = v
                 out.action = SimulatedObject.MODIFY
                 pose = out.initial_state.pose_covariance.pose
                 pose.position.x, pose.position.y, pose.position.z = w.x, w.y, w.z
@@ -1040,10 +1381,14 @@ class Assist(Node):
             self.pub.publish(out)
         if done:
             with self.lock:
-                for key, _ in done:
+                for key, _, _, _ in done:
                     self.walkers.pop(key, None)
-            for _, why in done:
-                self.get_logger().info(f"a pedestrian {why}: removed")
+            for _, why, kind, reason in done:
+                self.get_logger().info(f"a {'scene ' if kind == 'scene' else ''}pedestrian {why}: removed")
+                if kind == "scene":
+                    self.stats.remove("ped", reason)
+        if tripped:
+            self.scene_failed(("ped",), f"moving the scene pedestrians: {self.ped_breaker.n} failures within {self.ped_breaker.window:g} s")
 
     def replace_near_ego(self):
         x, y, _, _ = self.ego
@@ -1054,7 +1399,22 @@ class Assist(Node):
         for k in keys:
             self.send_delete(k)
         if keys:
+            self.stats.remove("car", "ego", len(keys))
             self.get_logger().info(f"the ego was moved: {len(keys)} traffic car(s) within 15 m were replaced")
+        with self.scene_guard(("bus", "ped"), "replacing the buses and pedestrians near the ego"):   # (radii: scene_seed)
+            with self.lock:
+                more = {kind: ss.near_keys(self.scene_items(kind), (x, y), r)
+                        for kind, r in (("bus", ss.VEHICLE["bus"]["replace_r"]), ("ped", ss.PED_REPLACE_R))}
+                for k in more["bus"] + more["ped"]:
+                    self.followers.pop(k, None)
+                    self.walkers.pop(k, None)
+            for k in more["bus"] + more["ped"]:
+                self.send_delete(k)
+            if more["bus"] or more["ped"]:
+                self.stats.remove("bus", "ego", len(more["bus"]))
+                self.stats.remove("ped", "ego", len(more["ped"]))
+                self.get_logger().info(f"the ego was moved: {len(more['bus'])} bus(es) within {ss.VEHICLE['bus']['replace_r']:g} m and "
+                                       f"{len(more['ped'])} pedestrian(s) within {ss.PED_REPLACE_R:g} m were replaced")
 
     # ---- collision report ---------------------------------------------------------------------------------------------------------
     def collision_check(self, now, agents):
@@ -1111,9 +1471,10 @@ def main():
     ap.add_argument("--max-dist", type=float, default=5.0, help="an added vehicle farther than this from every lane keeps the straight-line movement")
     ap.add_argument("--ped-speed", type=float, default=1.2, help="speed [m/s] of a pedestrian added with speed 0 (0 = leave it standing)")
     ap.add_argument("--no-ped-avoid", action="store_true", help="a pedestrian keeps the stock straight-line movement and walks through vehicles")
-    ap.add_argument("--traffic", type=int, default=10, help="number of roaming dummy cars (0 = none)")
-    ap.add_argument("--stuck-timeout", type=float, default=10.0, help="a traffic car that stands (below 0.2 m/s) this many seconds is replaced")
-    ap.add_argument("--seed", type=int, default=None, help="random seed of the traffic (default: random, logged)")
+    ss.add_args(ap)                                           # --traffic, --buses, --pedestrians, --scene, --stats-every
+    ap.add_argument("--stuck-timeout", type=float, default=10.0, help="a traffic car or bus that stands (below 0.2 m/s) this many seconds is replaced")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="random seed of the traffic (default: random, logged; buses and pedestrians use streams derived from it)")
     ap.add_argument("--no-goal", action="store_true", help="do not take over goal clicks the planner refused as reroute")
     ap.add_argument("--no-cars", action="store_true", help="no lane-following cars at all (also no traffic)")
     ap.add_argument("--no-collision", action="store_true", help="no collision report")
@@ -1129,6 +1490,7 @@ def main():
     ap.add_argument("--route-wait", type=float, default=2.5, help="seconds to wait for the normal reaction to a goal click before taking over")
     ap.add_argument("--goal-tol", type=float, default=8.0, help="a route whose goal is this close to the click counts as set by the click")
     a, ros_args = ap.parse_known_args()
+    ss.resolve_counts(a)                                      # explicit count > --scene preset > default; ints from here on
     for opt, val in (("--home", a.home), ("--park", a.park)):
         if val:
             try:

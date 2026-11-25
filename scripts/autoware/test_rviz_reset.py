@@ -206,7 +206,10 @@ check(rp.count("self.home") == 1 and "self.park" in rp, "reset_pose reads the st
 check("LaneletRoute" in src.split("def reset_route")[1].split("def reset_objects")[0] and "pub_route.publish" in src, "reset_route makes the planner forget its route with an empty LaneletRoute")
 check("SimulatedObject.DELETE_ALL" in src.split("def reset_objects")[1].split("# ---- goal fallback")[0], "reset_objects publishes DELETE_ALL")
 check("not self.parked" in src.split("def on_ego")[1].split("def on_perception")[0], "the fallback start pose does not take the parking spot")
-check("self.traffic_pending" in src.split("def on_initialpose")[1].split("def reset_mtime")[0], "a 2D Pose Estimate brings the traffic back after a reset")
+check("self.targets.pose_estimate()" in src.split("def on_initialpose")[1].split("def reset_mtime")[0], "a 2D Pose Estimate brings the traffic back after a reset")
+check("self.targets.reset_begin()" in src.split("def reset_objects")[1].split("# ---- goal fallback")[0]
+      and "self.targets.reset_end(" in src.split("def reset_objects")[1].split("# ---- goal fallback")[0],
+      "reset_objects remembers the cars, buses and pedestrians and brings them back (start) or waits for the pose (park)")
 check(src.count("self.a.reset_ego") >= 3 and 'choices=["park", "start"]' in src, "--reset-ego has the two modes park and start")
 sh = open(os.path.join(HERE, "run_rviz_sim.sh")).read()
 check('rviz_reset_watch.py" start' in sh, "run_rviz_sim.sh starts the watcher")

@@ -1768,7 +1768,7 @@ def owner_commands_text(ctx, S, sid, renv, args_rviz, lock):
         "  remove %s by hand only when it is stale (a session that created it removes it itself)." % lib.hold_heavy_file(ctx.env),
         "",
         "WHAT CANNOT BE RESTORED: the objects the owner added in RViz (3 stationary buses at (3736.1,73728.0), (3746.4,73775.4),",
-        "(3724.1,73721.5), maybe a parked car at (3749.8,73784.7), and pedestrians) are gone; the roaming cars are regenerated with a",
+        "(3724.1,73721.5), maybe a parked car at (3749.8,73784.7), and pedestrians) are gone; the roaming cars, buses and pedestrians of the scene are regenerated with a",
         "new seed; the RViz view state is not stored anywhere. After the restore: set 2D Pose Estimate and 2D Goal Pose, press AUTO.",
         "",
     ]
@@ -3579,7 +3579,7 @@ def owner_action_lines(ctx, S, code, restore_health):
     if flags.get("restore_done"):
         lines.append("%s: set 2D Pose Estimate and 2D Goal Pose in RViz, then press AUTO" % RECOVER_HINT)
         lines.append("%s: the buses you added (3 stationary buses at (3736.1,73728.0), (3746.4,73775.4), (3724.1,73721.5), maybe a parked car at "
-                     "(3749.8,73784.7)) and the pedestrians are gone; the 10 roaming cars are regenerated with a new seed; the RViz view state is "
+                     "(3749.8,73784.7)) and the pedestrians are gone; the 10 roaming cars, 2 buses and 6 pedestrians of the scene are regenerated with a new seed; the RViz view state is "
                      "not stored anywhere; the old rviz_assist and snap logs are in %s" % (RECOVER_HINT, S.path("owner")))
     elif flags.get("restore_pending") and code not in (lib.EXIT_SERVER_MAY_HOLD, lib.EXIT_PLANNER_RESTORE_FAILED, lib.EXIT_VIZ_RESTORE_FAILED):
         lines.append("%s: the owner's stack is still DOWN (restore not done): run %s session-end --session %s --restore-only%s"

@@ -50,9 +50,9 @@ The owner's session is not touched. Every X client of the recording gets `DISPLA
 
 **Roaming cars, buses, pedestrians.** By default a take is a clean scene:
 - At the start: `DELETE_ALL`, then `/ttaw/traffic/count 0`, `/ttaw/buses/count 0` and `/ttaw/pedestrians/count 0`.
-- With `--traffic N` / `--buses N` / `--pedestrians N`, exactly N fresh ones come during the take. Any of them still starts with `DELETE_ALL`, because the current `rviz_assist.py` alone does not remove cars when a lower count arrives.
+- With `--traffic N` / `--buses N` / `--pedestrians N`, exactly N fresh ones come during the take. Any of them still starts with `DELETE_ALL`: the cars-only `rviz_assist.py` (before the scene seeding) does not remove cars when a lower count arrives; the scene-seeding one removes the farthest at once, and the `DELETE_ALL` is kept for both.
 - `DELETE_ALL` also removes objects the owner placed by hand. `--keep-traffic` changes nothing (no `DELETE_ALL`, no count).
-- After the take the counts are restored to the last values `rviz_assist.log` reports. With the current `rviz_assist.py` (cars only) a kind the log never mentions falls back to 10 cars / 0 buses / 0 pedestrians; with the scene-seeding one, to 10 / 2 / 6; without a log, to 10 / 2 / 6 (the current node does not subscribe the bus and pedestrian topics, so those messages are harmless). `--restore-traffic`, `--restore-buses` and `--restore-pedestrians` override.
+- After the take the counts are restored to the last values `rviz_assist.log` reports. With the cars-only `rviz_assist.py` (before the scene seeding) a kind the log never mentions falls back to 10 cars / 0 buses / 0 pedestrians; with the scene-seeding one (the current node), to 10 / 2 / 6; without a log, to 10 / 2 / 6 (the cars-only node does not subscribe to the bus and pedestrian topics, so those messages are harmless there). `--restore-traffic`, `--restore-buses` and `--restore-pedestrians` override.
 - Both node versions are handled. `command.txt` records the values and where they came from.
 
 Output (never inside the repo): `$TTAW_HOME/logs/video_<UTC>_<scenario>_take<N>/` with:
@@ -83,7 +83,7 @@ A take that fails before `report.ready` records no video and exits with its own 
 | `planner` | the Diffusion Planner node and its `model.backend` parameter as read from the running node (`tt` = the Tenstorrent server). The caption names the backend from this, not from an assumption |
 | `interventions.NAME` | see the list below |
 | `other_objects` | everything perception reported that is not an intervention (traffic when kept, objects left by others): label, min gap, overlap samples. These count for the verdict too |
-| `take.count_subscribers`, `counts_restored` | which counts were published to how many subscribers (0 on the bus / pedestrian topics with the current `rviz_assist.py`), and the values restored |
+| `take.count_subscribers`, `counts_restored` | which counts were published to how many subscribers (0 on the bus / pedestrian topics with the cars-only `rviz_assist.py`, 1 with the scene-seeding one), and the values restored |
 | `ego`, `ego_trace_t_x_y_v_s_l` | time to first motion, max progress, time to arrival, max speed, largest offset from the route centre line; the trace at 2.5 Hz |
 | `session_before`, `session_after`, `left_in_stop_mode` | what the take found and left |
 
