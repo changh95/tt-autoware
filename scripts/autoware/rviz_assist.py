@@ -92,7 +92,8 @@ Run inside the Autoware container (run_rviz_sim.sh does it). Nine things, each a
    line logs the live/target counts, what was added and removed since the start and why, and the size of the node's tables.
    The scene code must not stop the node: a failure in it is logged once with its traceback and turns that kind (buses or pedestrians) off for
    good (also 20 failing pedestrians within 10 minutes); cars, goal, reset and collision report go on. Any other failure in the 10 Hz loop is
-   logged once per place in the code and the loop goes on (the summary line counts the failed ticks). Rules and tests: scene_seed.py,
+   logged once per place in the code and the loop goes on; a vehicle whose step fails is removed (one object, not the whole scene); the
+   summary line and, while failures keep coming, a WARN every 5 minutes count them. Rules and tests: scene_seed.py,
    test_scene_seed.py, test_rviz_scene.py (this node with stubbed ROS on the sample map). --no-cars also turns the buses off, --no-ped-avoid the
    pedestrians. With --buses 0 --pedestrians 0 and no pedestrians or long vehicles added in RViz, the traffic cars are what they were before.
 
@@ -428,7 +429,8 @@ class Assist(Node):
         self.spawn_backoff = {"bus": ss.Backoff(2.0, 30.0, self.t_start + 4.0), "ped": ss.Backoff(1.0, 30.0, self.t_start + 5.0)}
         self.stats = ss.Stats(a.stats_every * 60.0, self.t_start)
         self.scene_errors = set()                             # the scene code sites whose failure was logged (each traceback once)
-        self.tick_errors, self.tick_failures = set(), 0       # the same for the 10 Hz loop as a whole (at most 50 sites), and how often it failed
+        self.tick_errors, self.tick_failures = set(), 0       # the same for the 10 Hz loop (at most 50 places), and how often it failed
+        self.failure_warn_t = None                            # when loop_failed last warned (every 5 min while failures keep coming)
         self.ped_breaker = ss.Breaker(20, 600.0)              # 20 failing scene pedestrians within 10 min turn the scene pedestrians off
         self.spawn_hold = False                               # a reset is deleting every object: no new object and no pose update until it is done
         self.delete_all_seen = False                          # on_object has seen a DELETE_ALL (the reset waits for its own)
@@ -712,8 +714,10 @@ class Assist(Node):
             if not self.wait_for(lambda: self.delete_all_seen, 2.5):
                 self.get_logger().warn("reset: the DELETE_ALL did not come back within 3 s")
         finally:
-            self.targets.reset_end(self.a.reset_ego == "start")
-            self.spawn_hold = False
+            try:
+                self.targets.reset_end(self.a.reset_ego == "start")
+            finally:
+                self.spawn_hold = False                       # released even if reset_end raised
 
     # ---- goal fallback ------------------------------------------------------------------------------------------------------------
     def on_route(self, m):
@@ -1168,22 +1172,33 @@ class Assist(Node):
         return best
 
     def tick(self):
-        """the 10 Hz loop. An exception in it must not end rclpy's spin (and with it the node): it is logged once per place in the code with its
-        traceback (and counted in the summary line), and the next tick runs again"""
+        """the 10 Hz loop. An exception in it must not end rclpy's spin (and with it the node): see loop_failed; the next tick runs again"""
         if self.spawn_hold:
             return                                            # a reset is deleting every object (reset_objects): nothing to move or add
         try:
             self.tick_body()
         except Exception as exc:
-            self.tick_failures += 1
-            frames = traceback.extract_tb(exc.__traceback__)
-            own = [f for f in frames if os.path.abspath(f.filename) == os.path.abspath(__file__)]   # the deepest place in this file
-            frame = (own or frames)[-1]
-            site = f"{frame.name}:{frame.lineno}"
-            if site not in self.tick_errors and len(self.tick_errors) < 50:
-                self.tick_errors.add(site)
-                self.get_logger().error(f"the 10 Hz loop failed in {site}: {exc!r} (logged once for this place; the loop goes on)\n"
-                                        f"{traceback.format_exc()}")
+            self.loop_failed(exc, "the rest of this tick is skipped")
+
+    def loop_failed(self, exc, what):
+        """an exception caught in the 10 Hz loop (call from the except block): counted, logged with its traceback once per place in this file and
+        exception type (at most 50), and every 5 minutes a WARN with the count, so a failure that keeps coming stays visible even when the
+        summary line (tick_scene) is not reached"""
+        self.tick_failures += 1
+        frames = traceback.extract_tb(exc.__traceback__)
+        own = [f for f in frames if os.path.abspath(f.filename) == os.path.abspath(__file__)]   # the deepest place in this file
+        frame = (own or frames)[-1]
+        site = f"{frame.name}:{frame.lineno} {type(exc).__name__}"
+        if site not in self.tick_errors and len(self.tick_errors) < 50:
+            self.tick_errors.add(site)
+            self.get_logger().error(f"the 10 Hz loop failed in {site} ({what}): {exc!r} (logged once for this place; the loop goes on)\n"
+                                    f"{traceback.format_exc()}")
+        now = time.monotonic()
+        if self.failure_warn_t is None:
+            self.failure_warn_t = now
+        elif now - self.failure_warn_t >= 300.0:
+            self.failure_warn_t = now
+            self.get_logger().warn(f"the 10 Hz loop has failed {self.tick_failures} times so far, last in {site}")
 
     def tick_body(self):
         now = time.monotonic()
@@ -1199,38 +1214,15 @@ class Assist(Node):
             items = list(self.followers.items())
         done = []
         for key, f in items:
-            dt = min(now - f.t, 0.3)
-            f.t = now
-            gap, v_lead = self.leader(f, agents)
-            acc = idm(f.v, f.v0, gap, v_lead)
-            v_new = max(0.0, f.v + acc * dt)
-            f.s += 0.5 * (f.v + v_new) * dt
-            f.v = v_new
-            if f.v < 0.2:
-                f.stuck_since = f.stuck_since or now
-            else:
-                f.stuck_since = None
-            out = SimulatedObject()
-            out.header.frame_id = "map"
-            out.header.stamp = self.get_clock().now().to_msg()
-            out.id.uuid = list(key)
-            if f.s >= f.path.length - 1.0:
-                out.action = SimulatedObject.DELETE
-                done.append((key, "reached the end of its route", f.kind, "end"))
-            elif f.kind in SCENE_FOLLOWER and f.stuck_since is not None and now - f.stuck_since > self.a.stuck_timeout:
-                out.action = SimulatedObject.DELETE
-                done.append((key, f"stuck for {self.a.stuck_timeout:g} s", f.kind, "stuck"))
-            else:
-                x, y, z, yaw = f.path.pose_at(f.s)
-                out.action = SimulatedObject.MODIFY
-                pose = out.initial_state.pose_covariance.pose
-                pose.position.x, pose.position.y, pose.position.z = x, y, z
-                pose.orientation.z, pose.orientation.w = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
-                out.initial_state.twist_covariance.twist.linear.x = f.v
-                out.classification, out.shape = f.msg.classification, f.msg.shape
-                out.max_velocity, out.min_velocity = f.msg.max_velocity, f.msg.min_velocity
-                out.movement_model = SimulatedObject.STRAIGHT_LINE
-            self.pub.publish(out)
+            try:
+                self.step_follower(key, f, now, agents, done)
+            except Exception as exc:                      # one bad vehicle costs one object, not the whole scene: the loop goes on
+                with self.lock:
+                    self.followers.pop(key, None)
+                self.send_delete(key)                     # (the dummy publisher would drive it straight on for good)
+                if f.kind in SCENE_FOLLOWER:
+                    self.stats.remove(SCENE_FOLLOWER[f.kind], "failed")
+                self.loop_failed(exc, "one vehicle's step; that vehicle is removed")
         if done:
             with self.lock:
                 for key, _, _, _ in done:
@@ -1252,11 +1244,46 @@ class Assist(Node):
         if not self.a.no_collision:
             self.collision_check(now, agents)
 
+    def step_follower(self, key, f, now, agents, done):
+        """one 10 Hz step of one lane-following vehicle: IDM speed, new pose, MODIFY (or DELETE at the end of its route / stuck)"""
+        dt = min(now - f.t, 0.3)
+        f.t = now
+        gap, v_lead = self.leader(f, agents)
+        acc = idm(f.v, f.v0, gap, v_lead)
+        v_new = max(0.0, f.v + acc * dt)
+        f.s += 0.5 * (f.v + v_new) * dt
+        f.v = v_new
+        if f.v < 0.2:
+            f.stuck_since = f.stuck_since or now
+        else:
+            f.stuck_since = None
+        out = SimulatedObject()
+        out.header.frame_id = "map"
+        out.header.stamp = self.get_clock().now().to_msg()
+        out.id.uuid = list(key)
+        if f.s >= f.path.length - 1.0:
+            out.action = SimulatedObject.DELETE
+            done.append((key, "reached the end of its route", f.kind, "end"))
+        elif f.kind in SCENE_FOLLOWER and f.stuck_since is not None and now - f.stuck_since > self.a.stuck_timeout:
+            out.action = SimulatedObject.DELETE
+            done.append((key, f"stuck for {self.a.stuck_timeout:g} s", f.kind, "stuck"))
+        else:
+            x, y, z, yaw = f.path.pose_at(f.s)
+            out.action = SimulatedObject.MODIFY
+            pose = out.initial_state.pose_covariance.pose
+            pose.position.x, pose.position.y, pose.position.z = x, y, z
+            pose.orientation.z, pose.orientation.w = math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+            out.initial_state.twist_covariance.twist.linear.x = f.v
+            out.classification, out.shape = f.msg.classification, f.msg.shape
+            out.max_velocity, out.min_velocity = f.msg.max_velocity, f.msg.min_velocity
+            out.movement_model = SimulatedObject.STRAIGHT_LINE
+        self.pub.publish(out)
+
     def tick_scene(self, now):
         """the buses and pedestrians of the scene (docstring item 9): one new one when it is due (Backoff), and the summary line"""
         t = self.targets.target
         for kind in ("bus", "ped"):
-            if not t[kind]:
+            if not t[kind] or kind in self.targets.disabled:   # (a disable() racing with a reset may leave a target for a moment)
                 continue
             with self.scene_guard((kind,), f"adding {'a bus' if kind == 'bus' else 'a pedestrian'}"):
                 with self.lock:
@@ -1278,9 +1305,8 @@ class Assist(Node):
                     user = {"vehicles": sum(1 for f in self.followers.values() if f.kind == "user"),
                             "pedestrians": sum(1 for w in self.walkers.values() if w.kind == "user")}
                     sizes = {"vehicles": len(self.followers), "pedestrians": len(self.walkers), "id ring": f"{len(self.spawned)}/{self.spawned.maxlen}",
-                             "collision memory": len(self.hits), "crossing memory": len(self.ped_routes.last_cross) if self.ped_routes else 0,
-                             "failed ticks": self.tick_failures}
-                self.get_logger().info(self.stats.line(now, live, dict(t), user, sizes))
+                             "collision memory": len(self.hits), "crossing memory": len(self.ped_routes.last_cross) if self.ped_routes else 0}
+                self.get_logger().info(self.stats.line(now, live, dict(t), user, sizes) + f"; 10 Hz loop failures so far: {self.tick_failures}")
 
     def scene_walk(self, w, now, vehicles):
         """a scene pedestrian: head for its route (scene_seed.follow) -> None, or (reason, text) when it is to be replaced"""
@@ -1335,7 +1361,7 @@ class Assist(Node):
                 if gone is None:
                     yaw, w.side = ped_heading(w.x, w.y, w.goal_yaw, w.r, obstacles, w.side, step=w.v0 * dt)
             except Exception as exc:                          # one bad pedestrian must not stop the 10 Hz loop (traffic, goal, collision report)
-                if w.kind == "scene":                         # the first one with its traceback; many within a minute turn them off (below)
+                if w.kind == "scene":                         # the first one with its traceback; 20 within 10 minutes turn them off (below)
                     self.scene_failed((), "moving a scene pedestrian", exc)
                     tripped |= self.ped_breaker.record(now)
                 else:

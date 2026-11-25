@@ -414,29 +414,95 @@ sim.step(40)
 check(len(sim.lines("the scene summary line failed", "E")) == 1 and sim.live()["car"] == 10, "the summary line fails: logged once, nothing else changes")
 
 # a failure in the old parts of the 10 Hz loop (the car following, the car spawning): logged once per place, the loop goes on
+# one vehicle whose step raises (leader() for that vehicle only): it is removed, every other vehicle goes on, the summary line still comes
 ra, sim = session(["--seed", "5", "--stats-every", "0.1"], ticks=250)
 node = sim.node
 orig_leader = node.leader
-node.leader = boom
+bad = list(node.followers)[3]                                                      # the 4th in the table: those after it must not be stuck
+node.leader = lambda f, agents: boom() if f.key == bad else orig_leader(f, agents)
+before = {k: f.s for k, f in node.followers.items() if k != bad}
+summaries0 = len(sim.lines("scene after"))
 try:
     sim.step(30)
     survived = True
 except Exception:
     survived = False
+moved = sum(1 for k, f in node.followers.items() if k in before and f.s > before[k] + 1.0)
 err = sim.lines("the 10 Hz loop failed in", "E")
-check(survived and len(err) == 1 and "Traceback" in err[0] and "synthetic failure" in err[0] and node.tick_failures == 30,
-      f"leader() raising: the loop survives, one ERROR line with the traceback ({node.tick_failures} failed ticks)")
+check(survived and bad not in node.followers and bad not in sim.world.objs and consistent(sim) and moved >= len(before) - 2
+      and node.stats.removed["car"]["failed"] + node.stats.removed["bus"]["failed"] == 1,
+      f"leader() raising for one vehicle: that one is removed (DELETE sent), the others move on ({moved} of {len(before)} moved in 3 s)")
+sim.step(70)
+check(len(err) == 1 and "Traceback" in err[0] and "synthetic failure" in err[0] and "ValueError" in err[0] and len(sim.lines("scene after")) > summaries0
+      and sim.lines("10 Hz loop failures so far: 1"), "... one ERROR line with the traceback; the summary line still comes and counts the failure")
 node.leader = orig_leader
-before = {k: f.s for k, f in node.followers.items()}
 sim.step(60)
-check(sum(1 for k, f in node.followers.items() if k in before and f.s > before[k] + 1.0) > len(before) // 2 and sim.lines("failed ticks 30"),
-      "... and once it works again the vehicles move on; the summary line counts the failed ticks")
+check(sim.live()["car"] == 10 and sim.live()["bus"] == 2, "... and the scene refills")
+
+# leader() raising for every vehicle: each one is removed at its failing step (no ghost driving straight on), one ERROR line in all
+node.leader = boom
+sim.step(30)
+node.leader = orig_leader
+check(len(sim.lines("the 10 Hz loop failed in", "E")) == 1 and consistent(sim) and not sim.world.modify_unknown,
+      f"leader() raising for every vehicle: they are removed, nothing is left driving unseen, still one ERROR line ({node.tick_failures} failures)")
+sim.step(150)
+check(sim.live()["car"] == 10 and sim.live()["bus"] == 2, "... and once it works again the scene refills")
 orig_spawn = node.spawn_traffic
 node.spawn_traffic = lambda kind="car": boom() if kind == "car" else orig_spawn(kind)
 sim.count("/ttaw/traffic/count", 11)
 sim.step(30)
 node.spawn_traffic = orig_spawn
 check(len(sim.lines("the 10 Hz loop failed in", "E")) == 2 and sim.live()["car"] == 10, "the car spawning raising: logged once for that place, nothing else")
+
+# a failure early in every tick (all_agents): the summary line is never reached, so a WARN every 5 minutes carries the count
+ra, sim = session(["--seed", "5"], ticks=250)
+node = sim.node
+node.all_agents = boom
+sim.step(7300)                                                                     # 12 min 10 s
+warns = sim.lines("the 10 Hz loop has failed", "W")
+n_warned = [int(w.split("failed ")[1].split(" times")[0]) for w in warns]
+check(len(sim.lines("the 10 Hz loop failed in", "E")) == 1 and len(warns) == 2 and 2990 <= n_warned[0] <= 3010 and 5990 <= n_warned[1] <= 6010 and "tick_body:" in warns[-1]
+      and "ValueError" in warns[-1] and node.tick_failures == 7300, f"every tick failing: one ERROR, a WARN every 5 minutes with the count and the place "
+      f"({warns})")
+
+# the same place, another exception type: shown once more (the place alone would hide it)
+ra, sim = session(["--seed", "5"], ticks=250)
+node = sim.node
+calls = [0]
+
+
+def value_then_key(*_a, **_k):
+    calls[0] += 1
+    raise ValueError("first") if calls[0] == 1 else KeyError("second")
+
+
+node.all_agents = value_then_key
+sim.step(20)
+err = sim.lines("the 10 Hz loop failed in", "E")
+check(len(err) == 2 and "ValueError" in err[0] and "KeyError" in err[1], "a second exception type at the same place gets its own ERROR line")
+
+# reset_end raising: the hold is released all the same (else nothing would move again)
+ra, sim = session(["--seed", "5"], ticks=250)
+node = sim.node
+node.targets.reset_end = boom
+try:
+    sim.reset()
+except ValueError:
+    pass
+check(not node.spawn_hold, "reset_end raising: the reset still releases the hold")
+
+# a disable() racing with a reset can leave a target for a moment: tick_scene adds nothing of a disabled kind
+ra, sim = session(["--seed", "5"], ticks=250)
+node = sim.node
+node.targets.disable("bus")
+with node.lock:
+    gone = [k for k, q in node.followers.items() if q.kind == "bus"]
+for k in gone:
+    node.followers.pop(k)
+    sim.world.objs.pop(k, None)
+node.targets.target["bus"] = 2                                                    # what the race leaves behind
+sim.step(60)
+check(sim.live()["bus"] == 0, "a disabled kind is not added even if its target is not 0 for a moment")
 
 # ---- 4. the long-vehicle footprint rule and buses added in RViz --------------------------------------------------------------------------------
 

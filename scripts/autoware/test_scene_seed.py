@@ -467,7 +467,7 @@ T.reset_begin()
 T.restore["bus"] = 2                                                  # the race again, this time with --reset-ego start
 T.delete_all(); T.reset_end(True)
 check(T.target["bus"] == 0 and T.target["car"] == 10, "... and after a reset that puts everything back at once")
-# the breaker: 20 failures within 60 s trip it, once
+# the breaker class under its own parameters: 20 failures within 60 s trip it, once (the node uses Breaker(20, 600 s), pinned by test_rviz_scene.py)
 B2 = ss.Breaker(20, 60.0)
 trips = [B2.record(t * 3.5) for t in range(19)]                      # 19 failures in 63 s
 check(not any(trips), "breaker: 19 failures do not trip it")
