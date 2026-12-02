@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # run_meteor_demo.sh - METEOR (TIER IV's camera-only driving network) on the Tenstorrent p150, inside Autoware:
-#   PandaSet bag replay -> meteor_node.py (POST /predict to the p150 server) -> Autoware messages -> RViz, recorded to mp4.
+#   camera bag replay -> meteor_node.py (POST /predict to the p150 server) -> Autoware messages -> RViz, recorded to mp4.
 #
 # USAGE
-#   scripts/autoware/run_meteor_demo.sh [--seqs "019 090"] [--rate 0.5] [--record] [--x11] [--size 1920x1080] [--fps 15]
-#                                       [--profile fast] [--server-url URL] [--name ttaw-aw-meteor] [--keep] [--dry-run]
-#   --seqs LIST      PandaSet sequences, played one after the other (default "019 090"); bag = $TTAW_HOME/data/bags/pandaset_<seq>_meteor
-#   --rate R         bag play rate (default 0.4: the 10 Hz cameras arrive every 250 ms; one frame costs about 210 ms here:
-#                    30 ms decode/resize/encode, 160 ms server round trip, 15 ms publish; a set that arrives while one is in
-#                    flight waits, a newer one replaces it and is counted as skipped)
+#   scripts/autoware/run_meteor_demo.sh [--data demo|pandaset] [--seqs LIST] [--rate R] [--record] [--x11] [--size 1920x1080]
+#                                       [--fps 15] [--profile fast] [--server-url URL] [--param K=V]... [--name ttaw-aw-meteor]
+#                                       [--keep] [--dry-run]
+#   --data demo      (default) AutowareFoundation/meteor-demo-scenes: TIER IV's own eight-camera rig, METEOR's domain, 5 Hz;
+#                    --seqs default "valday arterial_day" (both from the held-out validation day), bag = $TTAW_HOME/data/bags/meteor_<seq>
+#                    (meteor_scene_to_bag.py), default --rate 1.0 (real time)
+#   --data pandaset  PandaSet (outside METEOR's training data): --seqs default "019 090", bag = $TTAW_HOME/data/bags/pandaset_<seq>_meteor,
+#                    default --rate 0.4
+#   --seqs LIST      scenes / sequences, played one after the other
+#   --param K=V      a METEOR post-processing parameter for every request (repeatable), e.g. vehicle_threshold=0.35
+#   --rate R         bag play rate (a set that arrives while one is in flight waits, a newer one replaces it and is counted as
+#                    skipped). PandaSet: one frame costs about 210 ms here (30 ms decode/resize/encode of six full-HD JPEGs,
+#                    160 ms server round trip, 15 ms publish) against 100 ms between frames, hence 0.4. The TIER IV scenes are
+#                    5 Hz (200 ms) and their 768x432 JPEGs go to the server as they are, so they replay in real time.
 #   --record         record RViz to <run dir>/meteor_demo.mp4 (offscreen Xvfb inside the container, software GL, ffmpeg x11grab)
 #   --x11            show RViz on this machine's display ($DISPLAY) instead of offscreen (not with --record)
 #   --profile P      serve profile of the running server (fast | accurate), only names its container (default fast)
@@ -21,7 +29,9 @@
 #       scripts/tt/install_tt_tooling.sh --skip-cli --models changh95/meteor-p150      (pull, once)
 #       scripts/tt/ttserve.sh start meteor fast --wait 2400 --attach-net ttaw          (first boot compiles kernels: minutes)
 #     It takes the shared chip lock like every other server: stop the planner server first (ttserve.sh stop diffusion-planner).
-#   * the bags (pandaset_to_bag.py, the full 10 Hz camera track with the original JPEGs, base_link on the road):
+#   * the bags. TIER IV scenes (hf download AutowareFoundation/meteor-demo-scenes --repo-type dataset --include "valday/*" ...):
+#       scripts/autoware/meteor_scene_to_bag.py --scene-root <download>/valday --out "$TTAW_HOME/data/bags/meteor_valday"
+#     PandaSet (pandaset_to_bag.py, the full 10 Hz camera track with the original JPEGs, base_link on the road):
 #       scripts/autoware/pandaset_to_bag.py --seq 019 --out "$TTAW_HOME/data/bags/pandaset_019_meteor" --track both \
 #           --camera-rate 10 --image-format compressed --base-z-offset -0.29          (and the same for 090)
 #
@@ -39,12 +49,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../env.sh
 source "$SCRIPT_DIR/../env.sh"
 
-SEQS="019 090"; RATE=0.4; RECORD=0; X11=0; SIZE=1920x1080; FPS=15; PROFILE=fast; URL=""; NAME=ttaw-aw-meteor; KEEP=0; DRY=0
+DATA=demo; SEQS=""; RATE=""; PARAMS=(); RECORD=0; X11=0; SIZE=1920x1080; FPS=15; PROFILE=fast; URL=""; NAME=ttaw-aw-meteor; KEEP=0; DRY=0
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die() { echo "run_meteor_demo: ERROR: $*" >&2; exit "${2:-2}"; }
 log() { printf '[meteor %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 while [ $# -gt 0 ]; do
   case "$1" in
+    --data) DATA="${2:?}"; shift 2 ;;
+    --param) PARAMS+=(--param "${2:?}"); shift 2 ;;
     --seqs) SEQS="${2:?}"; shift 2 ;;
     --rate) RATE="${2:?}"; shift 2 ;;
     --record) RECORD=1; shift ;;
@@ -66,19 +78,27 @@ W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
 # RViz's menu bar (23 px) and status bar (36 px, measured at 1920 wide) are outside the recorded frame: the screen and the
 # window are that much taller and ffmpeg grabs W x H from y = 23.
 CHROME_TOP=23; CHROME_BOTTOM=36; WH=$((H + CHROME_TOP + CHROME_BOTTOM))
+case "$DATA" in
+  demo) RIG=meteor; SEQS="${SEQS:-valday arterial_day}"; RATE="${RATE:-1.0}"; BAGFMT="meteor_%s"; LABEL="TIER IV %s"
+        # METEOR's renderer default for VRU is 0.15: on valday that gives 13.6 VRU per frame, 81 % of them below 0.3. The demo
+        # shows VRU from 0.4 (about 1.6 per frame); vehicles keep METEOR's 0.35. Overridden by an explicit --param.
+        case " ${PARAMS[*]} " in *" vru_threshold="*) ;; *) PARAMS+=(--param vru_threshold=0.4) ;; esac ;;
+  pandaset) RIG=pandaset; SEQS="${SEQS:-019 090}"; RATE="${RATE:-0.4}"; BAGFMT="pandaset_%s_meteor"; LABEL="PandaSet %s" ;;
+  *) die "--data must be demo or pandaset" ;;
+esac
 [[ "$RATE" =~ ^[0-9]*\.?[0-9]+$ ]] || die "--rate must be a positive number"
 [ "$RECORD" = 1 ] && [ "$X11" = 1 ] && die "--record records offscreen; leave out --x11"
 case "$PROFILE" in fast|accurate) ;; *) die "--profile must be fast or accurate" ;; esac
 SERVER="tt-model-meteor-p150-$PROFILE"
 URL="${URL:-http://$SERVER:20000}"
 BAGS="$TTAW_HOME/data/bags"
-for s in $SEQS; do [ -f "$BAGS/pandaset_${s}_meteor/metadata.yaml" ] || die "bag $BAGS/pandaset_${s}_meteor missing (see Prerequisites in --help)"; done
+for s in $SEQS; do b="$(printf "$BAGFMT" "$s")"; [ -f "$BAGS/$b/metadata.yaml" ] || die "bag $BAGS/$b missing (see Prerequisites in --help)"; done
 IMAGE="${TTAW_AW_IMAGE:-ttaw-autoware:humble-2.0.0-dp}"
 RUN="$TTAW_HOME/logs/meteor/demo_$(date -u +%Y%m%dT%H%M%SZ)"
 
 if [ "$DRY" = 1 ]; then
   echo "run dir: $RUN"; echo "server: $URL (host check http://127.0.0.1:20000/health)"; echo "image: $IMAGE, container $NAME"
-  echo "sequences: $SEQS at rate $RATE; record=$RECORD ($SIZE @ $FPS fps); x11=$X11"
+  echo "data: $DATA (rig $RIG); sequences: $SEQS at rate $RATE; record=$RECORD ($SIZE @ $FPS fps); x11=$X11; params: ${PARAMS[*]:-none}"
   exit 0
 fi
 
@@ -89,12 +109,12 @@ mkdir -p "$RUN"
 printf '%s\n' "$health" >"$RUN/server_health.json"
 curl -fsS -m 5 http://127.0.0.1:20000/info >"$RUN/server_info.json" 2>/dev/null || true
 docker network connect ttaw "$SERVER" >/dev/null 2>&1 || true
-python3 -B "$SCRIPT_DIR/meteor_lib.py" --make-rviz-config "$RUN/meteor.rviz" --size "${W}x${WH}" >&2
+python3 -B "$SCRIPT_DIR/meteor_lib.py" --make-rviz-config "$RUN/meteor.rviz" --size "${W}x${WH}" --rig "$RIG" >&2
 {
   echo "date_utc: $(date -u +%Y%m%dT%H%M%SZ)"
   echo "command: $0 $*"
   echo "repo: $(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null) $(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null | wc -l) uncommitted path(s)"
-  echo "image: $IMAGE; server: $URL; sequences: $SEQS; rate: $RATE; record: $RECORD $SIZE@$FPS"
+  echo "image: $IMAGE; server: $URL; data: $DATA (rig $RIG); sequences: $SEQS; rate: $RATE; params: ${PARAMS[*]:-none}; record: $RECORD $SIZE@$FPS"
   echo "host load at start: $(cat /proc/loadavg)"
 } >"$RUN/run.txt"
 
@@ -158,12 +178,21 @@ start_recording() {   # once, when the first METEOR output is on screen (so the 
 
 rc=0
 for s in $SEQS; do
-  log "PandaSet $s: node up, bag plays at rate $RATE"
-  cxd "exec python3 /ttaw_scripts/meteor_node.py --server-url $URL --seq-label $s --log /ttaw_out/frames_$s.jsonl \
-       --summary /ttaw_out/summary_$s.json --profile-label $PROFILE --ros-args -p use_sim_time:=true >/ttaw_out/node_$s.log 2>&1"
+  b="$(printf "$BAGFMT" "$s")"; label="$(printf "$LABEL" "$s")"
+  note=""
+  if [ "$DATA" = demo ]; then   # the dataset card: four roots from the held-out validation day, two from training recordings
+    case "$s" in
+      valday|arterial_day|valcurve|fast) note="TIER IV demo scene from the held-out validation day (not training data), 8 cameras, 5 Hz" ;;
+      highway_day|mountain_day) note="TIER IV demo scene from TRAINING recordings (the model has seen it), 8 cameras, 5 Hz" ;;
+      *) note="TIER IV demo scene (training or validation: unknown), 8 cameras, 5 Hz" ;;
+    esac
+  fi
+  log "$label: node up, bag $b plays at rate $RATE"
+  cxd "exec python3 /ttaw_scripts/meteor_node.py --rig $RIG --server-url $URL --scene '$label' ${note:+--data-note '$note'} --log /ttaw_out/frames_$s.jsonl \
+       --summary /ttaw_out/summary_$s.json --profile-label $PROFILE ${PARAMS[*]} --ros-args -p use_sim_time:=true >/ttaw_out/node_$s.log 2>&1"
   for _ in $(seq 1 60); do grep -q 'METEOR node ready' "$RUN/node_$s.log" 2>/dev/null && break; sleep 0.5; done
   grep -q 'METEOR node ready' "$RUN/node_$s.log" || { log "node did not start (log $RUN/node_$s.log)"; rc=4; break; }
-  cx "ros2 bag play /ttaw_bags/pandaset_${s}_meteor --clock 100 --rate $RATE --delay 1 --disable-keyboard-controls >/ttaw_out/bag_$s.log 2>&1" &
+  cx "ros2 bag play /ttaw_bags/$b --clock 100 --rate $RATE --delay 1 --disable-keyboard-controls >/ttaw_out/bag_$s.log 2>&1" &
   bag_pid=$!
   if [ "$RECORD" = 1 ] && [ "${RECORDED:-0}" = 0 ]; then
     for _ in $(seq 1 120); do [ -s "$RUN/frames_$s.jsonl" ] && break; kill -0 "$bag_pid" 2>/dev/null || break; sleep 0.25; done
@@ -172,7 +201,7 @@ for s in $SEQS; do
   wait "$bag_pid" || { log "bag play failed (log $RUN/bag_$s.log)"; rc=4; }
   sleep 3
   cx 'pkill -TERM -f "^python3 /ttaw_scripts/[m]eteor_node"; for i in $(seq 1 60); do pgrep -f "^python3 /ttaw_scripts/[m]eteor_node" >/dev/null || break; sleep 0.25; done' || true
-  [ -f "$RUN/summary_$s.json" ] && log "PandaSet $s: $(tr -d '\n ' <"$RUN/summary_$s.json")"
+  [ -f "$RUN/summary_$s.json" ] && log "$label: $(tr -d '\n ' <"$RUN/summary_$s.json")"
 done
 sleep 2
 

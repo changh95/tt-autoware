@@ -107,7 +107,8 @@ def test_lane():
     check(len(xyz2) == 25 and set(cls2.tolist()) == {1}, "stride 2 keeps every other row and column")
     rgb = ML.pack_rgb(np.array([4, 5], np.uint8))
     u = rgb.view(np.uint32)
-    check(u[0] == (250 << 16 | 210 << 8 | 40) and u[1] == (235 << 16 | 50 << 8 | 50), "rgb packing 0x00RRGGBB")
+    want = [(ML.LANE_RGB[k][0] << 16) | (ML.LANE_RGB[k][1] << 8) | ML.LANE_RGB[k][2] for k in (4, 5)]
+    check(u.tolist() == want, "rgb packing 0x00RRGGBB")
     b = ML.cloud_bytes(xyz, ML.pack_rgb(cls))
     check(len(b) == 16 * len(xyz), "cloud record size 16")
     rec = np.frombuffer(b, dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<f4")])
@@ -191,12 +192,21 @@ def test_request_response():
     check(len(d) == 7 and d[0] == (0, 0) and d[-1] == (2, 1) and close(d[4], (2, 0)), f"densify {d}")
     hs = ML.heading_along([(0, 0), (1, 0), (1, 1), (1, 1)])
     check(close(hs, [0, math.pi / 2, math.pi / 2, math.pi / 2]), f"heading along a path {hs}")
-    txt = ML.summary_text(r, seq="019", frame=3, round_trip_ms=181.0, profile="fast", dropped=0)
-    check("1 vehicle  1 VRU" in txt and "red (0.47)" in txt and "mode 2 (p 0.50)" in txt and "device 118 ms" in txt
-          and "in 3.0 s" in txt, "overlay text")
+    txt = ML.summary_text(r, scene="TIER IV valday", frame=3, round_trip_ms=181.0, dropped=0, data_note="note", logged_path=True)
+    check("1 vehicles, 1 VRU" in txt and "red (0.47)" in txt and "mode 2 (p 0.50)" in txt and "device 118 ms" in txt
+          and "in 3.0 s" in txt and "yellow: actual path" in txt and txt.startswith("TIER IV valday"), "overlay text")
+    txt2 = ML.summary_text(r, scene="PandaSet 019", frame=3, round_trip_ms=1.0, dropped=0, data_note="n", logged_path=False)
+    check("actual path" not in txt2, "no logged-path legend without a logged path")
+    txt3 = ML.summary_text(r, scene="s", frame=1, round_trip_ms=1.0, dropped=0, data_note="", logged_path=True, vru_threshold=0.4)
+    check("VRU (score >= 0.4)" in txt3 and max(len(l) for l in txt3.splitlines()) <= 110, "legend names the VRU threshold, lines that fit the overlay")
     r4 = ML.parse_response(fake_response(trajectory=[[1.0, 0.0]] * 4))
-    check("in 2.0 s" in ML.summary_text(r4, seq="019", frame=1, round_trip_ms=1.0, profile="fast", dropped=0),
+    check("in 2.0 s" in ML.summary_text(r4, scene="s", frame=1, round_trip_ms=1.0, dropped=0, data_note="", logged_path=False),
           "overlay horizon follows the number of points and dt")
+    check("p150" in ML.title_text("fast") and "fast" in ML.title_text("fast"), "title")
+    tri = ML.ribbon([(0.0, 0.0), (2.0, 0.0)], 1.8, 0.1)
+    ys = sorted({round(p[1], 6) for p in tri})
+    check(len(tri) % 6 == 0 and len(tri) == 6 * 4 and ys == [-0.9, 0.9] and all(p[2] == 0.1 for p in tri),
+          "ribbon: two triangles per 0.5 m segment, 1.8 m wide")
     # base_link -> map: ego at (100, 50, 3) heading 90 deg; a straight path ahead goes north in the map
     T = ML.transform_matrix((100.0, 50.0, 3.0), ML.yaw_quat(math.pi / 2))
     tm = ML.trajectory_to_map(T, [[2.0, 0.0], [4.0, 0.0], [6.0, 1.0]], 0.5, z_lift=0.1)
@@ -227,22 +237,53 @@ def test_window_state_and_config():
         return
     cfg = yaml.safe_load(ML.rviz_config())
     names = [d["Name"] for d in cfg["Visualization Manager"]["Displays"]]
-    check(names == ["PandaSetLidar", "MeteorLaneRoad", "MeteorLaneMarkings", "MeteorEgo", "MeteorPlanModes", "MeteorBoxFill", "MeteorObjects",
-                    "MeteorEgoTrajectory", "MeteorText", "FrontCamera", "Cameras"], f"display list {names}")
+    check(names == ["Lane map road", "Lane map markings", "LiDAR raster (context)", "Ego vehicle", "METEOR plan", "METEOR objects",
+                    "Logged path (where the car drove)", "METEOR title", "METEOR text", "Front camera", "All cameras"],
+          f"display list {names}")
     topics = {d["Name"]: d["Topic"]["Value"] for d in cfg["Visualization Manager"]["Displays"]}
-    check(topics["MeteorObjects"] == "/perception/object_recognition/meteor/objects"
-          and topics["MeteorEgoTrajectory"] == "/planning/meteor/trajectory"
-          and topics["PandaSetLidar"] == "/sensing/lidar/concatenated/pointcloud", "display topics match the node")
+    check(topics["METEOR objects"] == "/perception/object_recognition/meteor/objects"
+          and topics["LiDAR raster (context)"] == "/sensing/lidar/bev_raster"
+          and topics["Logged path (where the car drove)"] == "/meteor_demo/logged_path", "display topics match the node and the bag")
+    cfgp = yaml.safe_load(ML.rviz_config(rig="pandaset"))
+    tp = {d["Name"]: d["Topic"]["Value"] for d in cfgp["Visualization Manager"]["Displays"]}
+    check(tp.get("LiDAR (context)") == "/sensing/lidar/concatenated/pointcloud" and "Logged path (where the car drove)" not in tp,
+          "PandaSet config: the point cloud, no logged path")
     wg = cfg["Window Geometry"]
     p2 = ML.parse_qt_window_state(wg["QMainWindow State"])
     check(wg["Width"] == 1920 and wg["Height"] == 1080 and [i["name"] for i in p2["areas"][0]["info"]["items"]]
-          == ["FrontCamera", "Cameras"], "window geometry names the image docks after the displays")
+          == ["Front camera", "All cameras"], "window geometry names the image docks after the displays")
+    check(cfg["Visualization Manager"]["Views"]["Current"]["Near Clip Distance"] == 2.0, "near clip 2 m")
     check(cfg["Visualization Manager"]["Global Options"]["Fixed Frame"] == "map"
           and cfg["Visualization Manager"]["Views"]["Current"]["Target Frame"] == "base_link", "fixed frame map, view follows base_link")
     node_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "meteor_node.py")).read()
+    bag_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "meteor_scene_to_bag.py")).read()
     for t in topics.values():
-        if t.startswith("/meteor") or "meteor" in t:
-            check(f'"{t}"' in node_src, f"node publishes {t}")
+        src, who = (bag_src, "the bag") if t.startswith(("/meteor_demo/", "/sensing/")) else (node_src, "the node")
+        check(f'"{t}"' in src, f"{who} publishes {t}")
+
+
+def test_rigs():
+    m, p = ML.RIGS["meteor"], ML.RIGS["pandaset"]
+    check(set(m.slot_map.values()) == set(ML.METEOR_CAMERAS) and m.narrow_source is None, "TIER IV rig: all eight real cameras")
+    check(set(p.slot_map.values()) == set(ML.METEOR_CAMERAS) - {"CAM_FRONT_NARROW", "CAM_BACK_NARROW"}
+          and p.narrow_source == "CAM_FRONT", "PandaSet rig: six cameras + the virtual narrow crop")
+    check(m.image_topic.format(slot="CAM_FRONT_WIDE") == "/sensing/camera/CAM_FRONT_WIDE/image_raw/compressed"
+          and p.image_topic.format(slot="CAM_FRONT") == "/nuscenes/CAM_FRONT/image/compressed", "topics")
+    for r in (m, p):
+        check(r.front_slot in r.slots and all(c in ML.METEOR_CAMERAS for row in r.mosaic for c in row), f"{r.name}: front, mosaic")
+    import importlib.util  # noqa: PLC0415
+    spec = importlib.util.spec_from_file_location("m2b", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                      "meteor_scene_to_bag.py"))
+    m2b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m2b)
+    lb = np.zeros((4, 400, 250), np.float32)
+    lb[3, 0, 0], lb[1, 0, 0], lb[0, 0, 0] = 1, 1.5, 2.0       # x 79.8, y 49.8: an obstacle
+    lb[3, 200, 125], lb[1, 200, 125] = 1, 0.1                  # ground only: dropped
+    pts = m2b.raster_points(lb, 0.3)
+    check(pts.shape == (1, 4) and close(pts[0], (79.8, 49.8, 1.5, 2.0), 1e-5), f"LiDAR raster cell centres {pts}")
+    check(abs(m2b.scene_start_epoch("Pct6CqsV_2026-01-23T15-26-01+0900_142") - 1769149561.0) < 1e-6, "scene start from the name")
+    q = m2b.mat_to_quat(ML.quat_to_mat(0.1, -0.2, 0.3, 0.9))
+    check(close(ML.quat_to_mat(q[1], q[2], q[3], q[0]), ML.quat_to_mat(0.1, -0.2, 0.3, 0.9), 1e-9), "bag quaternion (w, x, y, z)")
 
 
 def test_cv2():
@@ -271,11 +312,14 @@ def test_cv2():
     check(int(np.abs(out.astype(int) - img).sum()) > 1000 and (img == 90).all(), "drawing on a copy")
     m = ML.mosaic({c: np.full((432, 768, 3), 60, np.uint8) for c in ML.METEOR_CAMERAS[:6]}, r)
     check(m.shape == (432, 1152, 3), "mosaic 3 x 2 of 384x216")
+    m8 = ML.mosaic({c: np.full((432, 768, 3), 60, np.uint8) for c in ML.METEOR_CAMERAS}, r, tile=(288, 162),
+                   layout=ML.RIGS["meteor"].mosaic, titles=ML.MOSAIC_TITLE["meteor"])
+    check(m8.shape == (324, 1152, 3), "mosaic 4 x 2 of 288x162 for the eight-camera rig")
 
 
 def main():
     for t in (test_geometry, test_intrinsics, test_projection, test_lane, test_request_response,
-              test_window_state_and_config, test_cv2):
+              test_window_state_and_config, test_rigs, test_cv2):
         t()
     print(f"test_meteor_lib: {N} checks passed")
 

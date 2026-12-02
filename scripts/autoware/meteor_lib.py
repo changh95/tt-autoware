@@ -4,10 +4,15 @@
 METEOR (AutowareFoundation/meteor v157, TIER IV) is a camera-only network with eight camera slots that outputs 3D boxes
 with futures, 2D boxes, a traffic light, a BEV lane map and an ego plan. There is no Autoware node for it; the p150
 package changh95/meteor-p150 serves it over HTTP (POST /predict, contract in its SERVING.md section 3). This module
-turns six PandaSet cameras, as pandaset_to_bag.py writes them (nuScenes slot names), into that request, and the
-response into plain arrays that the ROS node publishes as Autoware messages and RViz markers.
+turns a camera set into that request, and the response into plain arrays that the ROS node publishes as Autoware
+messages and RViz markers. Two rigs (RIGS below):
 
-Rig (PandaSet -> METEOR slots), the mapping the meteor-p150 card uses for its public PandaSet frames:
+`meteor`: TIER IV's own eight-camera rig, the one METEOR was trained on, as in AutowareFoundation/meteor-demo-scenes
+(meteor_scene_to_bag.py): eight real cameras at 768x432, sent as they are (the dataset's JPEG bytes), K and pose from
+the scene's manifest. This is METEOR's domain.
+
+`pandaset`: six PandaSet cameras, as pandaset_to_bag.py writes them (nuScenes slot names), mapped like the meteor-p150
+card maps its public PandaSet frames:
   CAM_FRONT -> CAM_FRONT_WIDE, CAM_FRONT_LEFT -> CAM_FRONT_LEFT, CAM_FRONT_RIGHT -> CAM_FRONT_RIGHT,
   CAM_BACK -> CAM_BACK_WIDE, CAM_BACK_LEFT (PandaSet left_camera) -> CAM_BACK_LEFT, CAM_BACK_RIGHT -> CAM_BACK_RIGHT,
   CAM_FRONT_NARROW = a virtual crop of CAM_FRONT with METEOR's narrow field of view (30.4 deg horizontal, same pose),
@@ -46,11 +51,42 @@ LANE_CLASSES = ("bg", "road", "sidewalk", "crosswalk", "laneline", "stopline", "
 LANE_CELL_M = 0.2
 LANE_ROWS, LANE_COLS = 800, 500  # row 0 = 80 m ahead, column 0 = 50 m to the left
 # RGB per lane class (bg is never drawn)
-LANE_RGB = {1: (58, 64, 78), 2: (120, 98, 72), 3: (235, 235, 235), 4: (250, 210, 40), 5: (235, 50, 50),
-            6: (255, 140, 0), 7: (80, 200, 255), 8: (170, 90, 220)}
+LANE_RGB = {1: (44, 49, 60), 2: (66, 60, 76), 3: (168, 176, 192), 4: (240, 240, 240), 5: (235, 64, 64),
+            6: (160, 172, 196), 7: (120, 190, 255), 8: (92, 72, 124)}
 # assumed box heights (METEOR predicts no z and no height): drawing only
 ASSUMED_HEIGHT = {"VEHICLE": 1.6, "VRU": 1.7}
 LABEL_MIN_BOX_PX = 45      # 2D box labels only on boxes at least this wide (pixels of a 960 px wide image)
+
+
+
+class Rig:
+    """How a camera rig reaches METEOR: the bag's camera slots (topic and TF frame names), their METEOR slot, the topics,
+    where the front narrow camera comes from, what the video shows and where the ego mesh sits."""
+
+    def __init__(self, name, slots, slot_map, image_topic, info_topic, narrow_source, front_slot, mosaic, spread_s,
+                 ego_mesh_x, data_note, lidar_topic, lidar_style):
+        self.name, self.slots, self.slot_map = name, tuple(slots), dict(slot_map)
+        self.image_topic, self.info_topic = image_topic, info_topic
+        self.narrow_source, self.front_slot, self.mosaic = narrow_source, front_slot, tuple(tuple(r) for r in mosaic)
+        self.spread_s, self.ego_mesh_x, self.data_note = spread_s, ego_mesh_x, data_note
+        self.lidar_topic, self.lidar_style = lidar_topic, lidar_style
+
+
+RIGS = {
+    "meteor": Rig("meteor", METEOR_CAMERAS, {c: c for c in METEOR_CAMERAS}, "/sensing/camera/{slot}/image_raw/compressed",
+                  "/sensing/camera/{slot}/camera_info", None, "CAM_FRONT_WIDE",
+                  (("CAM_FRONT_LEFT", "CAM_FRONT_WIDE", "CAM_FRONT_NARROW", "CAM_FRONT_RIGHT"),
+                   ("CAM_BACK_LEFT", "CAM_BACK_WIDE", "CAM_BACK_NARROW", "CAM_BACK_RIGHT")),
+                  0.05, 1.395,     # base_link = rear axle on the road (Autoware): the Lexus mesh centre is wheel_base / 2 ahead
+                  "TIER IV demo scene, 8 cameras, 5 Hz",     # run_meteor_demo.sh says per scene whether it is training data
+                  "/sensing/lidar/bev_raster", "raster"),
+    "pandaset": Rig("pandaset", BAG_SLOTS, SLOT_MAP, "/nuscenes/{slot}/image/compressed", "/nuscenes/{slot}/camera_info",
+                    NARROW_SOURCE, NARROW_SOURCE,
+                    (("CAM_FRONT_LEFT", "CAM_FRONT_WIDE", "CAM_FRONT_RIGHT"), ("CAM_BACK_LEFT", "CAM_BACK_WIDE", "CAM_BACK_RIGHT")),
+                    0.15, 0.0,     # base_link under PandaSet's roof lidar, near the middle of the car
+                    "PandaSet (US, another rig): outside METEOR's training data, 6 cameras + a virtual front narrow",
+                    "/sensing/lidar/concatenated/pointcloud", "points"),
+}
 TL_RGB = {"none": (190, 190, 190), "green": (40, 220, 90), "yellow": (250, 210, 40), "red": (240, 60, 60)}
 
 
@@ -64,7 +100,7 @@ def quat_to_mat(x: float, y: float, z: float, w: float) -> np.ndarray:
 
 
 def mat_to_quat(R: np.ndarray) -> Tuple[float, float, float, float]:
-    """3x3 rotation -> (x, y, z, w)."""
+    """3x3 rotation -> (x, y, z, w) (ROS order; meteor_scene_to_bag.mat_to_quat returns (w, x, y, z))."""
     R = np.asarray(R, dtype=np.float64)
     t = R[0, 0] + R[1, 1] + R[2, 2]
     if t > 0:
@@ -333,9 +369,13 @@ def heading_along(points: Sequence[Tuple[float, float]]) -> List[float]:
     return hs
 
 
-def summary_text(resp: Mapping[str, Any], *, seq: str, frame: int, round_trip_ms: float, profile: str,
-                 dropped: int) -> str:
-    """The overlay text (a few short lines)."""
+def title_text(profile: str) -> str:
+    return f"METEOR (TIER IV) on Tenstorrent p150  |  Autoware  |  {profile} profile"
+
+
+def summary_text(resp: Mapping[str, Any], *, scene: str, frame: int, round_trip_ms: float, dropped: int,
+                 data_note: str, logged_path: bool, vru_threshold: Optional[float] = None) -> str:
+    """The overlay text under the title: scene, what METEOR saw and planned, the p150 timing, the legend."""
     dets = resp["detections"]
     nveh = sum(1 for o in dets if o["label"] == "VEHICLE")
     nvru = len(dets) - nveh
@@ -349,16 +389,33 @@ def summary_text(resp: Mapping[str, Any], *, seq: str, frame: int, round_trip_ms
     traj = resp["trajectory"]
     dist = math.hypot(*traj[-1]) if traj else 0.0
     horizon = len(traj) * (plan.get("dt") or 0.5)
+    legend = "green: METEOR plan" + ("  |  yellow: actual path" if logged_path else "") + \
+        "  |  blue: vehicle  |  pink: VRU" + (f" (score >= {vru_threshold:g})" if vru_threshold else "") + \
+        "  |  grey: LiDAR"
     lines = [
-        f"METEOR v157 on Tenstorrent p150  ({profile} profile)",
-        f"PandaSet {seq}  frame {frame}   (camera only: 6 cameras + virtual front narrow)",
-        f"3D objects: {nveh} vehicle  {nvru} VRU     traffic light: {tl.get('state', 'none')} ({tl_p:.2f})",
-        f"ego plan: {mode_txt}  {dist:.1f} m in {horizon:.1f} s  steer {plan['steer']:+.3f} rad  brake p {plan['brake_prob']:.2f}",
-        f"server: device {t.get('device', float('nan')):.0f} ms  total {t.get('total', float('nan')):.0f} ms   "
-        f"round trip {round_trip_ms:.0f} ms   frames skipped {dropped}",
-        "PandaSet is outside METEOR's training data (TIER IV rig, Japan); box heights are assumed",
+        f"{scene}   frame {frame}",
+        data_note,
+        f"objects: {nveh} vehicles, {nvru} VRU  |  traffic light: {tl.get('state', 'none')} ({tl_p:.2f})",
+        f"plan: {mode_txt}, {dist:.1f} m in {horizon:.1f} s  |  steer {plan['steer']:+.3f} rad  |  brake p {plan['brake_prob']:.2f}",
+        f"p150: device {t.get('device', float('nan')):.0f} ms, server {t.get('total', float('nan')):.0f} ms, "
+        f"round trip {round_trip_ms:.0f} ms  |  frames skipped {dropped}",
+        legend,
     ]
     return "\n".join(lines)
+
+
+def ribbon(points: Sequence[Tuple[float, float]], width: float, z: float = 0.1) -> List[Tuple[float, float, float]]:
+    """A flat band of the given width along a polyline, as TRIANGLE_LIST vertices (two triangles per segment)."""
+    pts = densify(list(points), 0.5) if len(points) > 1 else list(points)
+    hs = heading_along(pts)
+    half = width / 2.0
+    left = [(x - math.sin(h) * half, y + math.cos(h) * half) for (x, y), h in zip(pts, hs)]
+    right = [(x + math.sin(h) * half, y - math.cos(h) * half) for (x, y), h in zip(pts, hs)]
+    tri: List[Tuple[float, float, float]] = []
+    for i in range(len(pts) - 1):
+        a, b, c, d = left[i], right[i], left[i + 1], right[i + 1]
+        tri += [(a[0], a[1], z), (b[0], b[1], z), (c[0], c[1], z), (c[0], c[1], z), (b[0], b[1], z), (d[0], d[1], z)]
+    return tri
 
 
 # ---------------------------------------------------------------- drawing (cv2)
@@ -454,20 +511,22 @@ def frame_report(resp: Mapping[str, Any], *, stamp: float, seq: str, frame: int,
                        "request_bytes": request_bytes, "dropped_sets": dropped}, sort_keys=True)
 
 
-MOSAIC_LAYOUT = (("CAM_FRONT_LEFT", "CAM_FRONT_WIDE", "CAM_FRONT_RIGHT"),
-                 ("CAM_BACK_LEFT", "CAM_BACK_WIDE", "CAM_BACK_RIGHT"))
-MOSAIC_TITLE = {"CAM_FRONT_LEFT": "front left", "CAM_FRONT_WIDE": "front", "CAM_FRONT_RIGHT": "front right",
-                "CAM_BACK_LEFT": "left", "CAM_BACK_WIDE": "back", "CAM_BACK_RIGHT": "right"}
+MOSAIC_LAYOUT = RIGS["pandaset"].mosaic
+MOSAIC_TITLE = {"pandaset": {"CAM_FRONT_LEFT": "front left", "CAM_FRONT_WIDE": "front", "CAM_FRONT_RIGHT": "front right",
+                             "CAM_BACK_LEFT": "left", "CAM_BACK_WIDE": "back", "CAM_BACK_RIGHT": "right"},
+                "meteor": {"CAM_FRONT_LEFT": "front left", "CAM_FRONT_WIDE": "front wide", "CAM_FRONT_NARROW": "front narrow",
+                           "CAM_FRONT_RIGHT": "front right", "CAM_BACK_LEFT": "back left", "CAM_BACK_WIDE": "back wide",
+                           "CAM_BACK_NARROW": "back narrow", "CAM_BACK_RIGHT": "back right"}}
 
 
-def mosaic(images_net: Mapping[str, np.ndarray], resp: Mapping[str, Any], tile: Tuple[int, int] = (384, 216)
-           ) -> np.ndarray:
-    """The six METEOR inputs (768x432 BGR, as sent) in a 3 x 2 grid with METEOR's 2D boxes of each camera.
-    Titles are the PandaSet camera names (left/right = PandaSet's side cameras in METEOR's back-left/right slots)."""
+def mosaic(images_net: Mapping[str, np.ndarray], resp: Mapping[str, Any], tile: Tuple[int, int] = (384, 216),
+           layout: Sequence[Sequence[str]] = MOSAIC_LAYOUT, titles: Optional[Mapping[str, str]] = None) -> np.ndarray:
+    """The METEOR inputs (768x432 BGR, as sent) in a grid (rows of METEOR camera names) with METEOR's 2D boxes."""
     import cv2  # noqa: PLC0415
     tw, th = tile
+    titles = titles or MOSAIC_TITLE["pandaset"]
     rows = []
-    for row in MOSAIC_LAYOUT:
+    for row in layout:
         cells = []
         for name in row:
             img = images_net.get(name)
@@ -476,9 +535,9 @@ def mosaic(images_net: Mapping[str, np.ndarray], resp: Mapping[str, Any], tile: 
                 x0, y0, x1, y1 = (int(v) for v in b["box_xyxy"])
                 cv2.rectangle(img, (x0, y0), (x1, y1), (0, 230, 255), 2, cv2.LINE_AA)
             img = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
-            cv2.rectangle(img, (0, 0), (len(MOSAIC_TITLE[name]) * 9 + 10, 20), (20, 20, 20), -1)
-            cv2.putText(img, MOSAIC_TITLE[name], (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 235, 235), 1,
-                        cv2.LINE_AA)
+            title = titles.get(name, name)
+            cv2.rectangle(img, (0, 0), (len(title) * 9 + 10, 20), (20, 20, 20), -1)
+            cv2.putText(img, title, (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 235, 235), 1, cv2.LINE_AA)
             cv2.rectangle(img, (0, 0), (tw - 1, th - 1), (40, 40, 40), 1)
             cells.append(img)
         rows.append(np.hstack(cells))
@@ -625,32 +684,71 @@ def _markers(name: str, topic: str) -> str:
           Value: true"""
 
 
-def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, view_distance: float = 58.0,
-                view_pitch: float = 0.95, focal_x: float = 5.0) -> str:
-    """The RViz config of the METEOR demo: on the left the 3D view following the ego from behind and above (PandaSet
-    lidar for context, METEOR's lane map, 3D boxes with futures, the plan modes, the selected ego path as an Autoware
-    Trajectory, a text overlay); on the right a dock with the annotated front camera above the six inputs.
-    Near clip 2 m (not RViz's 0.01): with the camera about 60 m away the depth buffer of the offscreen software GL cannot
-    tell the path (10 cm above the road) from the lane cloud at 0.01, and the path flickers under the road cells."""
+def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, rig: str = "meteor",
+                view_distance: float = 44.0, view_pitch: float = 0.85, focal_x: float = 8.0) -> str:
+    """The RViz config of the METEOR demo. Left: the 3D view following the ego from behind and above: the ego as Autoware's
+    Lexus model, METEOR's lane map on the road, METEOR's objects in Autoware's PredictedObjects display (Autoware's colours:
+    vehicles blue, VRU pink, with their futures), METEOR's plan (green band) and, for the TIER IV scenes, the logged path
+    (yellow); the LiDAR, faint grey, for context (the TIER IV scenes ship a 0.4 m raster: cells above 0.3 m;
+    PandaSet: the point cloud). Right: a dock with the annotated front camera above all camera inputs.
+    Near clip 2 m (not RViz's 0.01): with the camera about 50 m away the depth buffer of the offscreen software GL cannot
+    tell the layers apart at 0.01."""
+    r = RIGS[rig]
     central_w = width - dock_w - 4
     dock_h = height - 80
     inner = dock_w - 18
+    cols = max(len(row) for row in r.mosaic)
     front_h = int(round(inner * 540 / 960)) + 24
-    cams_h = int(round(inner * 432 / 1152)) + 24
-    state = qt_window_state(1, [("FrontCamera", front_h), ("Cameras", cams_h)], (dock_w, dock_h), (central_w, dock_h))
-    displays = "\n".join([
-        _cloud("PandaSetLidar", "/sensing/lidar/concatenated/pointcloud", "Best Effort", "FlatColor", "Points", 0.05,
-               0.4, color="150; 158; 170", size_px=1),
-        _cloud("MeteorLaneRoad", "/meteor/lane/road", "Reliable", "RGB8", "Flat Squares", 0.4, 0.55),
-        _cloud("MeteorLaneMarkings", "/meteor/lane/markings", "Reliable", "RGB8", "Flat Squares", 0.2, 1.0),
-        _markers("MeteorEgo", "/meteor/ego_marker"),
-        _markers("MeteorPlanModes", "/meteor/plan_modes"),
-        _markers("MeteorBoxFill", "/meteor/box_fill"),
-        f"""        - Class: autoware_perception_rviz_plugin/PredictedObjects
-          Color: 255; 160; 30
+    cams_h = int(round(inner * (len(r.mosaic) * 216) / (cols * 384))) + 24
+    names = ("Front camera", "All cameras")
+    state = qt_window_state(1, [(names[0], front_h), (names[1], cams_h)], (dock_w, dock_h), (central_w, dock_h))
+    if r.lidar_style == "raster":
+        lidar = f"""        - Alpha: 0.3
+          Autocompute Intensity Bounds: false
+          Class: rviz_default_plugins/PointCloud2
+          Color: 140; 152; 172
+          Color Transformer: FlatColor
+          Decay Time: 0
           Enabled: true
-          Line Width: 0.25
-          Name: MeteorObjects
+          Name: LiDAR raster (context)
+          Position Transformer: XYZ
+          Selectable: false
+          Size (Pixels): 2
+          Size (m): 0.3
+          Style: Flat Squares
+{_QOS.format(rel="Best Effort", topic=r.lidar_topic)}
+          Use Fixed Frame: true
+          Use rainbow: true
+          Value: true"""
+    else:
+        lidar = f"""        - Alpha: 0.4
+          Autocompute Intensity Bounds: false
+          Class: rviz_default_plugins/PointCloud2
+          Color: 140; 152; 172
+          Color Transformer: FlatColor
+          Decay Time: 0
+          Enabled: true
+          Name: LiDAR (context)
+          Position Transformer: XYZ
+          Selectable: false
+          Size (Pixels): 1
+          Size (m): 0.05
+          Style: Points
+{_QOS.format(rel="Best Effort", topic=r.lidar_topic)}
+          Use Fixed Frame: true
+          Use rainbow: true
+          Value: true"""
+    parts = [
+        _cloud("Lane map road", "/meteor/lane/road", "Reliable", "RGB8", "Flat Squares", 0.42, 1.0),
+        _cloud("Lane map markings", "/meteor/lane/markings", "Reliable", "RGB8", "Flat Squares", 0.2, 1.0),
+        lidar,
+        _markers("Ego vehicle", "/meteor/ego_marker"),
+        _markers("METEOR plan", "/meteor/plan_modes"),
+        f"""        - Class: autoware_perception_rviz_plugin/PredictedObjects
+          Color: 30; 144; 255
+          Enabled: true
+          Line Width: 0.2
+          Name: METEOR objects
           Namespaces: {{}}
           Path:
             Path Confidence: false
@@ -659,21 +757,21 @@ def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, view_
             Predicted Path: true
           Per Class Color:
             ANIMAL: 255; 105; 180
-            BUS: 255; 160; 30
-            CAR: 255; 160; 30
-            CYCLIST: 255; 70; 70
+            BUS: 30; 144; 255
+            CAR: 30; 144; 255
+            CYCLIST: 255; 192; 203
             HAZARD: 255; 69; 0
-            MOTORCYCLE: 255; 70; 70
-            PEDESTRIAN: 255; 70; 70
-            TRAILER: 255; 160; 30
-            TRUCK: 255; 160; 30
+            MOTORCYCLE: 255; 192; 203
+            PEDESTRIAN: 255; 192; 203
+            TRAILER: 30; 144; 255
+            TRUCK: 30; 144; 255
             UNKNOWN: 255; 255; 255
             Value: true
           Shape:
             BBox Footprint: false
             Mesh:
               Signal Lights: false
-              Value: false
+              Value: true
             Shape Type: Skeleton 3D
           Text:
             Acceleration: false
@@ -686,36 +784,41 @@ def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, view_
           Vector:
             Twist: false
             Yaw Rate: false""",
-        f"""        - Alpha: 1
-          Class: rviz_plugins/Trajectory
-          Color Border Vel Max: 3
+    ]
+    if r.name == "meteor":
+        parts.append(f"""        - Alpha: 0.85
+          Buffer Length: 1
+          Class: rviz_default_plugins/Path
+          Color: 255; 214; 0
           Enabled: true
-          Name: MeteorEgoTrajectory
-{_QOS.format(rel="Reliable", topic="/planning/meteor/trajectory")}
-          Value: true
-          View Path:
-            Alpha: 1.0
-            Color: 60; 230; 90
-            Constant Color: true
-            Value: true
-            Width: 1.8
-          View Velocity:
-            Alpha: 0.999
-            Color: 0; 0; 0
-            Constant Color: false
-            Scale: 0.3
-            Value: false""",
-        f"""        - Class: rviz_2d_overlay_plugins/TextOverlay
+          Head Diameter: 0.3
+          Head Length: 0.2
+          Length: 0.3
+          Line Style: Billboards
+          Line Width: 0.3
+          Name: Logged path (where the car drove)
+          Offset:
+            X: 0
+            Y: 0
+            Z: 0.12
+          Pose Color: 255; 214; 0
+          Pose Style: None
+          Radius: 0.03
+          Shaft Diameter: 0.1
+          Shaft Length: 0.1
+{_QOS.format(rel="Reliable", topic="/meteor_demo/logged_path")}
+          Value: true""")
+    for name, topic, size in (("METEOR title", "/meteor/overlay_title", None), ("METEOR text", "/meteor/overlay", None)):
+        parts.append(f"""        - Class: rviz_2d_overlay_plugins/TextOverlay
           Enabled: true
-          Name: MeteorText
+          Name: {name}
           Overtake BG Color Properties: false
           Overtake FG Color Properties: false
           Overtake Position Properties: false
-{_QOS.format(rel="Reliable", topic="/meteor/overlay")}
-          Value: true""",
-        _image("FrontCamera", "/meteor/debug/front_image"),
-        _image("Cameras", "/meteor/debug/cameras"),
-    ])
+{_QOS.format(rel="Reliable", topic=topic)}
+          Value: true""")
+    parts += [_image(names[0], "/meteor/debug/front_image"), _image(names[1], "/meteor/debug/cameras")]
+    displays = "\n".join(parts)
     return f"""Panels: []
 Visualization Manager:
   Class: ""
@@ -723,7 +826,7 @@ Visualization Manager:
 {displays}
   Enabled: true
   Global Options:
-    Background Color: 15; 20; 23
+    Background Color: 12; 15; 20
     Fixed Frame: map
     Frame Rate: 15
   Name: root
@@ -757,9 +860,9 @@ Visualization Manager:
       Yaw: 3.141592653589793
     Saved: ~
 Window Geometry:
-  Cameras:
+  {names[1]}:
     collapsed: false
-  FrontCamera:
+  {names[0]}:
     collapsed: false
   Height: {height}
   Hide Left Dock: true
@@ -779,12 +882,13 @@ if __name__ == "__main__":
     ap.add_argument("--make-rviz-config", metavar="OUT", help="write the demo's RViz config to OUT")
     ap.add_argument("--size", default="1920x1080")
     ap.add_argument("--dock-width", type=int, default=1040)
+    ap.add_argument("--rig", choices=sorted(RIGS), default="meteor")
     a = ap.parse_args()
     if a.make_rviz_config:
         w, h = (int(v) for v in a.size.lower().split("x"))
         with open(a.make_rviz_config, "w") as f:
-            f.write(rviz_config(w, h, a.dock_width))
-        print(f"wrote {a.make_rviz_config} ({w}x{h}, dock {a.dock_width})")
+            f.write(rviz_config(w, h, a.dock_width, rig=a.rig))
+        print(f"wrote {a.make_rviz_config} ({w}x{h}, dock {a.dock_width}, rig {a.rig})")
     else:
         ap.print_help()
         sys.exit(2)
