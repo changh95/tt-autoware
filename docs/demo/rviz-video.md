@@ -2,7 +2,7 @@
 
 The owner asked for a video of the planner working: a start pose, a checkpoint and a goal chosen arbitrarily, with buses, pedestrians and cars put in the ego's way, recorded while the ego handles them. This page is about the tooling that records such a take and grades it. A take is never edited or faked: every take gets a verdict computed from what was measured, and failed takes are kept.
 
-Status (2026-11-25, round 3 after the second review): tested on the host (`scripts/autoware/test_video_scenario.py`: no ROS; the recorder also runs for real against a stub `docker`). **One take has been recorded** on the real stack (2026-11-24, "First take" below). The recording pipeline worked; the verdict was `SETUP_FAILED` because AUTO never became available. The default scenario `showcase_1` is still **UNVERIFIED**: the real planner has not driven it yet.
+Status (2026-12-03): `showcase_1` has been driven by the real planner on the Tenstorrent backend. Take 2 (2026-11-25) and take 3 (2026-12-03 00:38 KST, repo 3e4c4ab) are both **PASS** (arrived, no footprint overlap). Take 3 is published in the GitHub release [`demo-videos`](https://github.com/changh95/tt-autoware/releases/tag/demo-videos) as `diffusion_planner_tt_p150_showcase_1.mp4` (142.5 s, 1920x1080, 15 fps): parked car passed at 2.05 m, pedestrian 1 yielded (min gap 2.23 m), bus yielded (4.18 m), slow car yielded and followed (5.95 m), pedestrian 2 yielded (5.32 m), max speed 4.5 m/s, max offset from the route centre line 0.63 m. The text below up to "Next run" is the round 3 record of 2026-11-25 and is kept as it was.
 
 | File | What it is |
 | --- | --- |

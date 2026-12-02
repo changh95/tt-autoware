@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""meteor_lib.py - the pure logic of the METEOR Autoware demo (meteor_node.py): camera rig, request, response, drawing.
+
+METEOR (AutowareFoundation/meteor v157, TIER IV) is a camera-only network with eight camera slots that outputs 3D boxes
+with futures, 2D boxes, a traffic light, a BEV lane map and an ego plan. There is no Autoware node for it; the p150
+package changh95/meteor-p150 serves it over HTTP (POST /predict, contract in its SERVING.md section 3). This module
+turns six PandaSet cameras, as pandaset_to_bag.py writes them (nuScenes slot names), into that request, and the
+response into plain arrays that the ROS node publishes as Autoware messages and RViz markers.
+
+Rig (PandaSet -> METEOR slots), the mapping the meteor-p150 card uses for its public PandaSet frames:
+  CAM_FRONT -> CAM_FRONT_WIDE, CAM_FRONT_LEFT -> CAM_FRONT_LEFT, CAM_FRONT_RIGHT -> CAM_FRONT_RIGHT,
+  CAM_BACK -> CAM_BACK_WIDE, CAM_BACK_LEFT (PandaSet left_camera) -> CAM_BACK_LEFT, CAM_BACK_RIGHT -> CAM_BACK_RIGHT,
+  CAM_FRONT_NARROW = a virtual crop of CAM_FRONT with METEOR's narrow field of view (30.4 deg horizontal, same pose),
+  CAM_BACK_NARROW absent: sent as an all-zero image (the HTTP route wants all eight slots; the server treats an all-zero
+  narrow camera as absent and gives it CAM_BACK_WIDE's K and pose, METEOR's trained 7-camera configuration).
+Every camera is resized here to the network's 768x432 with cv2.INTER_AREA and its K scaled per row, exactly what the
+server does for a larger image (ttaw.image_area.scale_intrinsics), so the server's own resize is a no-op.
+PandaSet is out of domain for METEOR (trained on TIER IV's own Japanese recordings): the card measures recall 0.46 for
+vehicles within 20 m on PandaSet 019 with the fp32 reference itself. The demo shows what the network outputs, not an
+accuracy claim.
+
+Frames: base_link = x forward, y left, z up, origin on the road (pandaset_to_bag.py --base-z-offset -0.29), which is
+METEOR's ego frame. Camera frames in /tf_static are optical frames (x right, y down, z forward) = METEOR's camera frame.
+
+Standard library + numpy; cv2 only for image work (imported lazily, so the host tests of the geometry need no cv2).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import math
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+
+NET_W, NET_H = 768, 432
+METEOR_CAMERAS = ("CAM_FRONT_WIDE", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK_WIDE", "CAM_BACK_LEFT",
+                  "CAM_BACK_RIGHT", "CAM_FRONT_NARROW", "CAM_BACK_NARROW")
+# bag slot (pandaset_to_bag.py, nuScenes names) -> METEOR slot
+SLOT_MAP = {"CAM_FRONT": "CAM_FRONT_WIDE", "CAM_FRONT_LEFT": "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT": "CAM_FRONT_RIGHT",
+            "CAM_BACK": "CAM_BACK_WIDE", "CAM_BACK_LEFT": "CAM_BACK_LEFT", "CAM_BACK_RIGHT": "CAM_BACK_RIGHT"}
+BAG_SLOTS = tuple(SLOT_MAP)
+NARROW_SOURCE = "CAM_FRONT"
+NARROW_HFOV_DEG = 30.4          # METEOR's narrow cameras (the synthetic_8cam rig of the package: fx 1413.4 at 768 px)
+LANE_CLASSES = ("bg", "road", "sidewalk", "crosswalk", "laneline", "stopline", "road_edge", "marking", "parking")
+LANE_CELL_M = 0.2
+LANE_ROWS, LANE_COLS = 800, 500  # row 0 = 80 m ahead, column 0 = 50 m to the left
+# RGB per lane class (bg is never drawn)
+LANE_RGB = {1: (58, 64, 78), 2: (120, 98, 72), 3: (235, 235, 235), 4: (250, 210, 40), 5: (235, 50, 50),
+            6: (255, 140, 0), 7: (80, 200, 255), 8: (170, 90, 220)}
+# assumed box heights (METEOR predicts no z and no height): drawing only
+ASSUMED_HEIGHT = {"VEHICLE": 1.6, "VRU": 1.7}
+LABEL_MIN_BOX_PX = 45      # 2D box labels only on boxes at least this wide (pixels of a 960 px wide image)
+TL_RGB = {"none": (190, 190, 190), "green": (40, 220, 90), "yellow": (250, 210, 40), "red": (240, 60, 60)}
+
+
+# ---------------------------------------------------------------- geometry
+def quat_to_mat(x: float, y: float, z: float, w: float) -> np.ndarray:
+    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def mat_to_quat(R: np.ndarray) -> Tuple[float, float, float, float]:
+    """3x3 rotation -> (x, y, z, w)."""
+    R = np.asarray(R, dtype=np.float64)
+    t = R[0, 0] + R[1, 1] + R[2, 2]
+    if t > 0:
+        s = math.sqrt(t + 1.0) * 2
+        w, x, y, z = 0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+        w, x, y, z = (R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+        w, x, y, z = (R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+        w, x, y, z = (R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s
+    return x, y, z, w
+
+
+def yaw_quat(yaw: float) -> Tuple[float, float, float, float]:
+    return 0.0, 0.0, math.sin(yaw / 2.0), math.cos(yaw / 2.0)
+
+
+def transform_matrix(translation: Sequence[float], quat_xyzw: Sequence[float]) -> np.ndarray:
+    T = np.eye(4)
+    T[:3, :3] = quat_to_mat(*quat_xyzw)
+    T[:3, 3] = [float(v) for v in translation]
+    return T
+
+
+def yaw_of(T: np.ndarray) -> float:
+    return math.atan2(T[1, 0], T[0, 0])
+
+
+def scale_K(K: np.ndarray, src_wh: Tuple[int, int], dst_wh: Tuple[int, int] = (NET_W, NET_H)) -> np.ndarray:
+    """K of a src image -> K of the resized dst image: row 0 x dst_w/src_w, row 1 x dst_h/src_h (the package's rule)."""
+    k = np.array(K, dtype=np.float64).reshape(3, 3).copy()
+    k[0] *= dst_wh[0] / float(src_wh[0])
+    k[1] *= dst_wh[1] / float(src_wh[1])
+    return k
+
+
+def narrow_crop(K: np.ndarray, img_wh: Tuple[int, int], hfov_deg: float = NARROW_HFOV_DEG
+                ) -> Tuple[Tuple[int, int, int, int], np.ndarray]:
+    """The window (x0, y0, w, h) of a 16:9 crop with horizontal field of view hfov_deg, centred on the principal point
+    (clipped to the image), and the K of the cropped image. The crop keeps the source camera's pose."""
+    K = np.array(K, dtype=np.float64).reshape(3, 3)
+    fx, cx, cy = K[0, 0], K[0, 2], K[1, 2]
+    W, H = img_wh
+    cw = int(round(2.0 * fx * math.tan(math.radians(hfov_deg) / 2.0)))
+    cw = max(NET_W, min(cw, W))
+    ch = int(round(cw * NET_H / float(NET_W)))
+    ch = min(ch, H)
+    x0 = int(round(cx - cw / 2.0))
+    y0 = int(round(cy - ch / 2.0))
+    x0 = max(0, min(x0, W - cw))
+    y0 = max(0, min(y0, H - ch))
+    Kc = K.copy()
+    Kc[0, 2] -= x0
+    Kc[1, 2] -= y0
+    return (x0, y0, cw, ch), Kc
+
+
+def hfov_deg(K: np.ndarray, width: int) -> float:
+    return math.degrees(2.0 * math.atan(width / 2.0 / float(np.asarray(K).reshape(3, 3)[0, 0])))
+
+
+def box_corners(center: Sequence[float], size: Sequence[float], yaw: float, z0: float = 0.0, z1: float = 1.6
+                ) -> np.ndarray:
+    """8 corners (base_link) of a box: center [x, y], size [length, width], yaw; bottom 4 then top 4."""
+    cx, cy = float(center[0]), float(center[1])
+    L, Wd = float(size[0]), float(size[1])
+    c, s = math.cos(yaw), math.sin(yaw)
+    pts = []
+    for z in (z0, z1):
+        for dx, dy in ((L / 2, Wd / 2), (L / 2, -Wd / 2), (-L / 2, -Wd / 2), (-L / 2, Wd / 2)):
+            pts.append((cx + c * dx - s * dy, cy + s * dx + c * dy, z))
+    return np.array(pts, dtype=np.float64)
+
+
+BOX_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+
+
+def project(K: np.ndarray, T_base_from_cam: np.ndarray, pts_base: np.ndarray, min_z: float = 0.5
+            ) -> Tuple[np.ndarray, np.ndarray]:
+    """base_link points (N, 3) -> pixel coordinates (N, 2) and a mask of the points in front of the camera."""
+    T_cam_from_base = np.linalg.inv(T_base_from_cam)
+    p = np.asarray(pts_base, dtype=np.float64).reshape(-1, 3)
+    pc = (T_cam_from_base[:3, :3] @ p.T).T + T_cam_from_base[:3, 3]
+    ok = pc[:, 2] > min_z
+    z = np.where(ok, pc[:, 2], 1.0)
+    uv = (np.asarray(K).reshape(3, 3) @ (pc / z[:, None]).T).T[:, :2]
+    return uv, ok
+
+
+# ---------------------------------------------------------------- lane map
+def lane_cells(lane: np.ndarray, classes: Iterable[int], stride: int = 1, z: float = 0.02) -> Tuple[np.ndarray, np.ndarray]:
+    """Cells of the given classes -> (xyz (N, 3) float32 in base_link at height z, class (N,) uint8).
+    Row r, column c is the cell centre x = 80 - 0.2 (r + 0.5), y = 50 - 0.2 (c + 0.5); stride > 1 keeps every
+    stride-th row and column (for the big road class)."""
+    lane = np.asarray(lane)
+    if lane.shape != (LANE_ROWS, LANE_COLS):
+        raise ValueError(f"lane map must be {LANE_ROWS}x{LANE_COLS}, got {lane.shape}")
+    sub = lane[::stride, ::stride]
+    mask = np.isin(sub, np.fromiter(classes, dtype=np.int64))
+    r, c = np.nonzero(mask)
+    r = r * stride
+    c = c * stride
+    half = LANE_CELL_M * stride / 2.0
+    x = 80.0 - LANE_CELL_M * r - half
+    y = 50.0 - LANE_CELL_M * c - half
+    xyz = np.stack([x, y, np.full_like(x, z, dtype=np.float64)], axis=1).astype(np.float32)
+    return xyz, lane[r, c].astype(np.uint8)
+
+
+def pack_rgb(cls: np.ndarray) -> np.ndarray:
+    """class (N,) -> float32 'rgb' values (PCL packing: 0x00RRGGBB reinterpreted as float32)."""
+    lut = np.zeros(256, dtype=np.uint32)
+    for k, (r, g, b) in LANE_RGB.items():
+        lut[k] = (r << 16) | (g << 8) | b
+    return lut[np.asarray(cls, dtype=np.uint8)].view(np.float32)
+
+
+def cloud_bytes(xyz: np.ndarray, rgb: np.ndarray) -> bytes:
+    """x y z rgb float32 records (point_step 16)."""
+    rec = np.empty(len(xyz), dtype=[("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("rgb", "<f4")])
+    if len(xyz):
+        rec["x"], rec["y"], rec["z"] = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+        rec["rgb"] = rgb
+    return rec.tobytes()
+
+
+# ---------------------------------------------------------------- request / response
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def mat_list(T: np.ndarray) -> List[List[float]]:
+    return [[float(v) for v in row] for row in np.asarray(T)]
+
+
+def build_request(images: Mapping[str, bytes], intrinsics: Mapping[str, np.ndarray],
+                  extrinsics: Mapping[str, np.ndarray], ego_speed: float, stream: Optional[Mapping[str, Any]] = None,
+                  params: Optional[Mapping[str, Any]] = None, image_size: Tuple[int, int] = (NET_W, NET_H)
+                  ) -> Dict[str, Any]:
+    """The /predict body. images = {METEOR slot: encoded image bytes (JPEG / PNG) at image_size},
+    intrinsics = {slot: K of that image}, extrinsics = {slot: T_ref_from_camera (optical -> base_link)}.
+    The six wide / corner slots are required here; the served HTTP route wants all eight (an absent narrow camera as an
+    all-zero image), the Python API accepts a missing narrow slot."""
+    required = [c for c in METEOR_CAMERAS if not c.endswith("_NARROW")]
+    missing = [c for c in required if c not in images]
+    unknown = [c for c in images if c not in METEOR_CAMERAS]
+    if missing or unknown:
+        raise ValueError(f"cameras missing {missing}, unknown {unknown}")
+    if not (isinstance(ego_speed, (int, float)) and math.isfinite(float(ego_speed))):
+        raise ValueError(f"ego_speed must be a finite number, got {ego_speed!r}")
+    cams = {}
+    for name in images:
+        cams[name] = {"intrinsics": mat_list(np.asarray(intrinsics[name]).reshape(3, 3)),
+                      "T_ref_from_camera": mat_list(extrinsics[name]), "image_size": list(image_size)}
+    req: Dict[str, Any] = {
+        "images": [{"camera": name, "data": b64(images[name])} for name in METEOR_CAMERAS if name in images],
+        "calibration": {"frame_id": "base_link", "cameras": cams},
+        "ego_speed": float(ego_speed),
+    }
+    if stream:
+        req["stream"] = dict(stream)
+    if params:
+        req["params"] = dict(params)
+    return req
+
+
+def stream_entry(stream_id: str, reset: bool, timestamp_s: float, T_world_from_ego: np.ndarray) -> Dict[str, Any]:
+    return {"id": stream_id, "reset": bool(reset), "timestamp_s": float(timestamp_s),
+            "T_world_from_ego": mat_list(T_world_from_ego)}
+
+
+def parse_response(d: Mapping[str, Any]) -> Dict[str, Any]:
+    """The /predict JSON -> plain values with defaults; raises ValueError on a body that is not METEOR's."""
+    if "detections" not in d or "trajectory" not in d:
+        raise ValueError(f"not a METEOR response: keys {sorted(d)[:12]}")
+    dets = []
+    for o in d.get("detections") or []:
+        dets.append({"label": str(o.get("label", "VEHICLE")), "score": float(o.get("score", 0.0)),
+                     "center": [float(v) for v in o["center"][:2]], "size": [float(v) for v in o["size"][:2]],
+                     "yaw": float(o.get("yaw", 0.0)), "stationary": bool(o.get("stationary", False)),
+                     "future": [[float(a), float(b)] for a, b in (o.get("future") or [])]})
+    plan = dict(d.get("plan") or {})
+    out = {"detections": dets,
+           "trajectory": [[float(a), float(b)] for a, b in d.get("trajectory") or []],
+           "plan": {"mode": int(plan.get("mode", 0)), "mode_probs": [float(v) for v in plan.get("mode_probs") or []],
+                    "paths": [[[float(a), float(b)] for a, b in p] for p in plan.get("paths") or []],
+                    "steer": float(plan.get("steer", 0.0)), "accel": float(plan.get("accel", 0.0)),
+                    "brake_prob": float(plan.get("brake_prob", 0.0)), "dt": float(plan.get("dt", 0.5))},
+           "detections_2d": {k: [{"label": str(b.get("label", "")), "score": float(b.get("score", 0.0)),
+                                  "box_xyxy": [float(v) for v in b["box_xyxy"]]} for b in (v or [])]
+                             for k, v in (d.get("detections_2d") or {}).items()},
+           "traffic_light": dict(d.get("traffic_light") or {"state": "none", "probs": []}),
+           "lane": d.get("lane"),
+           "timing_ms": {k: float(v) for k, v in (d.get("timing_ms") or {}).items()},
+           "meta": dict(d.get("meta") or {})}
+    return out
+
+
+def decode_lane(lane_entry: Optional[Mapping[str, Any]]) -> Optional[np.ndarray]:
+    """The response's lane PNG -> uint8 (800, 500), or None."""
+    if not lane_entry or not lane_entry.get("data"):
+        return None
+    import cv2  # noqa: PLC0415
+    buf = np.frombuffer(base64.b64decode(lane_entry["data"]), dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise ValueError("lane PNG did not decode")
+    if img.ndim == 3:
+        img = img[:, :, 0]
+    return img
+
+
+def trajectory_with_origin(traj: Sequence[Sequence[float]], dt: float) -> List[Tuple[float, float, float, float]]:
+    """METEOR's ego path (points at dt, 2 dt, ...) -> [(t, x, y, v)] starting at the ego (0, 0) at t = 0;
+    v = distance to the next point / dt (the last point keeps the previous speed)."""
+    pts = [(0.0, 0.0)] + [(float(a), float(b)) for a, b in traj]
+    out = []
+    for i, (x, y) in enumerate(pts):
+        if i + 1 < len(pts):
+            v = math.hypot(pts[i + 1][0] - x, pts[i + 1][1] - y) / dt
+        else:
+            v = out[-1][3] if out else 0.0
+        out.append((i * dt, x, y, v))
+    return out
+
+
+def densify(points: Sequence[Tuple[float, float]], step: float) -> List[Tuple[float, float]]:
+    """Points every <= step metres along a polyline (the corners kept)."""
+    out: List[Tuple[float, float]] = []
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        n = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / step)))
+        out += [(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n) for k in range(n)]
+    if points:
+        out.append(tuple(points[-1]))
+    return out
+
+
+def trajectory_to_map(T_map_base: np.ndarray, traj: Sequence[Sequence[float]], dt: float, z_lift: float = 0.1
+                      ) -> List[Tuple[float, float, float, float, float, float]]:
+    """METEOR's ego path (base_link, points at dt, 2 dt, ...) -> [(t, x, y, z, yaw, v)] in the map frame, starting at the
+    ego. Positions are T_map_base applied to (x, y, 0) (+ z_lift, so the path draws above the lane cloud); yaw = the ego's
+    map yaw + the path heading in base_link (exact for a level ego; PandaSet's pitch and roll are small)."""
+    tp = trajectory_with_origin(traj, dt)
+    hs = heading_along([(x, y) for _t, x, y, _v in tp])
+    yaw0 = yaw_of(T_map_base)
+    out = []
+    for (ts, x, y, v), h in zip(tp, hs):
+        pm = np.asarray(T_map_base) @ np.array([x, y, 0.0, 1.0])
+        yaw = math.atan2(math.sin(yaw0 + h), math.cos(yaw0 + h))
+        out.append((ts, float(pm[0]), float(pm[1]), float(pm[2]) + z_lift, yaw, v))
+    return out
+
+
+def heading_along(points: Sequence[Tuple[float, float]]) -> List[float]:
+    """Heading of each point toward the next one (the last one keeps the previous heading)."""
+    hs = []
+    for i in range(len(points)):
+        j = min(i + 1, len(points) - 1)
+        k = j - 1 if j == i else i
+        dx, dy = points[j][0] - points[k][0], points[j][1] - points[k][1]
+        hs.append(math.atan2(dy, dx) if (dx or dy) else (hs[-1] if hs else 0.0))
+    return hs
+
+
+def summary_text(resp: Mapping[str, Any], *, seq: str, frame: int, round_trip_ms: float, profile: str,
+                 dropped: int) -> str:
+    """The overlay text (a few short lines)."""
+    dets = resp["detections"]
+    nveh = sum(1 for o in dets if o["label"] == "VEHICLE")
+    nvru = len(dets) - nveh
+    tl = resp["traffic_light"]
+    probs = tl.get("probs") or []
+    tl_p = max(probs) if probs else 0.0
+    plan = resp["plan"]
+    mp = plan["mode_probs"]
+    mode_txt = f"mode {plan['mode']}" + (f" (p {mp[plan['mode']]:.2f})" if plan["mode"] < len(mp) else "")
+    t = resp["timing_ms"]
+    traj = resp["trajectory"]
+    dist = math.hypot(*traj[-1]) if traj else 0.0
+    horizon = len(traj) * (plan.get("dt") or 0.5)
+    lines = [
+        f"METEOR v157 on Tenstorrent p150  ({profile} profile)",
+        f"PandaSet {seq}  frame {frame}   (camera only: 6 cameras + virtual front narrow)",
+        f"3D objects: {nveh} vehicle  {nvru} VRU     traffic light: {tl.get('state', 'none')} ({tl_p:.2f})",
+        f"ego plan: {mode_txt}  {dist:.1f} m in {horizon:.1f} s  steer {plan['steer']:+.3f} rad  brake p {plan['brake_prob']:.2f}",
+        f"server: device {t.get('device', float('nan')):.0f} ms  total {t.get('total', float('nan')):.0f} ms   "
+        f"round trip {round_trip_ms:.0f} ms   frames skipped {dropped}",
+        "PandaSet is outside METEOR's training data (TIER IV rig, Japan); box heights are assumed",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- drawing (cv2)
+def _bgr(rgb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    return rgb[2], rgb[1], rgb[0]
+
+
+def annotate_front(img_bgr: np.ndarray, K_img: np.ndarray, T_base_from_cam: np.ndarray, resp: Mapping[str, Any],
+                   boxes2d_scale: Tuple[float, float], camera: str = "CAM_FRONT_WIDE") -> np.ndarray:
+    """Draw on a copy of the front image (whose K is K_img): the selected ego path and the other plan modes on the
+    road, the projected 3D boxes (assumed heights), the 2D boxes of `camera` (pixels of the 768x432 input, scaled by
+    boxes2d_scale) and the traffic light state."""
+    import cv2  # noqa: PLC0415
+    out = img_bgr.copy()
+    H, W = out.shape[:2]
+    lw = max(1, int(round(W / 640)))
+    plan = resp["plan"]
+    # plan modes (thin) and the selected path (filled band, 1.8 m wide)
+    for i, p in enumerate(plan["paths"]):
+        if i == plan["mode"] or not p:
+            continue
+        pts = np.array([[0.0, 0.0, 0.0]] + [[a, b, 0.0] for a, b in p])
+        uv, ok = project(K_img, T_base_from_cam, pts)
+        uv = uv[ok]
+        if len(uv) >= 2:
+            cv2.polylines(out, [uv.astype(np.int32)], False, (200, 200, 200), lw, cv2.LINE_AA)
+    traj = resp["trajectory"]
+    if traj:
+        pts = densify([(0.0, 0.0)] + [tuple(p) for p in traj], 0.5)
+        cam_x = float(T_base_from_cam[0, 3])
+        hs = heading_along(pts)
+        keep = [i for i, (x, _y) in enumerate(pts) if x > cam_x + 2.0]
+        if len(keep) >= 2:
+            left, right = [], []
+            for i in keep:
+                (x, y), h = pts[i], hs[i]
+                nx, ny = -math.sin(h) * 0.9, math.cos(h) * 0.9
+                left.append((x + nx, y + ny, 0.0))
+                right.append((x - nx, y - ny, 0.0))
+            uv, ok = project(K_img, T_base_from_cam, np.array(left + right[::-1]))
+            if ok.all():
+                overlay = out.copy()
+                cv2.fillPoly(overlay, [uv.astype(np.int32)], (60, 200, 60), cv2.LINE_AA)
+                out = cv2.addWeighted(overlay, 0.35, out, 0.65, 0)
+            uv, ok = project(K_img, T_base_from_cam, np.array([[pts[i][0], pts[i][1], 0.0] for i in keep]))
+            uv = uv[ok]
+            if len(uv) >= 2:
+                cv2.polylines(out, [uv.astype(np.int32)], False, (60, 255, 60), 2 * lw, cv2.LINE_AA)
+    # 3D boxes
+    for o in resp["detections"]:
+        h = ASSUMED_HEIGHT.get(o["label"], 1.6)
+        cs = box_corners(o["center"], o["size"], o["yaw"], 0.0, h)
+        uv, ok = project(K_img, T_base_from_cam, cs)
+        if not ok.all():
+            continue
+        if (uv[:, 0].max() < 0 or uv[:, 0].min() > W or uv[:, 1].max() < 0 or uv[:, 1].min() > H):
+            continue
+        col = (255, 160, 30) if o["label"] == "VEHICLE" else (60, 60, 255)
+        for a, b in BOX_EDGES:
+            cv2.line(out, tuple(int(v) for v in uv[a]), tuple(int(v) for v in uv[b]), col, lw, cv2.LINE_AA)
+    # 2D boxes
+    sx, sy = boxes2d_scale
+    for b in resp["detections_2d"].get(camera, []):
+        x0, y0, x1, y1 = b["box_xyxy"]
+        p0 = (int(x0 * sx), int(y0 * sy))
+        p1 = (int(x1 * sx), int(y1 * sy))
+        cv2.rectangle(out, p0, p1, (0, 230, 255), lw, cv2.LINE_AA)
+        if p1[0] - p0[0] >= LABEL_MIN_BOX_PX * W / 960.0:
+            cv2.putText(out, f"{b['label']} {b['score']:.2f}", (p0[0], max(12, p0[1] - 4)), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.35 * lw, (0, 230, 255), max(1, lw - 1), cv2.LINE_AA)
+    # traffic light
+    tl = resp["traffic_light"]
+    state = str(tl.get("state", "none"))
+    txt = f"traffic light (METEOR): {state}"
+    (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.5 * lw, lw)
+    cv2.rectangle(out, (8, 8), (8 + 30 * lw + tw, 8 + 22 * lw), (20, 20, 20), -1)
+    cv2.circle(out, (8 + 11 * lw, 8 + 11 * lw), 8 * lw, _bgr(TL_RGB.get(state, (190, 190, 190))), -1, cv2.LINE_AA)
+    cv2.putText(out, txt, (8 + 24 * lw, 8 + 11 * lw + th // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * lw,
+                (240, 240, 240), lw, cv2.LINE_AA)
+    return out
+
+
+def frame_report(resp: Mapping[str, Any], *, stamp: float, seq: str, frame: int, round_trip_ms: float,
+                 request_bytes: int, dropped: int) -> str:
+    """One JSON line of the run log (no images)."""
+    return json.dumps({"stamp": round(stamp, 6), "seq": seq, "frame": frame,
+                       "n_det": len(resp["detections"]),
+                       "n_vehicle": sum(1 for o in resp["detections"] if o["label"] == "VEHICLE"),
+                       "traffic_light": resp["traffic_light"].get("state"),
+                       "plan_mode": resp["plan"]["mode"], "steer": resp["plan"]["steer"],
+                       "path_len_3s": round(math.hypot(*resp["trajectory"][-1]), 3) if resp["trajectory"] else 0.0,
+                       "timing_ms": resp["timing_ms"], "round_trip_ms": round(round_trip_ms, 1),
+                       "request_bytes": request_bytes, "dropped_sets": dropped}, sort_keys=True)
+
+
+MOSAIC_LAYOUT = (("CAM_FRONT_LEFT", "CAM_FRONT_WIDE", "CAM_FRONT_RIGHT"),
+                 ("CAM_BACK_LEFT", "CAM_BACK_WIDE", "CAM_BACK_RIGHT"))
+MOSAIC_TITLE = {"CAM_FRONT_LEFT": "front left", "CAM_FRONT_WIDE": "front", "CAM_FRONT_RIGHT": "front right",
+                "CAM_BACK_LEFT": "left", "CAM_BACK_WIDE": "back", "CAM_BACK_RIGHT": "right"}
+
+
+def mosaic(images_net: Mapping[str, np.ndarray], resp: Mapping[str, Any], tile: Tuple[int, int] = (384, 216)
+           ) -> np.ndarray:
+    """The six METEOR inputs (768x432 BGR, as sent) in a 3 x 2 grid with METEOR's 2D boxes of each camera.
+    Titles are the PandaSet camera names (left/right = PandaSet's side cameras in METEOR's back-left/right slots)."""
+    import cv2  # noqa: PLC0415
+    tw, th = tile
+    rows = []
+    for row in MOSAIC_LAYOUT:
+        cells = []
+        for name in row:
+            img = images_net.get(name)
+            img = np.zeros((NET_H, NET_W, 3), np.uint8) if img is None else img.copy()
+            for b in resp["detections_2d"].get(name, []):
+                x0, y0, x1, y1 = (int(v) for v in b["box_xyxy"])
+                cv2.rectangle(img, (x0, y0), (x1, y1), (0, 230, 255), 2, cv2.LINE_AA)
+            img = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(img, (0, 0), (len(MOSAIC_TITLE[name]) * 9 + 10, 20), (20, 20, 20), -1)
+            cv2.putText(img, MOSAIC_TITLE[name], (5, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 235, 235), 1,
+                        cv2.LINE_AA)
+            cv2.rectangle(img, (0, 0), (tw - 1, th - 1), (40, 40, 40), 1)
+            cells.append(img)
+        rows.append(np.hstack(cells))
+    return np.vstack(rows)
+
+
+# ---------------------------------------------------------------- RViz window layout (Qt QMainWindow::saveState)
+def _qstring(s: str) -> bytes:
+    b = s.encode("utf-16-be")
+    return len(b).to_bytes(4, "big") + b
+
+
+def _i32(v: int) -> bytes:
+    return int(v).to_bytes(4, "big", signed=True)
+
+
+def qt_window_state(area: int, widgets: Sequence[Tuple[str, int]], dock_size: Tuple[int, int],
+                    central_size: Tuple[int, int]) -> str:
+    """Hex of a QMainWindow state (Qt 5, dock part only: QMainWindow restores the toolbars from their defaults)
+    with ONE dock area (0 left, 1 right, 2 top, 3 bottom) holding the dock widgets `widgets` = [(objectName, size
+    along the area)], stacked (vertical for left/right). RViz names an Image display's dock widget after the display.
+    Layout: int 0xff (version marker), int 0 (version), uchar 0xfd, int 1 (areas), int area, QSize, uchar 0xfc
+    (sequence), uchar orientation (2 vertical / 1 horizontal), int n, per widget uchar 0xfb, QString, uchar 1
+    (visible), int pos, int size, int 0, int 0; then QSize of the central widget and 4 corner ints."""
+    orient = 2 if area in (0, 1) else 1
+    out = bytearray(_i32(0xFF) + _i32(0))
+    out += bytes([0xFD]) + _i32(1) + _i32(area) + _i32(dock_size[0]) + _i32(dock_size[1])
+    out += bytes([0xFC, orient]) + _i32(len(widgets))
+    pos = 0
+    for name, size in widgets:
+        out += bytes([0xFB]) + _qstring(name) + bytes([1]) + _i32(pos) + _i32(size) + _i32(0) + _i32(0)
+        pos += size + 4
+    out += _i32(central_size[0]) + _i32(central_size[1])
+    for corner in (1, 2, 1, 2):       # Qt's defaults: top-left/bottom-left -> left (1), top-right/bottom-right -> right (2)
+        out += _i32(corner)
+    return out.hex()
+
+
+def parse_qt_window_state(hexstr: str) -> Dict[str, Any]:
+    """Inverse of qt_window_state for the dock part (also reads RViz's own files; tests and sanity checks)."""
+    b = bytes.fromhex(hexstr)
+    i = 0
+
+    def u8() -> int:
+        nonlocal i
+        i += 1
+        return b[i - 1]
+
+    def i32() -> int:
+        nonlocal i
+        i += 4
+        return int.from_bytes(b[i - 4:i], "big", signed=True)
+
+    def qs() -> str:
+        nonlocal i
+        n = int.from_bytes(b[i:i + 4], "big")
+        i += 4
+        if n == 0xFFFFFFFF:
+            return ""
+        s = b[i:i + n].decode("utf-16-be")
+        i += n
+        return s
+
+    def info() -> Dict[str, Any]:
+        mk = u8()
+        tab = None
+        if mk == 0xFA:
+            tab = i32()
+        o, n = u8(), i32()
+        items = []
+        for _ in range(n):
+            m = u8()
+            if m == 0xFB:
+                items.append({"name": qs(), "flags": u8(), "pos": i32(), "size": i32(), "a": i32(), "b": i32()})
+            elif m == 0xFC:
+                pos, size, _a, _b = i32(), i32(), i32(), i32()
+                items.append({"pos": pos, "size": size, "sub": info()})
+            else:
+                raise ValueError(f"unknown item marker {m:#x} at {i - 1}")
+        return {"tabbed": tab, "orientation": o, "items": items}
+
+    if i32() != 0xFF:
+        raise ValueError("no version marker")
+    version = i32()
+    if u8() != 0xFD:
+        raise ValueError("no dock state marker")
+    areas = []
+    for _ in range(i32()):
+        area, w, h = i32(), i32(), i32()
+        areas.append({"area": area, "size": (w, h), "info": info()})
+    central = (i32(), i32())
+    corners = [i32() for _ in range(4)]
+    return {"version": version, "areas": areas, "central": central, "corners": corners, "rest_bytes": len(b) - i}
+
+
+# ---------------------------------------------------------------- RViz config of the demo
+_QOS = """          Topic:
+            Depth: 5
+            Durability Policy: Volatile
+            History Policy: Keep Last
+            Reliability Policy: {rel}
+            Value: {topic}"""
+
+
+def _cloud(name: str, topic: str, rel: str, transformer: str, style: str, size_m: float, alpha: float,
+           color: str = "200; 200; 210", size_px: int = 2) -> str:
+    return f"""        - Alpha: {alpha}
+          Autocompute Intensity Bounds: true
+          Class: rviz_default_plugins/PointCloud2
+          Color: {color}
+          Color Transformer: {transformer}
+          Decay Time: 0
+          Enabled: true
+          Name: {name}
+          Position Transformer: XYZ
+          Selectable: false
+          Size (Pixels): {size_px}
+          Size (m): {size_m}
+          Style: {style}
+{_QOS.format(rel=rel, topic=topic)}
+          Use Fixed Frame: true
+          Use rainbow: true
+          Value: true"""
+
+
+def _image(name: str, topic: str) -> str:
+    return f"""        - Class: rviz_default_plugins/Image
+          Enabled: true
+          Max Value: 1
+          Median window: 5
+          Min Value: 0
+          Name: {name}
+          Normalize Range: true
+{_QOS.format(rel="Reliable", topic=topic)}
+          Value: true"""
+
+
+def _markers(name: str, topic: str) -> str:
+    return f"""        - Class: rviz_default_plugins/MarkerArray
+          Enabled: true
+          Name: {name}
+          Namespaces: {{}}
+{_QOS.format(rel="Reliable", topic=topic)}
+          Value: true"""
+
+
+def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, view_distance: float = 58.0,
+                view_pitch: float = 0.95, focal_x: float = 5.0) -> str:
+    """The RViz config of the METEOR demo: on the left the 3D view following the ego from behind and above (PandaSet
+    lidar for context, METEOR's lane map, 3D boxes with futures, the plan modes, the selected ego path as an Autoware
+    Trajectory, a text overlay); on the right a dock with the annotated front camera above the six inputs.
+    Near clip 2 m (not RViz's 0.01): with the camera about 60 m away the depth buffer of the offscreen software GL cannot
+    tell the path (10 cm above the road) from the lane cloud at 0.01, and the path flickers under the road cells."""
+    central_w = width - dock_w - 4
+    dock_h = height - 80
+    inner = dock_w - 18
+    front_h = int(round(inner * 540 / 960)) + 24
+    cams_h = int(round(inner * 432 / 1152)) + 24
+    state = qt_window_state(1, [("FrontCamera", front_h), ("Cameras", cams_h)], (dock_w, dock_h), (central_w, dock_h))
+    displays = "\n".join([
+        _cloud("PandaSetLidar", "/sensing/lidar/concatenated/pointcloud", "Best Effort", "FlatColor", "Points", 0.05,
+               0.4, color="150; 158; 170", size_px=1),
+        _cloud("MeteorLaneRoad", "/meteor/lane/road", "Reliable", "RGB8", "Flat Squares", 0.4, 0.55),
+        _cloud("MeteorLaneMarkings", "/meteor/lane/markings", "Reliable", "RGB8", "Flat Squares", 0.2, 1.0),
+        _markers("MeteorEgo", "/meteor/ego_marker"),
+        _markers("MeteorPlanModes", "/meteor/plan_modes"),
+        _markers("MeteorBoxFill", "/meteor/box_fill"),
+        f"""        - Class: autoware_perception_rviz_plugin/PredictedObjects
+          Color: 255; 160; 30
+          Enabled: true
+          Line Width: 0.25
+          Name: MeteorObjects
+          Namespaces: {{}}
+          Path:
+            Path Confidence: false
+            Path Footprint: false
+            Path Resolution: Normal
+            Predicted Path: true
+          Per Class Color:
+            ANIMAL: 255; 105; 180
+            BUS: 255; 160; 30
+            CAR: 255; 160; 30
+            CYCLIST: 255; 70; 70
+            HAZARD: 255; 69; 0
+            MOTORCYCLE: 255; 70; 70
+            PEDESTRIAN: 255; 70; 70
+            TRAILER: 255; 160; 30
+            TRUCK: 255; 160; 30
+            UNKNOWN: 255; 255; 255
+            Value: true
+          Shape:
+            BBox Footprint: false
+            Mesh:
+              Signal Lights: false
+              Value: false
+            Shape Type: Skeleton 3D
+          Text:
+            Acceleration: false
+            Existence Probability: false
+            Label: false
+            UUID: false
+            Velocity: false
+{_QOS.format(rel="Reliable", topic="/perception/object_recognition/meteor/objects")}
+          Value: true
+          Vector:
+            Twist: false
+            Yaw Rate: false""",
+        f"""        - Alpha: 1
+          Class: rviz_plugins/Trajectory
+          Color Border Vel Max: 3
+          Enabled: true
+          Name: MeteorEgoTrajectory
+{_QOS.format(rel="Reliable", topic="/planning/meteor/trajectory")}
+          Value: true
+          View Path:
+            Alpha: 1.0
+            Color: 60; 230; 90
+            Constant Color: true
+            Value: true
+            Width: 1.8
+          View Velocity:
+            Alpha: 0.999
+            Color: 0; 0; 0
+            Constant Color: false
+            Scale: 0.3
+            Value: false""",
+        f"""        - Class: rviz_2d_overlay_plugins/TextOverlay
+          Enabled: true
+          Name: MeteorText
+          Overtake BG Color Properties: false
+          Overtake FG Color Properties: false
+          Overtake Position Properties: false
+{_QOS.format(rel="Reliable", topic="/meteor/overlay")}
+          Value: true""",
+        _image("FrontCamera", "/meteor/debug/front_image"),
+        _image("Cameras", "/meteor/debug/cameras"),
+    ])
+    return f"""Panels: []
+Visualization Manager:
+  Class: ""
+  Displays:
+{displays}
+  Enabled: true
+  Global Options:
+    Background Color: 15; 20; 23
+    Fixed Frame: map
+    Frame Rate: 15
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/ThirdPersonFollower
+      Distance: {view_distance}
+      Enable Stereo Rendering:
+        Stereo Eye Separation: 0.06
+        Stereo Focal Distance: 1
+        Swap Stereo Eyes: false
+        Value: false
+      Focal Point:
+        X: {focal_x}
+        Y: 0
+        Z: 0
+      Focal Shape Fixed Size: true
+      Focal Shape Size: 0.05
+      Invert Z Axis: false
+      Name: Current View
+      Near Clip Distance: 2.0
+      Pitch: {view_pitch}
+      Target Frame: base_link
+      Value: ThirdPersonFollower (rviz_default_plugins)
+      Yaw: 3.141592653589793
+    Saved: ~
+Window Geometry:
+  Cameras:
+    collapsed: false
+  FrontCamera:
+    collapsed: false
+  Height: {height}
+  Hide Left Dock: true
+  Hide Right Dock: false
+  QMainWindow State: {state}
+  Width: {width}
+  X: 0
+  Y: 0
+"""
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    ap = argparse.ArgumentParser(description="meteor_lib helpers")
+    ap.add_argument("--make-rviz-config", metavar="OUT", help="write the demo's RViz config to OUT")
+    ap.add_argument("--size", default="1920x1080")
+    ap.add_argument("--dock-width", type=int, default=1040)
+    a = ap.parse_args()
+    if a.make_rviz_config:
+        w, h = (int(v) for v in a.size.lower().split("x"))
+        with open(a.make_rviz_config, "w") as f:
+            f.write(rviz_config(w, h, a.dock_width))
+        print(f"wrote {a.make_rviz_config} ({w}x{h}, dock {a.dock_width})")
+    else:
+        ap.print_help()
+        sys.exit(2)
