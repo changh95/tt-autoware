@@ -18,7 +18,8 @@
 # Usage:
 #   scripts/tt/install_tt_tooling.sh [options]
 #     --models "a/b c/d"   container packages to pull (default: changh95/diffusion-planner-p150
-#                          changh95/centerpoint-p150; also available: changh95/bevformer-p150)
+#                          changh95/centerpoint-p150; also available: changh95/bevformer-p150,
+#                          changh95/meteor-p150, changh95/METEOR-2-p150)
 #     --skip-cli           do not install the `tt` CLI venv
 #     --skip-pull          install tooling only, do not pull images
 #     --force-pull         re-pull even if the image is already loaded and matches the manifest
@@ -159,12 +160,15 @@ at_pin() {
 #   tag_suffix     image tag == tt-model/<name>:<first 12 hex of the manifest's image digest>
 #   docker_present docker holds the tag
 #   build_info     build_info.json (HF repo, same revision) records the same tag and image digest
-#   oci_config     the image's config digest, found by walking the OCI index published in the HF repo
+#   oci_config     the image's config digest, found by walking the OCI layout published in the HF repo
 #                  (image/blobs/sha256/<image digest> -> linux/amd64 manifest -> config), equals docker's image ID
 #   recorded_id    tt-model's own record (image_loaded_id) equals docker's image ID (this is what `tt-model pull`
 #                  and `serve` use to decide "already loaded")
-# NB: the manifest/build_info "digest" is the OCI INDEX digest (authors' containerd store); a classic-store
-# Docker (e.g. rootless 28.x here) names the loaded image by its CONFIG digest, so the two legitimately differ.
+# NB: the manifest/build_info "digest" is the OCI INDEX digest when the package was built with a containerd image
+# store (the packages built elsewhere); a classic-store Docker (e.g. rootless 28.x here) names the loaded image by
+# its CONFIG digest, so the two legitimately differ. A package BUILT on a classic-store Docker (changh95/METEOR-2-p150)
+# records the config digest itself: the blob is then the image config, and the manifest that names it is found from
+# image/index.json instead.
 VERIFY_PY='
 import json, subprocess, sys, urllib.request
 from tt_kernel import container_cli as c, localdb
@@ -198,9 +202,21 @@ except Exception as e:
     ck["build_info"] = "ERR %s" % type(e).__name__
 try:
     blob = lambda d: get(base + "image/blobs/sha256/" + d.split(":", 1)[1])
-    idx = blob(want)
-    mf = next(m for m in idx["manifests"] if (m.get("platform") or {}).get("architecture") == "amd64")
-    man = blob(mf["digest"])
+    def to_manifest(b):
+        # OCI index -> its linux/amd64 image manifest (or the only entry of a one-image index), nested indexes too
+        while "manifests" in b:
+            ms = b["manifests"]
+            amd = [m for m in ms if (m.get("platform") or {}).get("architecture") == "amd64"]
+            b = blob((amd or (ms if len(ms) == 1 else []))[0]["digest"])
+        return b
+    top = blob(want)
+    if "rootfs" in top:
+        # the digest is the image config itself (built on a classic-store Docker): it must be the config of the
+        # manifest that image/index.json names
+        man = to_manifest(get(base + "image/index.json"))
+        ck["config_is_digest"] = man["config"]["digest"] == want
+    else:
+        man = to_manifest(top)
     out["oci_config_digest"] = man["config"]["digest"]
     out["compressed_layer_bytes"] = sum(l["size"] for l in man["layers"])
     ck["oci_config"] = bool(have) and man["config"]["digest"] == have[0]

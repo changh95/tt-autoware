@@ -1,9 +1,10 @@
 # METEOR 2: CPU reference, p150 port and Autoware demo
 
 Status, 2026-12-04, Machine 1. Both forms of METEOR 2 run on the p150 and in the Autoware demo
-(`run_meteor_demo.sh --model meteor2 --form gather|npu`); **the demo form is Gather** (section 6). The package
-`changh95/METEOR-2-p150` is built and tested locally; it is not on Hugging Face yet (no Hugging Face login on this
-machine). Plan and decisions: PLAN.md, section "새 모델".
+(`run_meteor_demo.sh --model meteor2 --form gather|npu`); **the demo form is Gather** (section 6). The package is
+public on Hugging Face as [`changh95/METEOR-2-p150`](https://huggingface.co/changh95/METEOR-2-p150), with the Gather
+demo video on its card, and is served with `ttserve.sh` like the other packages (section 5). Plan and decisions:
+PLAN.md, section "새 모델".
 
 METEOR 2 (`AutowareFoundation/meteor2` v1.0, revision `0f10c8ee`, Apache-2.0, trained by TIER IV) is the successor of
 METEOR 1 (v157, the model of the first demo, published as `changh95/meteor-p150`; [meteor.md](meteor.md)). Same
@@ -146,6 +147,23 @@ Speed (batch 1, warm, the same 295 frames through the Python API, 768x432 JPEGs 
 | upscale + space-to-depth, median | 22.8 ms | 21.2 ms |
 | whole API call, median / p90 | 115 / 135 ms | 142 / 156 ms |
 
+Published on 2026-12-04 as [`changh95/METEOR-2-p150`](https://huggingface.co/changh95/METEOR-2-p150) (public, image
+`tt-model/meteor-2-p150:8509dbffe363`, 3.2 GB, Hub revision `a540985`). The card shows the Gather demo video of
+section 5 (`media/`; `media/ATTRIBUTION.md` gives the sources: the scenes are CC BY 4.0, for research and
+demonstration use). Like the other packages, the repo also carries `build_info.json` (image, base images and tt-metal
+of the build). `install_tt_tooling.sh` pulls and verifies it. Its `oci_config` check now also accepts a package built
+on a classic-store Docker such as this machine's: the image digest is then the image config itself, and the manifest
+is found through `image/index.json`. Served from the pulled package with `ttserve.sh` (07:44-07:59):
+
+| | Gather | NPU |
+| --- | --- | --- |
+| first start, `ttserve.sh start` to ready | 682 s: 590 s weight download from `AutowareFoundation/meteor2` (once per machine), 90 s kernel compile | 88 s (kernel compile) |
+| package smoke test (synthetic sample against its CPU reference) | PASS: 5 of 5 boxes, path ADE 0.039 m, lane cells 99.4 % | PASS: 5 of 5, 0.037 m, 98.5 % |
+| 10 warm requests of the sample, median: client round trip / device / server total | 181 / 92 / 162 ms | 194 / 114 / 180 ms |
+| `run_meteor_demo.sh --model meteor2 --form gather`, offscreen without recording | `valday` 147 of 147, `arterial_day` 148 of 148, 0 failed, round trip median 153 / 155 ms | |
+
+Without the recording (software GL and ffmpeg on the same host) the demo keeps up with every camera set.
+
 ## 5. The Autoware demo (`run_meteor_demo.sh --model meteor2`)
 
 The METEOR demo of [meteor.md](meteor.md) with `--model meteor2 --form gather|npu`: same bags (TIER IV scenes, the
@@ -167,14 +185,16 @@ The METEOR demo of [meteor.md](meteor.md) with `--model meteor2 --form gather|np
 - Title: "METEOR 2 (TIER IV) on Tenstorrent p150 | Autoware | gather form" (or npu).
 
 ```bash
-# until the package is on Hugging Face: the porting bundle serves its code (stops and restores the planner server)
-~/tt-autoware/METEOR-2-p150/bin/demo_session.sh gather --record
-# once published
-scripts/tt/install_tt_tooling.sh --skip-cli --models changh95/METEOR-2-p150
+scripts/tt/install_tt_tooling.sh --skip-cli --models changh95/METEOR-2-p150      # pull, once (3.2 GB)
 scripts/tt/ttserve.sh stop diffusion-planner
 scripts/tt/ttserve.sh start changh95/METEOR-2-p150 gather --wait 2400 --attach-net ttaw
 scripts/autoware/run_meteor_demo.sh --model meteor2 --form gather --record
+scripts/tt/ttserve.sh stop changh95/METEOR-2-p150 gather
+scripts/tt/ttserve.sh start diffusion-planner --wait 900 --attach-net ttaw
 ```
+
+To try changes to the port itself, the porting bundle's `bin/demo_session.sh <form> [run_meteor_demo args]` does the
+same with the bundle's code (it stops and restores the planner server).
 
 Recorded runs of 2026-12-04 with the packaged image (`tt-model/meteor-2-p150:0f13125974a6`, served as
 `tt-model serve --profile <form>` would serve it; it passed the package smoke test first: 5 of 5 boxes, path ADE
@@ -216,11 +236,10 @@ that can take another rig, such as KITScenes, if that becomes the demo data. The
 
 ## 7. Next steps
 
-1. Publish `changh95/METEOR-2-p150` (needs a Hugging Face login on Machine 1), then serve it with `ttserve.sh` like the
-   other packages and drop the bundle-side `demo_session.sh` from the run instructions.
-2. Put the Gather video in the GitHub release `demo-videos` next to METEOR 1's once the owner has watched it
-   (`$TTAW_HOME/logs/meteor/demo_20261203T190314Z/meteor_demo.mp4`).
-3. Optional, with the owner at the machine (a hang would take the shared chip down): custom device kernels for the
+Done on 2026-12-04: the package is published (section 4) and the Gather video is in the GitHub release `demo-videos`
+(`meteor2_gather_tt_p150_tier4_demo_scenes.mp4`, next to METEOR 1's) and on the model card.
+
+1. Optional, with the owner at the machine (a hang would take the shared chip down): custom device kernels for the
    lift and the polar product (about 4 ms), a faster JPEG decode in the server (18 ms now, mostly under the GIL).
-4. New data (TIER IV 10 FPS or KITScenes): Gather only for KITScenes; the 10 Hz rate leaves 100 ms per frame, which
+2. New data (TIER IV 10 FPS or KITScenes): Gather only for KITScenes; the 10 Hz rate leaves 100 ms per frame, which
    neither form meets today (Gather's server total is 156 ms in the demo).

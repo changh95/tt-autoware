@@ -352,7 +352,7 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
 - [x] CPU 기준: onnxruntime으로 두 형태를 데모 장면에서 돌리고, 그 출력을 기준값으로 저장한다(포팅 검증과 노드 개발용). 2026-12-03 완료, 결과는 `docs/demo/meteor2.md`.
 - [x] 데모 노드: 지금의 METEOR 데모를 모델 공통 부분(bag 변환, RViz 설정, 차량 모델, 녹화)과 모델별 부분으로 나눈다. METEOR 2의 입력(1152×648, 가속도, 0.5초 간격 자차 이력, 경로)과 출력(6초 경로, 3D 점유 격자)을 더한다. 2026-12-04 완료: `run_meteor_demo.sh --model meteor2 --form gather|npu`. 경로 입력은 보내지 않는다(데모에 목적지가 없다).
 - [x] 비교: METEOR 1(v157), gather, npu를 같은 장면에서 돌려 표 하나로 만든다. 항목은 장치 시간, 왕복 시간, 실시간 처리율, CPU 기준과의 일치도, 기록된 주행 경로 대비 3초 경로 오차(ADE)다. 이 표를 보고 데모에 쓸 형태를 고른다. 2026-12-04 완료(`docs/demo/meteor2.md` 6절). **데모 형태는 Gather.** 장치 시간 88 ms(NPU 115 ms, METEOR 1 122 ms), 데모에서 295프레임 중 293프레임 처리(NPU 262), 3초 ADE 0.410 m(NPU 0.434 m), 다른 카메라 구성(KITScenes 등)도 받는다.
-- [ ] HF 업로드: `tt-model push ~/ttaw-phase0/run/stage_m2/meteor-2-p150 --repo changh95/METEOR-2-p150`. 이 머신에 Hugging Face 로그인이 없어서 사용자가 `hf auth login`을 해야 한다. 올린 뒤에는 `ttserve.sh`로 띄우고, 데모 영상(Gather, `demo_20261203T190314Z`)은 사용자가 본 뒤 GitHub 릴리스 `demo-videos`에 올린다.
+- [x] HF 업로드: 2026-12-04 `changh95/METEOR-2-p150`으로 공개(리비전 `a540985`). 모델 카드에 Gather 데모 영상을 넣었다(`media/`, 출처와 라이선스는 `media/ATTRIBUTION.md`. 장면 데이터는 CC BY 4.0, 연구·시연 용도). 다른 패키지처럼 `build_info.json`도 올렸다. `install_tt_tooling.sh`로 받아 검증까지 통과했다(이 머신의 classic 이미지 저장소로 빌드한 패키지도 검증하도록 `oci_config` 검사를 고쳤다). `ttserve.sh`로 두 형태를 띄워 스모크 테스트를 통과했고, Gather로 데모를 돌려 295프레임을 모두 처리했다(녹화 없이). 같은 영상을 GitHub 릴리스 `demo-videos`에도 올렸다. 결과는 `docs/demo/meteor2.md` 4절.
 - 데이터: 지금은 TIER IV 데모 장면(5 Hz, 768×432)을 1152×648로 키워서 넣는다. 나중 데이터는 TIER IV의 10 FPS 데이터나 KITScenes가 될 수 있다(사용자가 TIER IV에 확인한다). KITScenes가 되면 NPU 형태는 쓸 수 없다(카메라 배치가 다르다).
 
 **QB2: VisionPilot 대 AutoE2E (나중)**
