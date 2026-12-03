@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """meteor2_ref.py - METEOR2 (both forms) with onnxruntime on the CPU over the TIER IV demo scenes: the reference that
-the p150 port (changh95/meteor2-p150) and the Autoware demo are checked against, and the first accuracy comparison
+the p150 port (changh95/METEOR-2-p150) and the Autoware demo are checked against, and the first accuracy comparison
 of the two forms. No chip, no ROS, no network.
 
   ~/ttaw-phase0/venv/meteor2-ref/bin/python -B scripts/autoware/meteor2_ref.py \

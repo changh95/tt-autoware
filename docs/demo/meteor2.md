@@ -1,7 +1,7 @@
 # METEOR2: CPU reference and the way to the p150 demo
 
-Status, 2026-12-03, Machine 1. **CPU reference only.** The p150 port (`changh95/meteor2-p150`, profiles `gather` and
-`npu`) and the Autoware demo node do not exist yet. Plan and decisions: PLAN.md, section "새 모델".
+Status, 2026-12-03, Machine 1. **CPU reference only.** The p150 port (Hugging Face `changh95/METEOR-2-p150`, profiles
+`gather` and `npu`) and the Autoware demo node do not exist yet. Plan and decisions: PLAN.md, section "새 모델".
 
 METEOR2 (`AutowareFoundation/meteor2` v1.0, revision `0f10c8ee`, Apache-2.0, trained by TIER IV) is the successor of
 METEOR v157, the model of the current demo ([meteor.md](meteor.md)). Same eight-camera rig (TIER IV's Co-MLOps DRS),
@@ -94,10 +94,13 @@ How far the two forms agree on the same frame (`--compare`, no route, 295 frames
 The two forms are two trained networks, not two compilations of one: they differ as much as that table shows, and the
 p150 port of each form is to be checked against its own form here, not against the other form.
 
-## 4. What the demo node will ask of `meteor2-p150` (proposal)
+## 4. What the demo node will ask of `METEOR-2-p150` (proposal)
 
-The p150 package is made in the porting repository, like `meteor-p150`. For the Autoware side, these points keep the
-p150 output comparable with this CPU reference:
+The p150 package is made in the porting repository, like `meteor-p150`, and published as `changh95/METEOR-2-p150`.
+The server container is named `tt-model-<name>-<profile>` after the `name` in the package manifest, not after the
+Hugging Face repository, so the demo script takes that name from the package once it exists.
+
+For the Autoware side, these points keep the p150 output comparable with this CPU reference:
 
 1. Same HTTP shape as `meteor-p150` (`POST /predict` with the eight images, calibration, `ego_speed`, `stream`), one
    package with two profiles, `gather` and `npu`.
@@ -114,7 +117,7 @@ p150 output comparable with this CPU reference:
 
 ## 5. Next steps
 
-1. Port both forms to the p150 (`meteor2-p150`).
+1. Port both forms to the p150 (`changh95/METEOR-2-p150`).
 2. Split the current METEOR demo into shared parts (bag conversion, RViz config, ego mesh, recording) and model parts,
    then add METEOR2 to the node (`--model meteor2 --form gather|npu`): inputs of section 2, 6 s path and occupancy
    display.
