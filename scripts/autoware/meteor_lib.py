@@ -56,6 +56,17 @@ LANE_RGB = {1: (44, 49, 60), 2: (66, 60, 76), 3: (168, 176, 192), 4: (240, 240, 
 # the two lane clouds: areas (road, sidewalk, crosswalk, parking) every other cell, lines (laneline, stopline, road edge,
 # marking) every cell: about 24,000 points per frame on valday instead of 57,000 with only the road thinned, and RViz
 # (software GL, 30 fps asked) draws 26.4 instead of 24.9 distinct frames per second.
+# METEOR 2 names its box classes like its param.yaml; the drawing code keeps METEOR 1's two names
+LABEL_ALIASES = {"vehicle": "VEHICLE", "pedestrian": "VRU"}
+# METEOR 2 occupancy (param.yaml): [z, row, col] at 0.4 m, row = (40 - x) / 0.4, col = (40 - y) / 0.4, z from -1.0 m
+OCC_CELL_M, OCC_X0, OCC_Y0, OCC_Z0 = 0.4, 40.0, 40.0, -1.0
+OCC_CLASSES = ("free", "obstacle", "vehicle", "two_wheeler", "pedestrian", "road", "sidewalk", "vegetation", "building",
+               "pole_sign")
+OCC_RGB = {1: (255, 140, 40), 2: (60, 150, 255), 3: (255, 90, 200), 4: (255, 60, 120), 5: (90, 90, 100),
+           6: (130, 120, 150), 7: (70, 170, 70), 8: (170, 150, 120), 9: (240, 230, 80)}
+# what stands in the way: obstacle, vehicle, two-wheeler, pedestrian, pole / sign (road and sidewalk surfaces are the lane
+# map's job; vegetation and buildings fill the roadside and hid the boxes in the 2026-12-04 test video)
+OCC_SHOWN = (1, 2, 3, 4, 9)
 LANE_AREAS = (1, 2, 3, 8)
 LANE_LINES = (4, 5, 6, 7)
 # assumed box heights (METEOR predicts no z and no height): drawing only
@@ -247,8 +258,8 @@ def mat_list(T: np.ndarray) -> List[List[float]]:
 
 def build_request(images: Mapping[str, bytes], intrinsics: Mapping[str, np.ndarray],
                   extrinsics: Mapping[str, np.ndarray], ego_speed: float, stream: Optional[Mapping[str, Any]] = None,
-                  params: Optional[Mapping[str, Any]] = None, image_size: Tuple[int, int] = (NET_W, NET_H)
-                  ) -> Dict[str, Any]:
+                  params: Optional[Mapping[str, Any]] = None, image_size: Tuple[int, int] = (NET_W, NET_H),
+                  ego: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """The /predict body. images = {METEOR slot: encoded image bytes (JPEG / PNG) at image_size},
     intrinsics = {slot: K of that image}, extrinsics = {slot: T_ref_from_camera (optical -> base_link)}.
     The six wide / corner slots are required here; the served HTTP route wants all eight (an absent narrow camera as an
@@ -273,6 +284,9 @@ def build_request(images: Mapping[str, bytes], intrinsics: Mapping[str, np.ndarr
         req["stream"] = dict(stream)
     if params:
         req["params"] = dict(params)
+    if ego:                                   # METEOR 2 (changh95/METEOR-2-p150): acc, ego_hist [32], route [13]
+        for k, v in ego.items():
+            req[k] = float(v) if np.ndim(v) == 0 else [float(x) for x in np.asarray(v, np.float64).reshape(-1)]
     return req
 
 
@@ -287,7 +301,8 @@ def parse_response(d: Mapping[str, Any]) -> Dict[str, Any]:
         raise ValueError(f"not a METEOR response: keys {sorted(d)[:12]}")
     dets = []
     for o in d.get("detections") or []:
-        dets.append({"label": str(o.get("label", "VEHICLE")), "score": float(o.get("score", 0.0)),
+        label = str(o.get("label", "VEHICLE"))
+        dets.append({"label": LABEL_ALIASES.get(label, label), "score": float(o.get("score", 0.0)),
                      "center": [float(v) for v in o["center"][:2]], "size": [float(v) for v in o["size"][:2]],
                      "yaw": float(o.get("yaw", 0.0)), "stationary": bool(o.get("stationary", False)),
                      "future": [[float(a), float(b)] for a, b in (o.get("future") or [])]})
@@ -305,6 +320,12 @@ def parse_response(d: Mapping[str, Any]) -> Dict[str, Any]:
            "lane": d.get("lane"),
            "timing_ms": {k: float(v) for k, v in (d.get("timing_ms") or {}).items()},
            "meta": dict(d.get("meta") or {})}
+    # METEOR 2 extras (absent in a METEOR 1 body): the 6 s paths, the occupancy grid, the served form
+    out["model"] = str(d.get("model", ""))
+    out["form"] = d.get("form")
+    out["trajectory_6s"] = [[float(a), float(b)] for a, b in d.get("trajectory_6s") or []]
+    out["plan"]["paths_6s"] = [[[float(a), float(b)] for a, b in p] for p in plan.get("paths_6s") or []]
+    out["occupancy"] = d.get("occupancy")
     return out
 
 
@@ -320,6 +341,76 @@ def decode_lane(lane_entry: Optional[Mapping[str, Any]]) -> Optional[np.ndarray]
     if img.ndim == 3:
         img = img[:, :, 0]
     return img
+
+
+def decode_occupancy(entry: Optional[Mapping[str, Any]]) -> Optional[np.ndarray]:
+    """METEOR 2's ``occupancy.classes`` (base64 npz of a uint8 [16, 200, 200] class map, 0 = free / under the
+    display gate) -> the array, or None."""
+    if not entry or not isinstance(entry, Mapping):
+        return None
+    arr = entry.get("classes") if "classes" in entry else entry
+    if not arr or not arr.get("data"):
+        return None
+    import io  # noqa: PLC0415
+    with np.load(io.BytesIO(base64.b64decode(arr["data"]))) as z:
+        return np.asarray(z[arr.get("key") or z.files[0]], np.uint8)
+
+
+def occupancy_cells(occ: np.ndarray, classes: Iterable[int] = OCC_SHOWN, stride: int = 1
+                    ) -> Tuple[np.ndarray, np.ndarray]:
+    """Occupied voxels of the shown classes -> (xyz [N, 3] base_link, class [N]); voxel centres."""
+    occ = np.asarray(occ)
+    zi, ri, ci = np.nonzero(np.isin(occ[:, ::stride, ::stride], tuple(classes)))
+    ri, ci = ri * stride, ci * stride
+    cls = occ[zi, ri, ci]
+    xyz = np.stack([OCC_X0 - (ri + 0.5) * OCC_CELL_M, OCC_Y0 - (ci + 0.5) * OCC_CELL_M,
+                    OCC_Z0 + (zi + 0.5) * OCC_CELL_M], 1).astype(np.float32)
+    return xyz, cls.astype(np.uint8)
+
+
+def pack_rgb_table(cls: np.ndarray, table: Mapping[int, Tuple[int, int, int]]) -> np.ndarray:
+    lut = np.zeros(256, np.uint32)
+    for k, (r, g, b) in table.items():
+        lut[k] = (r << 16) | (g << 8) | b
+    return lut[np.asarray(cls, np.uint8)].view(np.float32)
+
+
+class EgoHistory:
+    """METEOR 2's ego inputs from the odometry the node has seen (past only): v0, acc (backward difference over two
+    frames) and ego_hist [32] at 0.5 s rows, through tt-autoware's meteor2_lib (the upstream rules), on poses
+    resampled at the frame interval ``dt`` (5 Hz demo scenes: 0.2 s) ending at the camera stamp."""
+
+    def __init__(self, dt: float = 0.2, keep_s: float = 6.0):
+        self.dt = float(dt)
+        self.keep_s = float(keep_s)
+        self.samples: List[Tuple[float, float, float, float, float]] = []    # t, x, y, yaw, v
+
+    def add(self, t: float, x: float, y: float, yaw: float, v: float) -> None:
+        if self.samples and t <= self.samples[-1][0]:
+            if t < self.samples[-1][0] - 1.0:          # time went back: a new bag
+                self.samples.clear()
+            else:
+                return
+        self.samples.append((float(t), float(x), float(y), float(yaw), float(v)))
+        while self.samples and self.samples[0][0] < t - self.keep_s:
+            self.samples.pop(0)
+
+    def inputs(self, t: float) -> Dict[str, Any]:
+        import meteor2_lib as M2  # noqa: PLC0415  (scripts/autoware, next to this file)
+        s = [e for e in self.samples if e[0] <= t + 1e-3]
+        if not s:
+            return {"ego_speed": 0.0, "acc": 0.0, "ego_hist": np.zeros(32, np.float32)}
+        a = np.asarray(s, np.float64)
+        n = int(min(round((t - a[0, 0]) / self.dt), self.keep_s / self.dt)) + 1
+        ts = t - self.dt * np.arange(n)[::-1]
+        ts = ts[ts >= a[0, 0] - 1e-6] if len(a) > 1 else ts[-1:]
+        yaw = np.unwrap(a[:, 3])
+        pose = np.stack([np.interp(ts, a[:, 0], a[:, 1]), np.interp(ts, a[:, 0], a[:, 2]),
+                         np.interp(ts, a[:, 0], yaw)], 1)
+        v = np.interp(ts, a[:, 0], a[:, 4])
+        fi = len(ts) - 1
+        return {"ego_speed": float(v[fi]), "acc": float(M2.causal_acc(v, fi, self.dt)),
+                "ego_hist": np.asarray(M2.ego_hist(pose, fi, self.dt), np.float32)}
 
 
 def trajectory_with_origin(traj: Sequence[Sequence[float]], dt: float) -> List[Tuple[float, float, float, float]]:
@@ -374,7 +465,9 @@ def heading_along(points: Sequence[Tuple[float, float]]) -> List[float]:
     return hs
 
 
-def title_text(profile: str) -> str:
+def title_text(profile: str, model: str = "meteor") -> str:
+    if model == "meteor2":
+        return f"METEOR 2 (TIER IV) on Tenstorrent p150  |  Autoware  |  {profile} form"
     return f"METEOR (TIER IV) on Tenstorrent p150  |  Autoware  |  {profile} profile"
 
 
@@ -391,7 +484,7 @@ def summary_text(resp: Mapping[str, Any], *, scene: str, frame: int, round_trip_
     mp = plan["mode_probs"]
     mode_txt = f"mode {plan['mode']}" + (f" (p {mp[plan['mode']]:.2f})" if plan["mode"] < len(mp) else "")
     t = resp["timing_ms"]
-    traj = resp["trajectory"]
+    traj = resp.get("trajectory_6s") or resp["trajectory"]
     dist = math.hypot(*traj[-1]) if traj else 0.0
     horizon = len(traj) * (plan.get("dt") or 0.5)
     legend = "green: METEOR plan" + ("  |  yellow: actual path" if logged_path else "") + \
@@ -776,7 +869,8 @@ def _markers(name: str, topic: str) -> str:
 
 
 def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, rig: str = "meteor",
-                view_distance: float = 44.0, view_pitch: float = 0.85, focal_x: float = 8.0, frame_rate: int = 30) -> str:
+                view_distance: float = 44.0, view_pitch: float = 0.85, focal_x: float = 8.0, frame_rate: int = 30,
+                model: str = "meteor") -> str:
     """The RViz config of the METEOR demo. Left: the 3D view following the ego from behind and above: the ego as Autoware's
     Lexus model, METEOR's lane map on the road, METEOR's objects in Autoware's PredictedObjects display (Autoware's colours:
     vehicles blue, VRU pink, with their futures), METEOR's plan (green band) and, for the TIER IV scenes, the logged path
@@ -834,6 +928,8 @@ def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, rig: 
         _cloud("Lane map road", "/meteor/lane/road", "Reliable", "RGB8", "Flat Squares", 0.42, 1.0),
         _cloud("Lane map markings", "/meteor/lane/markings", "Reliable", "RGB8", "Flat Squares", 0.2, 1.0),
         lidar,
+    ] + ([_cloud("METEOR 2 occupancy", "/meteor/occupancy", "Reliable", "RGB8", "Boxes", 0.36, 0.55)]
+         if model == "meteor2" else []) + [
         _markers("Ego vehicle", "/meteor/ego_marker"),
         _markers("METEOR plan", "/meteor/plan_modes"),
         f"""        - Class: autoware_perception_rviz_plugin/PredictedObjects
@@ -976,6 +1072,7 @@ if __name__ == "__main__":
     ap.add_argument("--dock-width", type=int, default=1040)
     ap.add_argument("--rig", choices=sorted(RIGS), default="meteor")
     ap.add_argument("--frame-rate", type=int, default=30, help="RViz's render rate")
+    ap.add_argument("--model", choices=("meteor", "meteor2"), default="meteor")
     ap.add_argument("--make-ego-mesh", metavar="DIR", help="write a lighter copy of --mesh-src (and its textures) to DIR")
     ap.add_argument("--mesh-src", help="the COLLADA file to lighten, e.g. autoware_sample_vehicle_description's lexus.dae")
     ap.add_argument("--max-triangles", type=int, default=20000)
@@ -983,8 +1080,8 @@ if __name__ == "__main__":
     if a.make_rviz_config:
         w, h = (int(v) for v in a.size.lower().split("x"))
         with open(a.make_rviz_config, "w") as f:
-            f.write(rviz_config(w, h, a.dock_width, rig=a.rig, frame_rate=a.frame_rate))
-        print(f"wrote {a.make_rviz_config} ({w}x{h}, dock {a.dock_width}, rig {a.rig}, {a.frame_rate} fps)")
+            f.write(rviz_config(w, h, a.dock_width, rig=a.rig, frame_rate=a.frame_rate, model=a.model))
+        print(f"wrote {a.make_rviz_config} ({w}x{h}, dock {a.dock_width}, rig {a.rig}, {a.frame_rate} fps, {a.model})")
     elif a.make_ego_mesh:
         import os
         import re

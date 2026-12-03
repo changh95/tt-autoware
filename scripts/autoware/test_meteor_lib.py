@@ -398,9 +398,57 @@ def test_cv2():
     check(m8.shape == (324, 1152, 3), "mosaic 4 x 2 of 288x162 for the eight-camera rig")
 
 
+def test_meteor2():
+    """METEOR 2 (changh95/METEOR-2-p150): request extras, response normalisation, occupancy, ego inputs."""
+    import io
+    import meteor2_lib as M2
+    req = ML.build_request({c: b"x" for c in ML.METEOR_CAMERAS}, {c: K_FRONT for c in ML.METEOR_CAMERAS},
+                           {c: np.eye(4) for c in ML.METEOR_CAMERAS}, 5.0,
+                           ego={"acc": 0.25, "ego_hist": np.arange(32) / 10.0, "route": np.zeros(13)})
+    check(req["acc"] == 0.25 and len(req["ego_hist"]) == 32 and req["ego_hist"][31] == 3.1 and len(req["route"]) == 13,
+          "METEOR 2 ego inputs in the request")
+    check("acc" not in ML.build_request({c: b"x" for c in ML.METEOR_CAMERAS}, {c: K_FRONT for c in ML.METEOR_CAMERAS},
+                                        {c: np.eye(4) for c in ML.METEOR_CAMERAS}, 5.0), "no ego inputs for METEOR 1")
+    occ = np.zeros((16, 200, 200), np.uint8)
+    occ[2, 100, 100] = 2          # a vehicle voxel at x = 40 - 100.5 * 0.4 = -0.2, y = -0.2, z = -1 + 2.5 * 0.4 = 0
+    occ[0, 0, 0] = 5              # road: not shown
+    buf = io.BytesIO()
+    np.savez_compressed(buf, occupancy=occ)
+    body = fake_response(detections=[{"label": "vehicle", "score": 0.9, "center": [10.0, 1.0], "size": [4.4, 1.8],
+                                      "yaw": 0.1, "stationary": False, "future": [[11.0, 1.0]]},
+                                     {"label": "pedestrian", "score": 0.5, "center": [5.0, -3.0], "size": [0.6, 0.6],
+                                      "yaw": 0.0, "stationary": True, "future": []}])
+    body.update(model="meteor-2-p150", form="gather", trajectory_6s=[[float(i), 0.0] for i in range(1, 13)],
+                occupancy={"classes": {"format": "npz_compressed", "key": "occupancy",
+                                       "data": base64.b64encode(buf.getvalue()).decode()}})
+    body["plan"]["paths_6s"] = [[[float(i), 0.0] for i in range(1, 13)]] * 3
+    r = ML.parse_response(body)
+    check([o["label"] for o in r["detections"]] == ["VEHICLE", "VRU"], "METEOR 2 labels -> VEHICLE / VRU")
+    check(len(r["trajectory_6s"]) == 12 and len(r["plan"]["paths_6s"]) == 3 and r["form"] == "gather", "6 s paths, form")
+    o = ML.decode_occupancy(r["occupancy"])
+    check(o.shape == (16, 200, 200) and int(o[2, 100, 100]) == 2, "occupancy decodes")
+    xyz, cls = ML.occupancy_cells(o)
+    check(len(cls) == 1 and np.allclose(xyz[0], [-0.2, -0.2, 0.0], atol=1e-5), "occupied voxel centre, road hidden")
+    check(ML.parse_response(fake_response())["trajectory_6s"] == [] and ML.decode_occupancy(None) is None,
+          "METEOR 1 bodies have no METEOR 2 extras")
+    # ego inputs from the odometry stream == meteor2_lib on the per-frame poses (the CPU reference's inputs)
+    dt = 0.2
+    tt = np.arange(40) * dt
+    pose = np.stack([np.cumsum(np.full(40, 2.0)) , 0.3 * np.sin(tt), 0.05 * tt], 1)
+    v = 10.0 + np.sin(tt)
+    eh = ML.EgoHistory(dt)
+    for fi in range(40):                  # as the node: odometry arrives, then the camera set of the same stamp
+        eh.add(100.0 + tt[fi], pose[fi, 0], pose[fi, 1], pose[fi, 2], v[fi])
+        if fi in (3, 25, 39):
+            got = eh.inputs(100.0 + tt[fi])
+            want = M2.ego_hist(pose[: fi + 1], fi, dt)
+            check(np.allclose(got["ego_hist"], want, atol=1e-5) and abs(got["ego_speed"] - v[fi]) < 1e-9
+                  and abs(got["acc"] - M2.causal_acc(v, fi, dt)) < 1e-6, f"ego inputs from odometry, frame {fi}")
+
+
 def main():
     for t in (test_geometry, test_intrinsics, test_projection, test_lane, test_request_response,
-              test_window_state_and_config, test_rigs, test_decimate, test_cv2):
+              test_window_state_and_config, test_rigs, test_decimate, test_cv2, test_meteor2):
         t()
     print(f"test_meteor_lib: {N} checks passed")
 

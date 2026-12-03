@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """meteor_node.py - METEOR (TIER IV's camera-only driving network, AutowareFoundation/meteor v157) served on a Tenstorrent
-p150 (changh95/meteor-p150), as an Autoware perception + planning node for a camera replay.
+p150 (changh95/meteor-p150), as an Autoware perception + planning node for a camera replay. ``--model meteor2``: METEOR 2
+(AutowareFoundation/meteor2 v1.0, changh95/METEOR-2-p150): the same outputs, plus the ego inputs METEOR 2 takes (v0,
+acc and the 0.5 s ego history from the odometry seen so far; no route), the 6 s path as the trajectory and the 3D
+occupancy on /meteor/occupancy (sensor_msgs/PointCloud2 x y z rgb, base_link: occupied voxels of the obstacle,
+vehicle, two-wheeler, pedestrian and pole / sign classes; meteor_lib.OCC_SHOWN).
 
 Runs INSIDE the Autoware container (ROS 2 Humble, rclpy). There is no Autoware package for METEOR, so this node is the
 integration: it subscribes to the camera topics of a replay, sends every complete camera set to the METEOR server
@@ -149,6 +153,7 @@ class MeteorNode(Node):
         self.done_ns: Dict[str, int] = {s: -1 for s in self.rig.slots}
         self.K: Dict[str, np.ndarray] = {}
         self.odom: list = []
+        self.ego_hist = ML.EgoHistory(0.2) if a.model == "meteor2" else None   # METEOR 2's ego inputs (past only)
         self.lock = threading.Condition()
         self.pending = None
         self.stop = False
@@ -184,11 +189,14 @@ class MeteorNode(Node):
         self.pub_title = self.create_publisher(OverlayText, "/meteor/overlay_title", lat)
         self.pub_text = self.create_publisher(OverlayText, "/meteor/overlay", lat)
         self.pub_ego = self.create_publisher(MarkerArray, "/meteor/ego_marker", lat)
+        self.pub_occ = (self.create_publisher(PointCloud2, "/meteor/occupancy", lat)
+                        if a.model == "meteor2" and not a.no_occupancy else None)
         self.log_f = open(a.log, "a", buffering=1) if a.log else None
         self.profile = a.profile_label
         self.worker = threading.Thread(target=self.work, daemon=True)
         self.worker.start()
-        self.get_logger().info(f"METEOR node ready: rig {self.rig.name}, server {a.server_url} (profile {self.profile}), "
+        self.get_logger().info(f"METEOR node ready: model {a.model}, rig {self.rig.name}, server {a.server_url} "
+                               f"(profile {self.profile}), "
                                f"scene {a.scene!r}, params {self.params}, waiting for {len(self.rig.slots)} cameras")
 
     # ------------------------------------------------------------ inputs
@@ -203,6 +211,10 @@ class MeteorNode(Node):
         with self.lock:
             self.odom.append((t, v))
             del self.odom[:-50]
+            if self.ego_hist is not None:
+                q = m.pose.pose.orientation
+                yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+                self.ego_hist.add(t, m.pose.pose.position.x, m.pose.pose.position.y, yaw, m.twist.twist.linear.x)
 
     def speed_at(self, t: float) -> float:
         with self.lock:
@@ -331,8 +343,13 @@ class MeteorNode(Node):
             images["CAM_BACK_NARROW"] = self.zero_png
             Ks["CAM_BACK_NARROW"] = Ks["CAM_BACK_WIDE"]
             Ts["CAM_BACK_NARROW"] = Ts["CAM_BACK_WIDE"]
-        stream = ML.stream_entry(f"{self.rig.name}_{self.a.scene}_{self.stream_n}", reset, t, T_map_base)
-        req = ML.build_request(images, Ks, Ts, self.speed_at(t), stream, self.params or None)
+        if self.ego_hist is not None:              # METEOR 2: v0, acc and the 0.5 s ego history from the odometry seen
+            with self.lock:
+                ego = self.ego_hist.inputs(t)
+            req = ML.build_request(images, Ks, Ts, ego.pop("ego_speed"), None, self.params or None, ego=ego)
+        else:
+            stream = ML.stream_entry(f"{self.rig.name}_{self.a.scene}_{self.stream_n}", reset, t, T_map_base)
+            req = ML.build_request(images, Ks, Ts, self.speed_at(t), stream, self.params or None)
         body = json.dumps(req).encode()
         t0 = time.monotonic()
         prep_ms = (t0 - t_start) * 1e3
@@ -418,8 +435,10 @@ class MeteorNode(Node):
         self.pub_pred.publish(pred)
 
         plan = resp["plan"]
+        path_sel = resp.get("trajectory_6s") or resp["trajectory"]        # METEOR 2: 12 points, 6 s
+        paths = plan.get("paths_6s") or plan["paths"]
         tr = Trajectory(header=header(stamp, "map"))
-        for ts, x, y, z, yaw, v in ML.trajectory_to_map(T_map_base, resp["trajectory"], plan["dt"] or 0.5):
+        for ts, x, y, z, yaw, v in ML.trajectory_to_map(T_map_base, path_sel, plan["dt"] or 0.5):
             q = TrajectoryPoint()
             q.time_from_start = duration_msg(ts)
             q.pose = pose_msg(x, y, z, yaw)
@@ -430,7 +449,7 @@ class MeteorNode(Node):
         ma = MarkerArray()
         clear = Marker(header=hb(), action=Marker.DELETEALL)
         ma.markers.append(clear)
-        sel_path = [(0.0, 0.0)] + [tuple(p) for p in resp["trajectory"]]
+        sel_path = [(0.0, 0.0)] + [tuple(p) for p in path_sel]
         band = Marker(header=hb(), ns="plan_band", id=0, type=Marker.TRIANGLE_LIST, action=Marker.ADD)
         band.pose.orientation.w = 1.0
         band.scale.x = band.scale.y = band.scale.z = 1.0
@@ -449,7 +468,7 @@ class MeteorNode(Node):
         dots.color = color(0.55, 1.0, 0.65, 1.0)
         dots.points = [Point(x=float(x), y=float(y), z=0.2) for x, y in sel_path[1:]]
         ma.markers.append(dots)
-        for i, path in enumerate(plan["paths"]):
+        for i, path in enumerate(paths):
             if i == plan["mode"] or not path:
                 continue
             prob = plan["mode_probs"][i] if i < len(plan["mode_probs"]) else 0.0
@@ -472,6 +491,15 @@ class MeteorNode(Node):
             self.lane_points[pub.topic_name.rsplit("/", 1)[-1]] = len(xyz)
             pub.publish(self.cloud(hb(), xyz, ML.pack_rgb(cls)))
 
+        if self.pub_occ is not None:
+            occ = ML.decode_occupancy(resp.get("occupancy"))
+            if occ is None:
+                xyz, cls = np.zeros((0, 3), np.float32), np.zeros(0, np.uint8)
+            else:
+                xyz, cls = ML.occupancy_cells(occ)
+            self.lane_points["occupancy"] = len(xyz)
+            self.pub_occ.publish(self.cloud(hb(), xyz, ML.pack_rgb_table(cls, ML.OCC_RGB)))
+
         if front_full is not None:
             small = cv2.resize(front_full, (FRONT_OUT_W, FRONT_OUT_H),
                                interpolation=cv2.INTER_AREA if front_full.shape[1] > FRONT_OUT_W else cv2.INTER_LINEAR)
@@ -485,7 +513,8 @@ class MeteorNode(Node):
                             tile=(288, 162) if max(len(r) for r in self.rig.mosaic) > 3 else (384, 216))
             self.pub_mosaic.publish(self.image(header(stamp, self.rig.front_slot), mos))
 
-        self.pub_title.publish(self.overlay(ML.title_text(self.profile), 10, 10, 900, 34, 15.0, (1.0, 1.0, 1.0, 1.0)))
+        self.pub_title.publish(self.overlay(ML.title_text(self.profile, self.a.model), 10, 10, 900, 34, 15.0,
+                                            (1.0, 1.0, 1.0, 1.0)))
         self.pub_text.publish(self.overlay(
             ML.summary_text(resp, scene=self.a.scene, frame=ctx["frame"], round_trip_ms=rtt,
                             dropped=ctx["dropped"], data_note=self.a.data_note or self.rig.data_note,
@@ -564,6 +593,10 @@ def main() -> int:
     argv = remove_ros_args(sys.argv)[1:]
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--rig", choices=sorted(ML.RIGS), default="meteor")
+    ap.add_argument("--model", choices=("meteor", "meteor2"), default="meteor",
+                    help="meteor: changh95/meteor-p150 (v157); meteor2: changh95/METEOR-2-p150 (ego inputs from the "
+                         "odometry, 6 s path, occupancy)")
+    ap.add_argument("--no-occupancy", action="store_true", help="meteor2: do not publish /meteor/occupancy")
     ap.add_argument("--server-url", default="http://tt-model-meteor-p150-fast:20000")
     ap.add_argument("--scene", "--seq-label", dest="scene", default="replay")
     ap.add_argument("--log", default="")
