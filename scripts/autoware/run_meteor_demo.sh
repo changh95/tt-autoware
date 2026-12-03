@@ -37,6 +37,8 @@
 #       scripts/tt/install_tt_tooling.sh --skip-cli --models changh95/meteor-p150      (pull, once)
 #       scripts/tt/ttserve.sh start meteor fast --wait 2400 --attach-net ttaw          (first boot compiles kernels: minutes)
 #     It takes the shared chip lock like every other server: stop the planner server first (ttserve.sh stop diffusion-planner).
+#     --model meteor2: the same with changh95/METEOR-2-p150 (ttserve.sh start changh95/METEOR-2-p150 gather|npu ...); until
+#     that package is on Hugging Face, the porting bundle's bin/demo_session.sh serves it and runs this script.
 #   * the bags. TIER IV scenes (hf download AutowareFoundation/meteor-demo-scenes --repo-type dataset --include "valday/*" ...):
 #       scripts/autoware/meteor_scene_to_bag.py --scene-root <download>/valday --out "$TTAW_HOME/data/bags/meteor_valday"
 #     PandaSet (pandaset_to_bag.py, the full 10 Hz camera track with the original JPEGs, base_link on the road):

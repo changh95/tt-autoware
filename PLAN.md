@@ -345,13 +345,14 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
 
 **Machine 1: METEOR 2 (지금)**
 
-- [ ] `changh95/METEOR-2-p150` 패키지: METEOR 2 v1.0(`AutowareFoundation/meteor2` 리비전 `0f10c8e`, Apache-2.0)의 두 형태를 모두 포팅한다(프로필 `gather`, `npu`). 둘 다 돌려 보고 성능이 좋은 쪽을 데모에 쓴다.
+- [x] `changh95/METEOR-2-p150` 패키지: METEOR 2 v1.0(`AutowareFoundation/meteor2` 리비전 `0f10c8e`, Apache-2.0)의 두 형태를 모두 포팅한다(프로필 `gather`, `npu`). 둘 다 돌려 보고 성능이 좋은 쪽을 데모에 쓴다. 2026-12-04 포팅 완료. 패키지는 로컬에서 빌드하고 스모크 테스트까지 통과했다(`~/ttaw-phase0/run/stage_m2`). CPU fp32 기준과의 일치도, 속도, 데모 결과는 `docs/demo/meteor2.md` 4~6절.
   - Gather: 1,940만 파라미터. 카메라 보정값(K, T_cam_ego)을 입력으로 받고 GridSample로 BEV를 만든다. 다른 카메라 구성에서도 돈다(그 경우의 정확도는 측정된 적 없다).
   - NPU: 3.7억 파라미터이고 그중 3.5억이 고정 MatMul인 저랭크 lift 맵이다. 카메라 배치가 가중치 안에 들어 있어서 TIER IV DRS 8카메라 구성에서만 쓸 수 있다.
   - 지금 못 하는 것: METEOR 2 Nano(가중치 미공개. 나오면 별도 패키지로 한다. 입력이 카메라 1대 720×1280), KITScenes 미세조정판(가중치 비공개).
 - [x] CPU 기준: onnxruntime으로 두 형태를 데모 장면에서 돌리고, 그 출력을 기준값으로 저장한다(포팅 검증과 노드 개발용). 2026-12-03 완료, 결과는 `docs/demo/meteor2.md`.
-- [ ] 데모 노드: 지금의 METEOR 데모를 모델 공통 부분(bag 변환, RViz 설정, 차량 모델, 녹화)과 모델별 부분으로 나눈다. METEOR 2의 입력(1152×648, 가속도, 0.5초 간격 자차 이력, 경로)과 출력(6초 경로, 3D 점유 격자)을 더한다.
-- [ ] 비교: METEOR 1(v157), gather, npu를 같은 장면에서 돌려 표 하나로 만든다. 항목은 장치 시간, 왕복 시간, 실시간 처리율, CPU 기준과의 일치도, 기록된 주행 경로 대비 3초 경로 오차(ADE)다. 이 표를 보고 데모에 쓸 형태를 고른다.
+- [x] 데모 노드: 지금의 METEOR 데모를 모델 공통 부분(bag 변환, RViz 설정, 차량 모델, 녹화)과 모델별 부분으로 나눈다. METEOR 2의 입력(1152×648, 가속도, 0.5초 간격 자차 이력, 경로)과 출력(6초 경로, 3D 점유 격자)을 더한다. 2026-12-04 완료: `run_meteor_demo.sh --model meteor2 --form gather|npu`. 경로 입력은 보내지 않는다(데모에 목적지가 없다).
+- [x] 비교: METEOR 1(v157), gather, npu를 같은 장면에서 돌려 표 하나로 만든다. 항목은 장치 시간, 왕복 시간, 실시간 처리율, CPU 기준과의 일치도, 기록된 주행 경로 대비 3초 경로 오차(ADE)다. 이 표를 보고 데모에 쓸 형태를 고른다. 2026-12-04 완료(`docs/demo/meteor2.md` 6절). **데모 형태는 Gather.** 장치 시간 88 ms(NPU 115 ms, METEOR 1 122 ms), 데모에서 295프레임 중 293프레임 처리(NPU 262), 3초 ADE 0.410 m(NPU 0.434 m), 다른 카메라 구성(KITScenes 등)도 받는다.
+- [ ] HF 업로드: `tt-model push ~/ttaw-phase0/run/stage_m2/meteor-2-p150 --repo changh95/METEOR-2-p150`. 이 머신에 Hugging Face 로그인이 없어서 사용자가 `hf auth login`을 해야 한다. 올린 뒤에는 `ttserve.sh`로 띄우고, 데모 영상(Gather, `demo_20261203T190314Z`)은 사용자가 본 뒤 GitHub 릴리스 `demo-videos`에 올린다.
 - 데이터: 지금은 TIER IV 데모 장면(5 Hz, 768×432)을 1152×648로 키워서 넣는다. 나중 데이터는 TIER IV의 10 FPS 데이터나 KITScenes가 될 수 있다(사용자가 TIER IV에 확인한다). KITScenes가 되면 NPU 형태는 쓸 수 없다(카메라 배치가 다르다).
 
 **QB2: VisionPilot 대 AutoE2E (나중)**

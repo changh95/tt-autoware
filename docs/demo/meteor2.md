@@ -1,10 +1,12 @@
-# METEOR 2: CPU reference and the way to the p150 demo
+# METEOR 2: CPU reference, p150 port and Autoware demo
 
-Status, 2026-12-03, Machine 1. **CPU reference only.** The p150 port (Hugging Face `changh95/METEOR-2-p150`, profiles
-`gather` and `npu`) and the Autoware demo node do not exist yet. Plan and decisions: PLAN.md, section "새 모델".
+Status, 2026-12-04, Machine 1. Both forms of METEOR 2 run on the p150 and in the Autoware demo
+(`run_meteor_demo.sh --model meteor2 --form gather|npu`); **the demo form is Gather** (section 6). The package
+`changh95/METEOR-2-p150` is built and tested locally; it is not on Hugging Face yet (no Hugging Face login on this
+machine). Plan and decisions: PLAN.md, section "새 모델".
 
 METEOR 2 (`AutowareFoundation/meteor2` v1.0, revision `0f10c8ee`, Apache-2.0, trained by TIER IV) is the successor of
-METEOR 1 (v157, the model of the current demo, published as `changh95/meteor-p150`; [meteor.md](meteor.md)). Same
+METEOR 1 (v157, the model of the first demo, published as `changh95/meteor-p150`; [meteor.md](meteor.md)). Same
 eight-camera rig (TIER IV's Co-MLOps DRS), same kind of outputs plus a 6 s ego path, metric depth and 3D occupancy. Like
 METEOR 1 it has no Autoware node.
 
@@ -32,7 +34,8 @@ KITScenes fine-tune (research only, not released).
 (`bevlane/dataset.py` at commit `d1a541ff`; the module docstring has the details):
 
 - images: 8 cameras, RGB uint8 1152x648. The public demo scenes are 768x432, so each image is upscaled x1.5 with
-  `cv2.INTER_CUBIC` on the 0..1 float image and rounded to uint8; K rows 0 and 1 are multiplied by 1.5.
+  `cv2.INTER_CUBIC` on the 0..1 float image and rounded to uint8; K rows 0 and 1 are multiplied by 1.5. (The p150
+  server does the upscale itself, by default with the same interpolation on the uint8 image: section 4.)
 - `v0` from the scene's `ego_motion.npz`; `acc` = backward difference of v0 over 2 frames (the npz `acc` looks ahead,
   so the pipeline uses it only as a target).
 - `ego_hist`: 8 rows of 0.5 s (speed, acceleration, yaw rate, curvature) from the poses up to now. At 5 Hz, every
@@ -95,34 +98,129 @@ How far the two forms agree on the same frame (`--compare`, no route, 295 frames
 The two forms are two trained networks, not two compilations of one: they differ as much as that table shows, and the
 p150 port of each form is to be checked against its own form here, not against the other form.
 
-## 4. What the demo node will ask of `METEOR-2-p150` (proposal)
+## 4. The p150 port (`changh95/METEOR-2-p150`)
 
-The p150 package is made in the porting repository, like `meteor-p150`, and published as `changh95/METEOR-2-p150`.
-The Hugging Face repository and the package `name` are set apart: the publish step takes the repository id as an
-argument, and tt-model-manager accepts only a lowercase slug as `name` (for example `meteor-2-p150`). The server
-container is named `tt-model-<name>-<profile>` after that `name` (`tt-model-meteor-2-p150-gather` in the example), so
-the demo script takes it from the package once it exists.
+Made in the porting bundle `~/tt-autoware/METEOR-2-p150` (its own git repository, like `meteor-p150`); package
+`name` `meteor-2-p150`, profiles `gather` (default) and `npu`, server container `tt-model-meteor-2-p150-<profile>`.
+The HTTP shape is the one this page proposed before the port: `POST /predict` with the eight images, calibration,
+`ego_speed` and the optional `acc`, `ego_hist`, `route`; the response keeps `meteor-p150`'s field names and adds
+`trajectory_6s`, `plan.paths_6s` and the occupancy (the bundle's `SERVING.md`).
 
-For the Autoware side, these points keep the p150 output comparable with this CPU reference:
+How the network runs on the chip (one traced program per frame, bf16 activations with fp32 accumulation):
 
-1. Same HTTP shape as `meteor-p150` (`POST /predict` with the eight images, calibration, `ego_speed`, `stream`), one
-   package with two profiles, `gather` and `npu`.
-2. The node sends the extra inputs explicitly: `acc`, `ego_hist` [32] and `route` [13], computed by
-   `meteor2_lib.py`. Then the CPU reference and the p150 get the same numbers, and the server keeps no history for
-   them.
-3. The node sends the cameras as they are in the bag (768x432 JPEG for the demo scenes) with their K at that size; the
-   server upscales to 1152x648 the way section 2 says (`INTER_CUBIC` on the float image, then uint8) and scales K. A
-   1152x648 image is passed through unchanged.
-4. Response: what the `meteor-p150` response has (boxes, lane map, ego paths with scores, traffic light), plus the 6 s
-   paths `ego_path_6s` and the occupancy as a compact argmax, and the device time. A debug switch that returns the
-   compact arrays of section 3 (`ego`, `ego_path_6s`, `tl`, box heads or decoded boxes, lane and occupancy argmax)
-   lets `meteor2_ref.py --compare` measure p150 against CPU frame by frame.
+- The image branch (ResNet-18, FPN, the 2D heads) runs on all eight cameras as one batch. The stem's 7x7 stride-2
+  convolution is computed as an exactly equal 4x4 stride-1 convolution over a space-to-depth copy of the image that
+  the host builds while it upscales; the input normalisation is folded into that convolution, so the device takes
+  the raw uint8 pixels.
+- Polar features (context x depth distribution per camera column) are 2,304 small batched matmuls with an explicit
+  program config (ttnn's default config was 36x slower here).
+- Gather lift: the bilinear camera-to-BEV sampling becomes a table of up to 12 taps per BEV cell (row index into the
+  polar features and an fp32 weight, the mean over cameras folded in), computed on the host once per calibration and
+  applied on the device as an embedding plus a weighted sum. NPU lift: the 684 block low-rank terms as batched
+  matmuls on the device.
+- The BEV trunk and heads, the lane-map argmax and the occupancy decision (most likely non-free class and
+  1 - p(free) per voxel) run on the device; only compact outputs come back (about 5 MB per frame).
+- The host finds the box peaks exactly in fp32 (5 x 5 local maxima of the heatmap), a second short trace gathers the
+  box rows at those cells, and the host runs the ego MLPs (candidates, 3 s and 6 s paths, light, steering) in fp32.
 
-## 5. Next steps
+Checks against the fp32 CPU reference of section 3 (same inputs; `meteor2_ref.py --compare`, 295 frames, no route):
 
-1. Port both forms to the p150 (`changh95/METEOR-2-p150`).
-2. Split the current METEOR demo into shared parts (bag conversion, RViz config, ego mesh, recording) and model parts,
-   then add METEOR 2 to the node (`--model meteor2 --form gather|npu`): inputs of section 2, 6 s path and occupancy
-   display.
-3. Comparison table on the same scenes for METEOR 1, gather and npu: device time, round trip, real-time rate, agreement
-   with this CPU reference, 3 s ADE against the recorded drive. Pick the demo form from it.
+| | Gather | NPU |
+| --- | --- | --- |
+| same chosen ego candidate / same traffic-light state | 99.0 % / 99.7 % | 99.0 % / 99.0 % |
+| distance between the chosen 6 s paths (mean) | 0.049 m | 0.054 m |
+| lane map argmax / occupancy argmax cells equal | 99.73 % / 98.25 % | 99.70 % / 98.38 % |
+| boxes of the CPU found on the p150 / p150 boxes found on the CPU | 98.6 % / 96.7 % | 98.5 % / 96.4 % |
+| 3 s ADE against the recorded drive, p150 (CPU) | 0.410 m (0.403 m) | 0.434 m (0.426 m) |
+| 6 s ADE with the route of the driven path, p150 (CPU) | 1.187 m (1.177 m) | 1.243 m (1.231 m) |
+
+Most of the box differences are boxes near the 0.30 threshold, which bf16 moves across it: of the 5,905 boxes of
+the Gather reference, 76 are missing on the p150 and 201 are added, 51 and 151 of them scoring below 0.35 (NPU: 94
+of 6,213 and 227; 62 and 185). The box percentages in the table are shares per frame, averaged over the frames.
+
+Speed (batch 1, warm, the same 295 frames through the Python API, 768x432 JPEGs decoded on the host):
+
+| | Gather | NPU |
+| --- | --- | --- |
+| device time per frame (upload, traced graph, readback, box-row gather), median | 84.5 ms | 112.8 ms |
+| upscale + space-to-depth, median | 22.8 ms | 21.2 ms |
+| whole API call, median / p90 | 115 / 135 ms | 142 / 156 ms |
+
+## 5. The Autoware demo (`run_meteor_demo.sh --model meteor2`)
+
+The METEOR demo of [meteor.md](meteor.md) with `--model meteor2 --form gather|npu`: same bags (TIER IV scenes, the
+768x432 JPEGs as they are), same container, RViz layout and recording; the server is
+`tt-model-meteor-2-p150-<form>`. What changes for METEOR 2 (`meteor_node.py`, `meteor_lib.py`):
+
+- Inputs: the node keeps the odometry it has seen (`/localization/kinematic_state`, pose and speed) and builds v0,
+  acc and the 0.5 s ego history from it (`meteor_lib.EgoHistory`, checked equal to the CPU reference's inputs in
+  `test_meteor_lib.py`). No route (the demo has no navigation goal) and no `stream` (METEOR 2's server keeps no
+  state between frames).
+- The trajectory and the plan band are the 6 s path (12 points), the other two modes' 6 s paths as thin lines.
+- `/meteor/occupancy` (`PointCloud2` x y z rgb, base_link): occupied voxels (the server's display gate) of the
+  classes that stand in the way: obstacle, vehicle, two-wheeler, pedestrian, pole / sign (`OCC_SHOWN`). Road and
+  sidewalk are the lane map's job; vegetation and buildings fill the roadside and hid the boxes in the first test
+  video. Drawn as 0.36 m boxes, alpha 0.55.
+- Box labels: METEOR 2's `vehicle` / `pedestrian` become METEOR 1's `VEHICLE` / `VRU`, so the Autoware messages and
+  colours are the same. The VRU threshold default of METEOR 1 (`vru_threshold` 0.4) is not sent: METEOR 2 uses its
+  card's 0.30 for both classes.
+- Title: "METEOR 2 (TIER IV) on Tenstorrent p150 | Autoware | gather form" (or npu).
+
+```bash
+# until the package is on Hugging Face: the porting bundle serves its code (stops and restores the planner server)
+~/tt-autoware/METEOR-2-p150/bin/demo_session.sh gather --record
+# once published
+scripts/tt/install_tt_tooling.sh --skip-cli --models changh95/METEOR-2-p150
+scripts/tt/ttserve.sh stop diffusion-planner
+scripts/tt/ttserve.sh start changh95/METEOR-2-p150 gather --wait 2400 --attach-net ttaw
+scripts/autoware/run_meteor_demo.sh --model meteor2 --form gather --record
+```
+
+Recorded runs of 2026-12-04 with the packaged image (`tt-model/meteor-2-p150:0f13125974a6`, served as
+`tt-model serve --profile <form>` would serve it; it passed the package smoke test first: 5 of 5 boxes, path ADE
+0.039 m Gather / 0.037 m NPU, lane cells 99.4 % / 98.5 % equal to the sample's CPU reference). Both TIER IV scenes,
+replay rate 1.0 (5 Hz), 1920 x 1080 at 30 fps, recorded while the Autoware RViz container renders in software GL on
+the same host:
+
+| | Gather (`demo_20261203T190314Z`) | NPU (`demo_20261203T191041Z`) |
+| --- | --- | --- |
+| frames processed, `valday` / `arterial_day` | 146 of 147 / 147 of 148 | 130 of 147 / 132 of 148 |
+| failed requests | 0 | 0 |
+| client round trip, median (p90) | 165.8 (192.9) / 162.8 (188.7) ms | 193.4 (221.6) / 191.7 (216.6) ms |
+| server, median: decode / upscale + space-to-depth / device / postprocess / total | 18 / 11 / 88 / 18-21 / 156 ms | 17-19 / 11 / 115 / 19-22 / 183-187 ms |
+| boxes per frame (vehicle + pedestrian), `valday` / `arterial_day` | 10.1 + 6.0 / 17.8 + 6.9 | 10.6 + 6.6 / 18.0 + 7.5 |
+| video | 58.1 s, 64.6 MB | 58.3 s, 64.2 MB |
+
+The two forms see the same scenes alike (counts above; light red on `arterial_day` in 112 / 104 frames, green 30 /
+27). The NPU form needs 27 ms more on the device and so misses about one camera set in nine at 5 Hz. Before the host
+work of 2026-12-04 (camera upscale on the uint8 image, `METEOR2_RESIZE`), the Gather server spent 42 ms upscaling
+and the run processed 130 of 147 / 129 of 148 sets (round trip 193-196 ms).
+
+## 6. METEOR 1, Gather and NPU side by side; the demo form
+
+| | METEOR 1 (v157, `meteor-p150` `fast`) | METEOR 2 Gather | METEOR 2 NPU |
+| --- | --- | --- | --- |
+| device time per frame in the demo, median | 122 ms | 88 ms | 115 ms |
+| client round trip, median | 164.5 / 168.1 ms | 165.8 / 162.8 ms | 193.4 / 191.7 ms |
+| frames processed at 5 Hz (`valday`, `arterial_day`) | 147 / 147 of 147 / 148 | 146 / 147 of 147 / 148 | 130 / 132 of 147 / 148 |
+| agreement with its own fp32 network | smoke sample: 8 of 8 boxes, path ADE 0.03 m | 295 frames: section 4 | 295 frames: section 4 |
+| 3 s ADE against the recorded drive (224 frames) | not measured | 0.410 m | 0.434 m |
+| outputs shown | boxes with futures, 2D boxes, light, lane map, 3 s plan | boxes with futures, light, lane map, 6 s plan, 3D occupancy | same as Gather |
+| other camera rigs | yes (PandaSet run, out of domain) | yes (K and poses are inputs) | no (TIER IV DRS rig only) |
+
+**Demo form: Gather.** It is the faster form on the p150 (its lift is a 12-tap gather; the NPU form's lift is 350 M
+parameters of matmuls, which suit NPUs without a gather but cost the p150 27 ms more), it runs the demo in real time
+like METEOR 1, its path error is a little lower on these scenes (as in TIER IV's own numbers), and it is the only form
+that can take another rig, such as KITScenes, if that becomes the demo data. The NPU form stays in the package as the
+`npu` profile.
+
+## 7. Next steps
+
+1. Publish `changh95/METEOR-2-p150` (needs a Hugging Face login on Machine 1), then serve it with `ttserve.sh` like the
+   other packages and drop the bundle-side `demo_session.sh` from the run instructions.
+2. Put the Gather video in the GitHub release `demo-videos` next to METEOR 1's once the owner has watched it
+   (`$TTAW_HOME/logs/meteor/demo_20261203T190314Z/meteor_demo.mp4`).
+3. Optional, with the owner at the machine (a hang would take the shared chip down): custom device kernels for the
+   lift and the polar product (about 4 ms), a faster JPEG decode in the server (18 ms now, mostly under the GIL).
+4. New data (TIER IV 10 FPS or KITScenes): Gather only for KITScenes; the 10 Hz rate leaves 100 ms per frame, which
+   neither form meets today (Gather's server total is 156 ms in the demo).
