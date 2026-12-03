@@ -209,7 +209,7 @@ QB2에서는 새로 만드는 것 없이, Machine 1의 컨테이너와 launch �
 ## 열린 결정 사항
 
 - [ ] 전시 날짜와 장소. 정해지면 Phase별 일정을 역산한다.
-- [ ] TIER IV 데이터 요청 범위: 센서 구성(LiDAR 종류, 카메라 수와 배치), bag 길이, 전시 화면 사용 허락.
+- [ ] TIER IV 데이터 요청 범위: 센서 구성(LiDAR 종류, 카메라 수와 배치), bag 길이, 전시 화면 사용 허락. 새 모델용 항목(10 Hz, 앞 카메라 원본 해상도, Lanelet2 지도, 차량 속도·조향)은 아래 "새 모델" 절에 있다.
 - [ ] 노드와 모델의 연결 방식: HTTP 서버 호출 또는 프로세스 내 Python/C++ API. Diffusion Planner 기준 HTTP 서빙은 약 37ms, Python 호출은 약 27ms라 약 10ms 차이가 난다. (Phase 1은 HTTP로 구현했다. 노드가 보내는 1.75MB 비압축 요청에서는 서버 총 37.2ms, 그중 디코딩 13.5ms였다. 아래 "Phase 1 실행 결과" 참고.)
 - [ ] 칩 1에 올릴 카메라·퓨전 모델 선택. (BEVFormer는 TensorRT 기준선을 구할 수 없어서 BEVDet·StreamPETR도 후보다. `docs/phase3/README.md` 14절. 갱신 2026-11-22: 그 뒤 BEVFormer의 TensorRT 기준선을 재구성한 ONNX로 만들었다. 원본 파일은 아니다. 2026-11-23에 TT까지 측정해 사전 등록 판정이 충족이다, `docs/phase3/bevformer-results.md`.)
 - [ ] `autoware_tt` 오버레이 패키지의 공개 여부와 Autoware 업스트림 기여 여부.
@@ -339,9 +339,39 @@ Phase 0 착수 전에 Machine 1에서 읽기 전용 정찰을 했고, 핵심 주
 - 부스 헤드라인: 노드 프로덕션 코드 439줄(행 H)을 대표 숫자로 쓰고 "TensorRT 코드는 지우지 않았다"와 클라이언트·테스트·글루 행을 옆에 두는 것에 동의하는지.
 - 그 밖의 기본값: 가이던스 서비스 3개는 `tt`에서 효과가 없고(`success=false`로 답함), 배치 크기 1과 솔버 10스텝으로 고정이다. 시뮬레이터는 사용자의 유휴 RViz 세션 옆에서 `TTAW_SIM_ALLOW_OTHER_STACKS=1`로 돌렸다(건드리지 않았고 부하 평균은 낮았다). 이 예외를 인정할지, 기본값 "거부"로 되돌릴지.
 
+## 새 모델: METEOR2, VisionPilot, AutoE2E (2026-12-03 결정)
+
+Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프로젝트 모두 Autoware에 노드가 없다. 그래서 이 저장소는 Autoware 화면에 붙이는 쪽(데모 노드, bag 변환, RViz 설정, 녹화, 측정)만 맡는다. 모델 포팅은 모델마다 HF 패키지(`changh95/<이름>-p150`, megakernel 방식)로 따로 낸다.
+
+**Machine 1: METEOR2 (지금)**
+
+- [ ] `meteor2-p150` 패키지: METEOR2 v1.0(`AutowareFoundation/meteor2` 리비전 `0f10c8e`, Apache-2.0)의 두 형태를 모두 포팅한다(프로필 `gather`, `npu`). 둘 다 돌려 보고 성능이 좋은 쪽을 데모에 쓴다.
+  - Gather: 1,940만 파라미터. 카메라 보정값(K, T_cam_ego)을 입력으로 받고 GridSample로 BEV를 만든다. 다른 카메라 구성에서도 돈다(그 경우의 정확도는 측정된 적 없다).
+  - NPU: 3.7억 파라미터이고 그중 3.5억이 고정 MatMul인 저랭크 lift 맵이다. 카메라 배치가 가중치 안에 들어 있어서 TIER IV DRS 8카메라 구성에서만 쓸 수 있다.
+  - 지금 못 하는 것: METEOR2 Nano(가중치 미공개. 나오면 별도 패키지로 한다. 입력이 카메라 1대 720×1280), KITScenes 미세조정판(가중치 비공개).
+- [ ] CPU 기준: onnxruntime으로 두 형태를 데모 장면에서 돌리고, 그 출력을 기준값으로 저장한다(포팅 검증과 노드 개발용).
+- [ ] 데모 노드: 지금의 METEOR 데모를 모델 공통 부분(bag 변환, RViz 설정, 차량 모델, 녹화)과 모델별 부분으로 나눈다. METEOR2의 입력(1152×648, 가속도, 0.5초 간격 자차 이력, 경로)과 출력(6초 경로, 3D 점유 격자)을 더한다.
+- [ ] 비교: v157, gather, npu를 같은 장면에서 돌려 표 하나로 만든다. 항목은 장치 시간, 왕복 시간, 실시간 처리율, CPU 기준과의 일치도, 기록된 주행 경로 대비 3초 경로 오차(ADE)다. 이 표를 보고 데모에 쓸 형태를 고른다.
+- 데이터: 지금은 TIER IV 데모 장면(5 Hz, 768×432)을 1152×648로 키워서 넣는다. 나중 데이터는 TIER IV의 10 FPS 데이터나 KITScenes가 될 수 있다(사용자가 TIER IV에 확인한다). KITScenes가 되면 NPU 형태는 쓸 수 없다(카메라 배치가 다르다).
+
+**QB2: VisionPilot 대 AutoE2E (나중)**
+
+- [ ] VisionPilot의 모델 3개(AutoSteer, AutoDrive, AutoSpeed)와 AutoE2E(Reactive 모델)를 각각 포팅해 HF에 올린다.
+- [ ] 데모: Autoware RViz 화면 두 개를 좌우로 띄워 같은 입력에서 VisionPilot과 AutoE2E를 비교한다.
+- [ ] 나중에 VisionPilot과 AutoE2E의 업스트림에 PR을 낸다. 그래서 TT 지원 코드는 각 저장소의 포크 브랜치에서 그 저장소의 규칙(코딩 규칙, 린트, 테스트)에 맞춰 쓴다. 이 저장소의 `overlay/patches/`에는 넣지 않는다.
+- 정할 것:
+  - VisionPilot 결과 표시: VisionPilot의 ROS 2 인터페이스는 카메라와 속도를 받아 조향·가속 명령만 낸다. RViz에 경로와 앞차를 띄우려면 결과 토픽을 더해야 한다(업스트림 PR 후보). ROS 2 배포판도 다르다. VisionPilot 문서의 예시는 Jazzy이고 이 저장소는 Humble이다.
+  - 칩 배치: 칩 하나에 서버 하나만 돈다. VisionPilot 3개를 서버 하나(칩 1개)로 묶을지 칩 3개를 쓸지 정한다. Phase 7 배치표(4칸)와의 관계도 정한다.
+  - 데이터: VisionPilot은 화각 52~55°, 1~2 MP 앞 카메라를 원한다. 데모 장면의 앞 카메라는 30°와 98°이고 768×432다. AutoE2E는 0.5초 간격 과거 프레임 7장과 지도 래스터를 쓴다(5 Hz에서 0.5초는 2.5프레임이라 맞지 않는다). 데이터 요청 항목: 10 Hz, 앞 카메라 원본 해상도, Lanelet2 지도, 차량 속도·조향, 보정값.
+  - 라이선스: AutoE2E 체크포인트는 CC BY-NC-SA 4.0이다. 포팅한 가중치도 같은 라이선스로 올려야 하고, 부스에서 쓰려면 법무 확인이 필요하다. KITScenes는 CC BY-NC다.
+  - AutoE2E는 과거 프레임을 쓰므로 서버가 스트림별 상태를 가진다(BEVFormer의 이전 BEV와 같은 구조).
+
 ## 참고
 
 - 포팅 모델 컬렉션: https://huggingface.co/collections/changh95/autoware
+- METEOR, METEOR2: https://github.com/tier4/METEOR, https://huggingface.co/AutowareFoundation/meteor2
+- VisionPilot: https://github.com/autowarefoundation/vision_pilot
+- AutoE2E: https://github.com/autowarefoundation/auto_e2e
 - Diffusion Planner (p150): https://huggingface.co/changh95/diffusion-planner-p150
 - CenterPoint (p150): https://huggingface.co/changh95/centerpoint-p150
 - BEVFormer (p150): https://huggingface.co/changh95/bevformer-p150
