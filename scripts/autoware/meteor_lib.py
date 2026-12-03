@@ -53,6 +53,11 @@ LANE_ROWS, LANE_COLS = 800, 500  # row 0 = 80 m ahead, column 0 = 50 m to the le
 # RGB per lane class (bg is never drawn)
 LANE_RGB = {1: (44, 49, 60), 2: (66, 60, 76), 3: (168, 176, 192), 4: (240, 240, 240), 5: (235, 64, 64),
             6: (160, 172, 196), 7: (120, 190, 255), 8: (92, 72, 124)}
+# the two lane clouds: areas (road, sidewalk, crosswalk, parking) every other cell, lines (laneline, stopline, road edge,
+# marking) every cell: about 24,000 points per frame on valday instead of 57,000 with only the road thinned, and RViz
+# (software GL, 30 fps asked) draws 26.4 instead of 24.9 distinct frames per second.
+LANE_AREAS = (1, 2, 3, 8)
+LANE_LINES = (4, 5, 6, 7)
 # assumed box heights (METEOR predicts no z and no height): drawing only
 ASSUMED_HEIGHT = {"VEHICLE": 1.6, "VRU": 1.7}
 LABEL_MIN_BOX_PX = 45      # 2D box labels only on boxes at least this wide (pixels of a 960 px wide image)
@@ -554,6 +559,92 @@ def _i32(v: int) -> bytes:
     return int(v).to_bytes(4, "big", signed=True)
 
 
+def _dae_array(text: str, kind: str, ident: str) -> Tuple[int, int, np.ndarray]:
+    """The span of the content of <kind id="ident" ...>...</kind> and its numbers."""
+    import re  # noqa: PLC0415
+    m = re.search(r'<%s id="%s"[^>]*>([^<]*)</%s>' % (kind, re.escape(ident), kind), text)
+    if not m:
+        raise ValueError(f"no <{kind} id={ident}>")
+    return m.start(1), m.end(1), np.array(m.group(1).split(), dtype=np.float64)
+
+
+def decimate_dae(text: str, max_triangles: int = 20000) -> Tuple[str, Dict[str, Any]]:
+    """A lighter copy of a one-mesh COLLADA file such as Autoware's lexus.dae (MeshLab export: one <triangles> list with
+    VERTEX and TEXCOORD inputs, no node transform), by vertex clustering on a grid: the vertices in one cell merge into
+    their mean, triangles whose corners land in fewer than three cells go, duplicates go; texture coordinates stay per
+    corner. The finest cell (bounding-box diagonal / 25 / 2 ** (k / 2), k = 8, 7, ...) that gives at most max_triangles wins.
+    Everything else in the file (asset, up axis, material, texture, scene) is copied unchanged, so the model sits
+    exactly as the original does. Why: RViz renders the 143,748 triangles of lexus.dae in software GL at 16 frames per
+    second; the demo needs 30."""
+    import re  # noqa: PLC0415
+    tris = re.findall(r"<triangles\b[^>]*>", text)
+    if len(tris) != 1:
+        raise ValueError(f"expected one <triangles>, got {len(tris)}")
+    inputs = re.findall(r'<input offset="(\d+)" semantic="(\w+)" source="#([^"]+)"/>', text)
+    sem = {name: (int(off), src) for off, name, src in inputs}
+    if set(sem) != {"VERTEX", "TEXCOORD"} or sorted(o for o, _ in sem.values()) != [0, 1]:
+        raise ValueError(f"expected VERTEX and TEXCOORD inputs, got {inputs}")
+    vsrc = re.search(r'<vertices id="%s">\s*<input semantic="POSITION" source="#([^"]+)"/>' % re.escape(sem["VERTEX"][1]),
+                     text)
+    if not vsrc:
+        raise ValueError("no POSITION source for the vertices")
+    ps, pe, P = _dae_array(text, "float_array", vsrc.group(1) + "-array")
+    us, ue, U = _dae_array(text, "float_array", sem["TEXCOORD"][1] + "-array")
+    pm = re.search(r"<triangles\b[^>]*>.*?<p>([^<]*)</p>", text, re.S)
+    if not pm:
+        raise ValueError("no <p> in <triangles>")
+    idx = np.array(pm.group(1).split(), dtype=np.int64).reshape(-1, 3, 2)
+    P, U = P.reshape(-1, 3), U.reshape(-1, 2)
+    pi, ui = idx[:, :, sem["VERTEX"][0]], idx[:, :, sem["TEXCOORD"][0]]
+    lo, diag = P.min(0), float(np.linalg.norm(P.max(0) - P.min(0)))
+    best = None
+    for k in range(8, -5, -1):
+        cell = diag / 25.0 / 2 ** (k / 2)
+        g = np.floor((P - lo) / cell).astype(np.int64)
+        _, cl = np.unique(g, axis=0, return_inverse=True)
+        cl = cl.reshape(-1)
+        c = cl[pi]
+        keep = (c[:, 0] != c[:, 1]) & (c[:, 1] != c[:, 2]) & (c[:, 0] != c[:, 2])
+        c, u = c[keep], ui[keep]
+        r = np.argmin(c, axis=1)                       # same triangle, same winding -> same key
+        key = np.stack([c[np.arange(len(c)), (r + j) % 3] for j in range(3)], 1)
+        _, first = np.unique(key, axis=0, return_index=True)
+        first.sort()
+        if len(first) <= max_triangles or k == -4:
+            best = (cell, cl, c[first], u[first])
+            break
+    cell, cl, c, u = best
+    n = cl.max() + 1
+    cnt = np.bincount(cl, minlength=n).astype(np.float64)
+    mean = np.stack([np.bincount(cl, weights=P[:, j], minlength=n) / np.maximum(cnt, 1) for j in range(3)], 1)
+    used_p, c2 = np.unique(c, return_inverse=True)
+    used_u, u2 = np.unique(u, return_inverse=True)
+    newP, newU = mean[used_p], U[used_u]
+    out_idx = np.empty((len(c), 3, 2), np.int64)
+    out_idx[:, :, sem["VERTEX"][0]] = c2.reshape(-1, 3)
+    out_idx[:, :, sem["TEXCOORD"][0]] = u2.reshape(-1, 3)
+
+    def nums(a, fmt):
+        return " ".join(fmt % v for v in a.reshape(-1))
+
+    edits = sorted([(ps, pe, nums(newP, "%.5f")), (us, ue, nums(newU, "%.6f")),
+                    (pm.start(1), pm.end(1), " ".join(map(str, out_idx.reshape(-1).tolist())))], reverse=True)
+    out = text
+    for a, b, rep in edits:
+        out = out[:a] + rep + out[b:]
+    pid, uid = vsrc.group(1) + "-array", sem["TEXCOORD"][1] + "-array"
+    out = re.sub(r'(<float_array id="%s" count=")\d+(")' % re.escape(pid), r"\g<1>%d\2" % newP.size, out)
+    out = re.sub(r'(<float_array id="%s" count=")\d+(")' % re.escape(uid), r"\g<1>%d\2" % newU.size, out)
+    out = re.sub(r'(<source id="%s".*?<accessor[^>]*count=")\d+(")' % re.escape(vsrc.group(1)),
+                 r"\g<1>%d\2" % len(newP), out, count=1, flags=re.S)
+    out = re.sub(r'(<source id="%s".*?<accessor[^>]*count=")\d+(")' % re.escape(sem["TEXCOORD"][1]),
+                 r"\g<1>%d\2" % len(newU), out, count=1, flags=re.S)
+    out = re.sub(r'(<triangles\b[^>]*count=")\d+(")', r"\g<1>%d\2" % len(c), out, count=1)
+    return out, {"triangles_in": int(len(idx)), "triangles_out": int(len(c)), "vertices_in": int(len(P)),
+                 "vertices_out": int(len(newP)), "cell_m": round(cell, 4), "max_shift_m": round(float(
+                     np.linalg.norm(P - mean[cl], axis=1).max()), 4)}
+
+
 def qt_window_state(area: int, widgets: Sequence[Tuple[str, int]], dock_size: Tuple[int, int],
                     central_size: Tuple[int, int]) -> str:
     """Hex of a QMainWindow state (Qt 5, dock part only: QMainWindow restores the toolbars from their defaults)
@@ -685,14 +776,15 @@ def _markers(name: str, topic: str) -> str:
 
 
 def rviz_config(width: int = 1920, height: int = 1080, dock_w: int = 1040, rig: str = "meteor",
-                view_distance: float = 44.0, view_pitch: float = 0.85, focal_x: float = 8.0) -> str:
+                view_distance: float = 44.0, view_pitch: float = 0.85, focal_x: float = 8.0, frame_rate: int = 30) -> str:
     """The RViz config of the METEOR demo. Left: the 3D view following the ego from behind and above: the ego as Autoware's
     Lexus model, METEOR's lane map on the road, METEOR's objects in Autoware's PredictedObjects display (Autoware's colours:
     vehicles blue, VRU pink, with their futures), METEOR's plan (green band) and, for the TIER IV scenes, the logged path
     (yellow); the LiDAR, faint grey, for context (the TIER IV scenes ship a 0.4 m raster: cells above 0.3 m;
     PandaSet: the point cloud). Right: a dock with the annotated front camera above all camera inputs.
     Near clip 2 m (not RViz's 0.01): with the camera about 50 m away the depth buffer of the offscreen software GL cannot
-    tell the layers apart at 0.01."""
+    tell the layers apart at 0.01. frame_rate: RViz's render rate (the recording's fps; the TIER IV bags carry the ego pose
+    at 30 Hz for it)."""
     r = RIGS[rig]
     central_w = width - dock_w - 4
     dock_h = height - 80
@@ -828,7 +920,7 @@ Visualization Manager:
   Global Options:
     Background Color: 12; 15; 20
     Fixed Frame: map
-    Frame Rate: 15
+    Frame Rate: {int(frame_rate)}
   Name: root
   Tools:
     - Class: rviz_default_plugins/MoveCamera
@@ -883,12 +975,33 @@ if __name__ == "__main__":
     ap.add_argument("--size", default="1920x1080")
     ap.add_argument("--dock-width", type=int, default=1040)
     ap.add_argument("--rig", choices=sorted(RIGS), default="meteor")
+    ap.add_argument("--frame-rate", type=int, default=30, help="RViz's render rate")
+    ap.add_argument("--make-ego-mesh", metavar="DIR", help="write a lighter copy of --mesh-src (and its textures) to DIR")
+    ap.add_argument("--mesh-src", help="the COLLADA file to lighten, e.g. autoware_sample_vehicle_description's lexus.dae")
+    ap.add_argument("--max-triangles", type=int, default=20000)
     a = ap.parse_args()
     if a.make_rviz_config:
         w, h = (int(v) for v in a.size.lower().split("x"))
         with open(a.make_rviz_config, "w") as f:
-            f.write(rviz_config(w, h, a.dock_width, rig=a.rig))
-        print(f"wrote {a.make_rviz_config} ({w}x{h}, dock {a.dock_width}, rig {a.rig})")
+            f.write(rviz_config(w, h, a.dock_width, rig=a.rig, frame_rate=a.frame_rate))
+        print(f"wrote {a.make_rviz_config} ({w}x{h}, dock {a.dock_width}, rig {a.rig}, {a.frame_rate} fps)")
+    elif a.make_ego_mesh:
+        import os
+        import re
+        import shutil
+        if not a.mesh_src:
+            ap.error("--make-ego-mesh needs --mesh-src")
+        src = open(a.mesh_src).read()
+        out, st = decimate_dae(src, a.max_triangles)
+        os.makedirs(a.make_ego_mesh, exist_ok=True)
+        for img in re.findall(r"<init_from>([^<#]+\.(?:jpg|jpeg|png))</init_from>", src):   # textures next to the copy
+            shutil.copy(os.path.join(os.path.dirname(a.mesh_src), img), os.path.join(a.make_ego_mesh, os.path.basename(img)))
+            out = out.replace(f"<init_from>{img}</init_from>", f"<init_from>{os.path.basename(img)}</init_from>")
+        dst = os.path.join(a.make_ego_mesh, os.path.basename(a.mesh_src))
+        with open(dst, "w") as f:
+            f.write(out)
+        print(f"{dst}: {st['triangles_in']} -> {st['triangles_out']} triangles (cell {st['cell_m']} m, "
+              f"vertices moved at most {st['max_shift_m']} m)")
     else:
         ap.print_help()
         sys.exit(2)

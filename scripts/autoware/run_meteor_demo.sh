@@ -4,7 +4,7 @@
 #
 # USAGE
 #   scripts/autoware/run_meteor_demo.sh [--data demo|pandaset] [--seqs LIST] [--rate R] [--record] [--x11] [--size 1920x1080]
-#                                       [--fps 15] [--profile fast] [--server-url URL] [--param K=V]... [--name ttaw-aw-meteor]
+#                                       [--fps 30] [--profile fast] [--server-url URL] [--param K=V]... [--name ttaw-aw-meteor]
 #                                       [--keep] [--dry-run]
 #   --data demo      (default) AutowareFoundation/meteor-demo-scenes: TIER IV's own eight-camera rig, METEOR's domain, 5 Hz;
 #                    --seqs default "valday arterial_day" (both from the held-out validation day), bag = $TTAW_HOME/data/bags/meteor_<seq>
@@ -18,6 +18,9 @@
 #                    160 ms server round trip, 15 ms publish) against 100 ms between frames, hence 0.4. The TIER IV scenes are
 #                    5 Hz (200 ms) and their 768x432 JPEGs go to the server as they are, so they replay in real time.
 #   --record         record RViz to <run dir>/meteor_demo.mp4 (offscreen Xvfb inside the container, software GL, ffmpeg x11grab)
+#   --fps N          RViz's render rate and the video's frame rate (default 30). The TIER IV bags carry the ego pose at 30 Hz
+#                    (meteor_scene_to_bag.py --tf-hz, interpolated between the 5 Hz frames), so the 3D view follows the car
+#                    smoothly; cameras and METEOR's output still change 5 times a second
 #   --x11            show RViz on this machine's display ($DISPLAY) instead of offscreen (not with --record)
 #   --profile P      serve profile of the running server (fast | accurate), only names its container (default fast)
 #   --server-url U   URL of the METEOR server from inside the container (default http://tt-model-meteor-p150-<profile>:20000)
@@ -49,7 +52,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../env.sh
 source "$SCRIPT_DIR/../env.sh"
 
-DATA=demo; SEQS=""; RATE=""; PARAMS=(); RECORD=0; X11=0; SIZE=1920x1080; FPS=15; PROFILE=fast; URL=""; NAME=ttaw-aw-meteor; KEEP=0; DRY=0
+DATA=demo; SEQS=""; RATE=""; PARAMS=(); RECORD=0; X11=0; SIZE=1920x1080; FPS=30; PROFILE=fast; URL=""; NAME=ttaw-aw-meteor; KEEP=0; DRY=0
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 die() { echo "run_meteor_demo: ERROR: $*" >&2; exit "${2:-2}"; }
 log() { printf '[meteor %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
@@ -87,6 +90,7 @@ case "$DATA" in
   *) die "--data must be demo or pandaset" ;;
 esac
 [[ "$RATE" =~ ^[0-9]*\.?[0-9]+$ ]] || die "--rate must be a positive number"
+[[ "$FPS" =~ ^[1-9][0-9]?$ ]] || die "--fps must be 1-99"
 [ "$RECORD" = 1 ] && [ "$X11" = 1 ] && die "--record records offscreen; leave out --x11"
 case "$PROFILE" in fast|accurate) ;; *) die "--profile must be fast or accurate" ;; esac
 SERVER="tt-model-meteor-p150-$PROFILE"
@@ -109,7 +113,7 @@ mkdir -p "$RUN"
 printf '%s\n' "$health" >"$RUN/server_health.json"
 curl -fsS -m 5 http://127.0.0.1:20000/info >"$RUN/server_info.json" 2>/dev/null || true
 docker network connect ttaw "$SERVER" >/dev/null 2>&1 || true
-python3 -B "$SCRIPT_DIR/meteor_lib.py" --make-rviz-config "$RUN/meteor.rviz" --size "${W}x${WH}" --rig "$RIG" >&2
+python3 -B "$SCRIPT_DIR/meteor_lib.py" --make-rviz-config "$RUN/meteor.rviz" --size "${W}x${WH}" --rig "$RIG" --frame-rate "$FPS" >&2
 {
   echo "date_utc: $(date -u +%Y%m%dT%H%M%SZ)"
   echo "command: $0 $*"
@@ -157,7 +161,7 @@ if [ "$X11" = 0 ]; then
   for _ in $(seq 1 40); do cx "DISPLAY=$DISP xdpyinfo >/dev/null 2>&1" && break; sleep 0.25; done
   cx "DISPLAY=$DISP xdpyinfo >/dev/null 2>&1" || die "Xvfb did not start (log $RUN/xvfb.log)" 4
 fi
-GL='LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=6'
+GL='LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=12'   # software GL; 12 threads keep 30 fps at 1920x1080
 log "rviz2 on $DISP"
 cxd "export DISPLAY=$DISP $GL; exec rviz2 -d /ttaw_out/meteor.rviz --ros-args -p use_sim_time:=true >/ttaw_out/rviz.log 2>&1"
 ok=0
@@ -167,13 +171,30 @@ done
 [ "$ok" = 1 ] || die "rviz2 window did not appear (log $RUN/rviz.log)" 4
 sleep 8
 
-start_recording() {   # once, when the first METEOR output is on screen (so the video does not open on empty panels)
-  [ "$RECORD" = 1 ] && [ "${FFMPEG_ON:-0}" = 0 ] && [ "${RECORDED:-0}" = 0 ] || return 0
-  sleep 1
-  log "recording $DISP -> meteor_demo.mp4 (${W}x${H} @ $FPS fps)"
+# Autoware's vehicle model made lighter for software GL (meteor_lib.decimate_dae, same placement and texture): with the
+# original's 143,748 triangles RViz draws about 16 frames per second here, with the copy (about 18,000) close to 30.
+# When the copy cannot be made the node uses the original.
+EGO_ARGS=""
+if cx 'set -e; d=$(ros2 pkg prefix autoware_sample_vehicle_description)/share/autoware_sample_vehicle_description/mesh;
+       python3 -B /ttaw_scripts/meteor_lib.py --make-ego-mesh /ttaw_out/ego_mesh --mesh-src "$d/lexus.dae"' >"$RUN/ego_mesh.log" 2>&1; then
+  EGO_ARGS="--ego-mesh file:///ttaw_out/ego_mesh/lexus.dae"; log "ego model: $(tail -n 1 "$RUN/ego_mesh.log")"
+else
+  log "WARN: the light ego model could not be made (log $RUN/ego_mesh.log): the original is used, RViz will draw slower"
+fi
+
+PARTS=()
+start_recording() {   # $1 = scene: from its first METEOR output on screen to the end of its bag, so the video has no
+  [ "$RECORD" = 1 ] && [ "${FFMPEG_ON:-0}" = 0 ] || return 0      # empty panels and no frozen pause between scenes
+  sleep 0.5
+  log "recording $DISP -> part_$1.mp4 (${W}x${H} @ $FPS fps)"
   cxd "exec nice -n 5 ffmpeg -loglevel warning -y -f x11grab -draw_mouse 0 -framerate $FPS -video_size ${W}x${H} -i $DISP.0+0,$CHROME_TOP \
-       -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -r $FPS -movflags +faststart /ttaw_out/meteor_demo.mp4 >/ttaw_out/ffmpeg.log 2>&1"
-  FFMPEG_ON=1; RECORDED=1
+       -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -r $FPS -movflags +faststart /ttaw_out/part_$1.mp4 >/ttaw_out/ffmpeg_$1.log 2>&1"
+  FFMPEG_ON=1; PARTS+=("$1")
+}
+stop_recording() {
+  [ "${FFMPEG_ON:-0}" = 1 ] || return 0
+  cx 'pkill -INT -x ffmpeg; for i in $(seq 1 80); do pgrep -x ffmpeg >/dev/null || break; sleep 0.25; done' || true
+  FFMPEG_ON=0
 }
 
 rc=0
@@ -182,38 +203,45 @@ for s in $SEQS; do
   note=""
   if [ "$DATA" = demo ]; then   # the dataset card: four roots from the held-out validation day, two from training recordings
     case "$s" in
-      valday|arterial_day|valcurve|fast) note="TIER IV demo scene from the held-out validation day (not training data), 8 cameras, 5 Hz" ;;
-      highway_day|mountain_day) note="TIER IV demo scene from TRAINING recordings (the model has seen it), 8 cameras, 5 Hz" ;;
-      *) note="TIER IV demo scene (training or validation: unknown), 8 cameras, 5 Hz" ;;
+      valday|arterial_day|valcurve|fast) note="TIER IV validation-day scene (not in training), 8 cameras at 5 Hz" ;;
+      highway_day|mountain_day) note="TIER IV training scene (model has seen it), 8 cameras at 5 Hz" ;;
+      *) note="TIER IV scene (training or validation: unknown), 8 cameras at 5 Hz" ;;
     esac
+    # the bag's ego pose rate (meteor_scene_to_bag.py --tf-hz): said on screen, since the poses between frames are interpolated
+    tfhz="$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1])).get("tf_hz", 5)))' "$BAGS/$b/conversion_manifest.json" 2>/dev/null || echo 5)"
+    if [ "$tfhz" -gt 5 ] 2>/dev/null; then note="$note; ego pose interpolated to $tfhz Hz"; fi
   fi
   log "$label: node up, bag $b plays at rate $RATE"
   cxd "exec python3 /ttaw_scripts/meteor_node.py --rig $RIG --server-url $URL --scene '$label' ${note:+--data-note '$note'} --log /ttaw_out/frames_$s.jsonl \
-       --summary /ttaw_out/summary_$s.json --profile-label $PROFILE ${PARAMS[*]} --ros-args -p use_sim_time:=true >/ttaw_out/node_$s.log 2>&1"
+       --summary /ttaw_out/summary_$s.json --profile-label $PROFILE ${PARAMS[*]} $EGO_ARGS --ros-args -p use_sim_time:=true >/ttaw_out/node_$s.log 2>&1"
   for _ in $(seq 1 60); do grep -q 'METEOR node ready' "$RUN/node_$s.log" 2>/dev/null && break; sleep 0.5; done
   grep -q 'METEOR node ready' "$RUN/node_$s.log" || { log "node did not start (log $RUN/node_$s.log)"; rc=4; break; }
   cx "ros2 bag play /ttaw_bags/$b --clock 100 --rate $RATE --delay 1 --disable-keyboard-controls >/ttaw_out/bag_$s.log 2>&1" &
   bag_pid=$!
-  if [ "$RECORD" = 1 ] && [ "${RECORDED:-0}" = 0 ]; then
+  if [ "$RECORD" = 1 ]; then
     for _ in $(seq 1 120); do [ -s "$RUN/frames_$s.jsonl" ] && break; kill -0 "$bag_pid" 2>/dev/null || break; sleep 0.25; done
-    start_recording
+    [ -s "$RUN/frames_$s.jsonl" ] && start_recording "$s"
   fi
   wait "$bag_pid" || { log "bag play failed (log $RUN/bag_$s.log)"; rc=4; }
-  sleep 3
+  sleep 0.6        # the answer to the last camera set (about 0.2 s after it) on screen, then this scene's part ends
+  stop_recording
+  sleep 2.4
   cx 'pkill -TERM -f "^python3 /ttaw_scripts/[m]eteor_node"; for i in $(seq 1 60); do pgrep -f "^python3 /ttaw_scripts/[m]eteor_node" >/dev/null || break; sleep 0.25; done' || true
   [ -f "$RUN/summary_$s.json" ] && log "$label: $(tr -d '\n ' <"$RUN/summary_$s.json")"
 done
 sleep 2
 
-if [ "$RECORD" = 1 ] && [ "${RECORDED:-0}" = 0 ]; then
+if [ "$RECORD" = 1 ] && [ "${#PARTS[@]}" = 0 ]; then
   log "no METEOR output ever arrived: nothing recorded"; rc=4
 elif [ "$RECORD" = 1 ]; then
-  cx 'pkill -INT -x ffmpeg; for i in $(seq 1 80); do pgrep -x ffmpeg >/dev/null || break; sleep 0.25; done'
-  FFMPEG_ON=0
+  stop_recording
+  printf "file 'part_%s.mp4'\n" "${PARTS[@]}" >"$RUN/parts.txt"      # the scenes' parts, same encoder settings: joined as they are
+  cx 'cd /ttaw_out && ffmpeg -loglevel error -y -f concat -safe 0 -i parts.txt -c copy -movflags +faststart meteor_demo.mp4' \
+    >"$RUN/ffmpeg_concat.log" 2>&1 || log "joining the parts failed (log $RUN/ffmpeg_concat.log)"
   if cx 'ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames,r_frame_rate:format=duration,size -of json /ttaw_out/meteor_demo.mp4' >"$RUN/ffprobe.json" 2>/dev/null; then
     log "video: $RUN/meteor_demo.mp4 ($(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); f=d['format']; print(f\"{float(f['duration']):.1f} s, {int(f['size'])/1e6:.1f} MB\")" "$RUN/ffprobe.json"))"
   else
-    log "the mp4 failed the ffprobe check (log $RUN/ffmpeg.log)"; rc=4
+    log "the mp4 failed the ffprobe check (logs $RUN/ffmpeg_*.log)"; rc=4
   fi
 fi
 echo "result: exit $rc" >>"$RUN/run.txt"

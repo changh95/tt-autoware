@@ -284,6 +284,87 @@ def test_rigs():
     check(abs(m2b.scene_start_epoch("Pct6CqsV_2026-01-23T15-26-01+0900_142") - 1769149561.0) < 1e-6, "scene start from the name")
     q = m2b.mat_to_quat(ML.quat_to_mat(0.1, -0.2, 0.3, 0.9))
     check(close(ML.quat_to_mat(q[1], q[2], q[3], q[0]), ML.quat_to_mat(0.1, -0.2, 0.3, 0.9), 1e-9), "bag quaternion (w, x, y, z)")
+    line = np.array([[2.0 * k, 0.5 * k, 0.1] for k in range(5)])                 # constant velocity: the spline is the line
+    sm = m2b.interp_poses(line, 6)
+    check(sm.shape == (25, 3) and (sm[::6] == line).all(), "interpolated poses: 6 per step, the frames exactly")
+    check(close(sm[:, :2], np.stack([np.arange(25) / 3, np.arange(25) / 12], 1), 1e-9) and close(sm[:, 2], 0.1, 1e-12),
+          "constant velocity stays on the line at even spacing")
+    yw = np.array([[0, 0, 3.0], [1, 0, 3.1], [2, 0, -3.1], [3, 0, -3.0]])   # heading through +-pi
+    sy = m2b.interp_poses(yw, 6)
+    step = np.diff(np.unwrap(sy[:, 2]))
+    check((sy[::6] == yw).all() and np.all(np.abs(step) < 0.04) and np.all(step > 0) and np.all(np.abs(sy[:, 2]) <= math.pi),
+          "yaw interpolated the short way through +-pi")
+    check(m2b.interp_poses(line, 1).shape == (5, 3) and m2b.interp_poses(line[:1], 6).shape == (1, 3), "sub 1, one pose")
+    check(set(ML.LANE_AREAS) | set(ML.LANE_LINES) == set(range(1, 9)) and not set(ML.LANE_AREAS) & set(ML.LANE_LINES),
+          "lane clouds: every class once")
+    cfg30 = ML.rviz_config(frame_rate=30)
+    check("Frame Rate: 30" in cfg30 and "Frame Rate: 15" in ML.rviz_config(frame_rate=15), "RViz frame rate")
+    # the overlay box is cut by the 3D view's edge at about 100 characters of this font (a 103-character note lost its last
+    # letter in the 2026-12-03 recording)
+    for nt in ("TIER IV validation-day scene (not in training), 8 cameras at 5 Hz; ego pose interpolated to 30 Hz",
+               "TIER IV training scene (model has seen it), 8 cameras at 5 Hz; ego pose interpolated to 30 Hz",
+               "TIER IV scene (training or validation: unknown), 8 cameras at 5 Hz; ego pose interpolated to 30 Hz"):
+        check(len(nt) <= 98 and nt.split(";")[0] in open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                        "run_meteor_demo.sh")).read(), f"scene note fits: {nt[:40]}")
+
+
+def tiny_dae(n: int) -> str:
+    """A MeshLab-style COLLADA grid of n x n quads (2 n^2 triangles) on z = 0, 1 m square, with texture coordinates."""
+    xs = np.linspace(0.0, 1.0, n + 1)
+    P = np.array([[x, y, 0.0] for y in xs for x in xs])
+    U = P[:, :2].copy()
+    tri = []
+    for j in range(n):
+        for i in range(n):
+            a, b, c, d = j * (n + 1) + i, j * (n + 1) + i + 1, (j + 1) * (n + 1) + i, (j + 1) * (n + 1) + i + 1
+            tri += [(a, b, d), (a, d, c)]
+    p = " ".join(f"{v} {v}" for t in tri for v in t)
+    f = lambda a: " ".join(f"{v:g}" for v in a.reshape(-1))  # noqa: E731
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+<asset><up_axis>Y_UP</up_axis></asset>
+<library_images><image id="texture0" name="texture0"><init_from>lexus.jpg</init_from></image></library_images>
+<library_geometries><geometry id="shape0-lib" name="shape0"><mesh>
+<source id="shape0-lib-positions" name="position"><float_array id="shape0-lib-positions-array" count="{P.size}">{f(P)}</float_array>
+<technique_common><accessor count="{len(P)}" source="#shape0-lib-positions-array" stride="3"><param name="X" type="float"/></accessor></technique_common></source>
+<source id="shape0-lib-map" name="map"><float_array id="shape0-lib-map-array" count="{U.size}">{f(U)}</float_array>
+<technique_common><accessor count="{len(U)}" source="#shape0-lib-map-array" stride="2"><param name="U" type="float"/></accessor></technique_common></source>
+<vertices id="shape0-lib-vertices"><input semantic="POSITION" source="#shape0-lib-positions"/></vertices>
+<triangles count="{len(tri)}" material="material0">
+<input offset="0" semantic="VERTEX" source="#shape0-lib-vertices"/>
+<input offset="1" semantic="TEXCOORD" source="#shape0-lib-map"/>
+<p>{p}</p></triangles></mesh></geometry></library_geometries>
+</COLLADA>
+"""
+
+
+def test_decimate():
+    import re  # noqa: PLC0415
+    src = tiny_dae(40)                                                # 3,200 triangles
+    out, st = ML.decimate_dae(src, 1000)
+    check(st["triangles_in"] == 3200 and 0 < st["triangles_out"] <= 1000, f"decimated to at most 1000 triangles: {st}")
+    P = np.array(re.search(r'positions-array" count="(\d+)">([^<]*)<', out).group(2).split(), float).reshape(-1, 3)
+    U = np.array(re.search(r'map-array" count="(\d+)">([^<]*)<', out).group(2).split(), float).reshape(-1, 2)
+    idx = np.array(re.search(r"<p>([^<]*)</p>", out).group(1).split(), int).reshape(-1, 3, 2)
+    check(int(re.search(r'positions-array" count="(\d+)"', out).group(1)) == P.size
+          and int(re.search(r'<triangles count="(\d+)"', out).group(1)) == len(idx) == st["triangles_out"]
+          and re.findall(r'accessor count="(\d+)"', out) == [str(len(P)), str(len(U))], "counts in the file match the arrays")
+    check(idx[:, :, 0].max() < len(P) and idx[:, :, 1].max() < len(U) and P.min() >= -1e-9 and P.max() <= 1 + 1e-9
+          and np.allclose(P[:, 2], 0), "indices in range, vertices inside the original")
+    check(st["max_shift_m"] <= st["cell_m"] * math.sqrt(2) + 1e-9, "no vertex moves further than its cell")
+    check(out.count("<init_from>lexus.jpg</init_from>") == 1 and "<up_axis>Y_UP</up_axis>" in out, "rest of the file unchanged")
+    same, st2 = ML.decimate_dae(src, 10 ** 9)
+    check(st2["triangles_out"] == 3200, "a generous limit keeps every triangle")
+    try:
+        ML.decimate_dae(src.replace("<p>", "<q>").replace("</p>", "</q>"), 1000)
+        check(False, "triangles without <p> are refused")
+    except ValueError:
+        check(True, "triangles without <p> are refused")
+    try:
+        ML.decimate_dae(src.replace('semantic="TEXCOORD"', 'semantic="NORMAL"'), 1000)
+        check(False, "a file of another layout is refused")
+    except ValueError:
+        check(True, "a file of another layout is refused")
 
 
 def test_cv2():
@@ -319,7 +400,7 @@ def test_cv2():
 
 def main():
     for t in (test_geometry, test_intrinsics, test_projection, test_lane, test_request_response,
-              test_window_state_and_config, test_rigs, test_cv2):
+              test_window_state_and_config, test_rigs, test_decimate, test_cv2):
         t()
     print(f"test_meteor_lib: {N} checks passed")
 

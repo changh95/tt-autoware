@@ -155,12 +155,16 @@ class MeteorNode(Node):
         self.dropped = 0
         self.failed = 0
         self.frames = 0
+        self.lane_points: dict = {}       # points per lane cloud of the last frame (the frames log)
         self.stream_n = 0
+        self.ego_stream = -1              # the stream the ego model was last sent in
         self.stream_last_s: Optional[float] = None
         self.frame_in_stream = 0
         self.rtts: list = []
         self.static: Dict[str, np.ndarray] = {}
         self.pool = ThreadPoolExecutor(max_workers=len(self.rig.slots))
+        self.out_pool = ThreadPoolExecutor(max_workers=1)   # one frame's outputs while the next request runs (output())
+        self.out_job = None
         self.zero_png = cv2.imencode(".png", np.zeros((ML.NET_H, ML.NET_W, 3), np.uint8))[1].tobytes()
         for slot in self.rig.slots:
             self.create_subscription(CompressedImage, self.rig.image_topic.format(slot=slot),
@@ -337,23 +341,44 @@ class MeteorNode(Node):
         with self.lock:
             self.rtts.append(rtt)
             self.frames += 1
-        t1 = time.monotonic()
-        self.publish(resp, stamp.to_msg(), T_map_base, front_full, smalls, rtt)
-        pub_ms = (time.monotonic() - t1) * 1e3
-        if self.log_f:
-            rep = json.loads(ML.frame_report(resp, stamp=t, seq=self.a.scene, frame=self.frame_in_stream,
-                                             round_trip_ms=rtt, request_bytes=len(body), dropped=self.dropped))
-            rep.update(prep_ms=round(prep_ms, 1), publish_ms=round(pub_ms, 1), stream=self.stream_n,
-                       scores=[[o["label"], round(o["score"], 3)] for o in resp["detections"]])
-            self.log_f.write(json.dumps(rep, sort_keys=True) + "\n")
-        if self.frames == 1 or self.frames % 20 == 0:
-            self.get_logger().info(f"frame {self.frames}: {len(resp['detections'])} objects, light "
-                                   f"{resp['traffic_light'].get('state')}, round trip {rtt:.0f} ms, server "
-                                   f"{resp['timing_ms'].get('total', 0):.0f} ms, skipped {self.dropped}")
+            dropped = self.dropped
+        ctx = {"frame": self.frame_in_stream, "stream": self.stream_n, "dropped": dropped}
+        if self.out_job is not None:
+            self.out_job.result()                       # one frame's outputs at a time, in order
+        self.out_job = self.out_pool.submit(self.output, resp, stamp, t, T_map_base, front_full, smalls, rtt, prep_ms,
+                                            len(body), ctx)
+
+    def output(self, resp: dict, stamp, t: float, T_map_base: np.ndarray, front_full: np.ndarray,
+               smalls: Dict[str, np.ndarray], rtt: float, prep_ms: float, nbytes: int, ctx: dict) -> None:
+        """Publish one answer and log it, on the output thread, while the worker already sends the next camera set. One
+        after the other (about 165 ms round trip + 8 ms preparing + 28 ms publishing) they filled the 200 ms between the
+        TIER IV frames, and a few sets per scene were skipped."""
+        try:
+            t1 = time.monotonic()
+            self.publish(resp, stamp.to_msg(), T_map_base, front_full, smalls, rtt, ctx)
+            pub_ms = (time.monotonic() - t1) * 1e3
+            if self.log_f:
+                rep = json.loads(ML.frame_report(resp, stamp=t, seq=self.a.scene, frame=ctx["frame"],
+                                                 round_trip_ms=rtt, request_bytes=nbytes, dropped=ctx["dropped"]))
+                rep.update(prep_ms=round(prep_ms, 1), publish_ms=round(pub_ms, 1), stream=ctx["stream"],
+                           lane_points=dict(self.lane_points),
+                           scores=[[o["label"], round(o["score"], 3)] for o in resp["detections"]])
+                self.log_f.write(json.dumps(rep, sort_keys=True) + "\n")
+            with self.lock:
+                frames = self.frames
+            if frames == 1 or frames % 20 == 0:
+                self.get_logger().info(f"frame {frames}: {len(resp['detections'])} objects, light "
+                                       f"{resp['traffic_light'].get('state')}, round trip {rtt:.0f} ms, server "
+                                       f"{resp['timing_ms'].get('total', 0):.0f} ms, skipped {ctx['dropped']}")
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
+                self.failed += 1
+            self.get_logger().error(f"output failed: {type(e).__name__}: {e}")
 
     # ------------------------------------------------------------ outputs
     def publish(self, resp: dict, stamp, T_map_base: np.ndarray, front_full: np.ndarray,
-                smalls: Dict[str, np.ndarray], rtt: float) -> None:
+                smalls: Dict[str, np.ndarray], rtt: float, ctx: dict) -> None:
+        """ctx: frame, stream and skipped count as they were when this frame was sent (the worker moves on meanwhile)."""
         def hb():
             return header(stamp, "base_link")
 
@@ -437,12 +462,14 @@ class MeteorNode(Node):
         self.pub_modes.publish(ma)
 
         lane = ML.decode_lane(resp.get("lane"))
-        # road 8 cm below base_link, markings at 0, the plan 10-20 cm above: kept apart so no layer draws over another
-        for pub, classes, stride, z in ((self.pub_road, (1,), 2, -0.08), (self.pub_marks, (2, 3, 4, 5, 6, 7, 8), 1, 0.0)):
+        # areas (ML.LANE_AREAS) every other cell, 8 cm below base_link; lines (ML.LANE_LINES) every cell at 0; the plan 10-20 cm
+        # above: kept apart so no layer draws over another
+        for pub, classes, stride, z in ((self.pub_road, ML.LANE_AREAS, 2, -0.08), (self.pub_marks, ML.LANE_LINES, 1, 0.0)):
             if lane is None:     # no lane map in this answer: clear the display instead of leaving the last one
                 xyz, cls = np.zeros((0, 3), np.float32), np.zeros(0, np.uint8)
             else:
                 xyz, cls = ML.lane_cells(lane, classes, stride, z)
+            self.lane_points[pub.topic_name.rsplit("/", 1)[-1]] = len(xyz)
             pub.publish(self.cloud(hb(), xyz, ML.pack_rgb(cls)))
 
         if front_full is not None:
@@ -460,12 +487,18 @@ class MeteorNode(Node):
 
         self.pub_title.publish(self.overlay(ML.title_text(self.profile), 10, 10, 900, 34, 15.0, (1.0, 1.0, 1.0, 1.0)))
         self.pub_text.publish(self.overlay(
-            ML.summary_text(resp, scene=self.a.scene, frame=self.frame_in_stream, round_trip_ms=rtt,
-                            dropped=self.dropped, data_note=self.a.data_note or self.rig.data_note,
+            ML.summary_text(resp, scene=self.a.scene, frame=ctx["frame"], round_trip_ms=rtt,
+                            dropped=ctx["dropped"], data_note=self.a.data_note or self.rig.data_note,
                             logged_path=self.rig.name == "meteor",
                             vru_threshold=self.params.get("vru_threshold")),
             10, 46, 900, 132, 10.0, (0.86, 0.90, 0.95, 1.0)))
 
+        if self.ego_stream == ctx["stream"]:
+            return
+        # the ego model once per stream: it is frame_locked (RViz moves it with every TF), and every new copy makes RViz
+        # (software GL) rebuild the mesh: sent with each frame it cut RViz from 27 to 16 frames per second. A new stream is
+        # a new bag or a jump back in time, where RViz resets its displays and needs it again.
+        self.ego_stream = ctx["stream"]
         eg = MarkerArray()
         car = Marker(header=hb(), ns="ego", id=0, type=Marker.MESH_RESOURCE, action=Marker.ADD)
         car.pose = pose_msg(self.rig.ego_mesh_x, 0.0, 0.0, 0.0)
@@ -474,7 +507,7 @@ class MeteorNode(Node):
                                                                                          math.cos(math.pi / 4)))
         car.pose.orientation.x, car.pose.orientation.y, car.pose.orientation.z, car.pose.orientation.w = qx, qy, qz, qw
         car.scale.x = car.scale.y = car.scale.z = 1.0
-        car.mesh_resource = EGO_MESH
+        car.mesh_resource = self.a.ego_mesh
         car.mesh_use_embedded_materials = True
         car.color = color(0.0, 0.0, 0.0, 0.0)        # all zero: the mesh's own materials, untinted
         car.frame_locked = True
@@ -541,6 +574,7 @@ def main() -> int:
     ap.add_argument("--jpeg-quality", type=int, default=95)
     ap.add_argument("--png", action="store_true")
     ap.add_argument("--timeout", type=float, default=5.0)
+    ap.add_argument("--ego-mesh", default=EGO_MESH, help="mesh of the ego model (run_meteor_demo.sh passes a lighter copy)")
     a = ap.parse_args(argv)
     rclpy.init(args=sys.argv)
     node = MeteorNode(a)
@@ -556,6 +590,7 @@ def main() -> int:
         node.lock.notify()
     node.worker.join(timeout=10)
     node.pool.shutdown(wait=False)
+    node.out_pool.shutdown(wait=True)                   # the last frame's outputs and log line
     if node.conn is not None:
         node.conn.close()
     if node.log_f:

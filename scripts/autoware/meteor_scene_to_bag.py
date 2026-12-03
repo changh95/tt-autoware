@@ -10,14 +10,17 @@ The data are never in git; the bag goes under $TTAW_HOME/data/bags/.
 
 USAGE (host python3 with numpy and rosbags, as pandaset_to_bag.py; start it from a cwd outside the data tree)
   scripts/autoware/meteor_scene_to_bag.py --scene-root ~/data/tt-autoware/meteor-demo-scenes/valday \
-      --out "$TTAW_HOME/data/bags/meteor_valday" [--force] [--max-frames N]
+      --out "$TTAW_HOME/data/bags/meteor_valday" [--force] [--max-frames N] [--tf-hz 30]
 
 What is written (stamps: the scene's recording start from its name, + 0.2 s per frame; storage time = stamp + 10 ms)
   /sensing/camera/<CAM>/image_raw/compressed   sensor_msgs/CompressedImage, the dataset's own 768x432 JPEG bytes (no
                                                re-encoding), frame_id <CAM> (optical: x right, y down, z forward), 8 cameras
   /sensing/camera/<CAM>/camera_info            K of the 768x432 image (from manifest.json), one 1 ms before every image and a
                                                lead-in every 0.25 s during the 1 s before the first image
-  /tf                                          map -> base_link at every frame: ego_motion.npz pose (x, y, yaw), z = 0
+  /tf                                          map -> base_link at --tf-hz (30): ego_motion.npz pose (x, y, yaw), z = 0, at every
+                                               frame as recorded and in between on a cubic spline through the 5 Hz poses
+                                               (interp_poses), so that RViz's view follows the car smoothly; the cameras,
+                                               METEOR and everything else stay at 5 Hz
                                                (base_link = METEOR's ego frame: x forward, y left, z up, origin on the road)
   /tf_static                                   base_link -> <CAM> = manifest T_ego_cam (camera -> ego), stored 1.5 s first
   /localization/kinematic_state                nav_msgs/Odometry (map / base_link): pose, twist.linear.x = ego_motion v0
@@ -100,6 +103,28 @@ def raster_points(lb: np.ndarray, obstacle_z: float) -> np.ndarray:
     return np.stack([x, y, lb[1][r, c], lb[0][r, c]], axis=1).astype(np.float32)
 
 
+def interp_poses(pose: np.ndarray, sub: int) -> np.ndarray:
+    """(N, 3) x, y, yaw at DT -> ((N - 1) * sub + 1, 3) at DT / sub: a cubic Hermite spline through the samples with
+    Catmull-Rom tangents (one-sided at the ends), yaw unwrapped first and wrapped back to [-pi, pi). Row k * sub is sample k
+    exactly (copied, not recomputed). Only for drawing: nothing the model gets comes from the rows in between."""
+    p = np.asarray(pose, dtype=np.float64).reshape(-1, 3)
+    if sub < 1:
+        raise ValueError(f"sub must be >= 1, got {sub}")
+    if sub == 1 or len(p) < 2:
+        return p.copy()
+    q = p.copy()
+    q[:, 2] = np.unwrap(q[:, 2])
+    m = np.empty_like(q)
+    m[1:-1] = 0.5 * (q[2:] - q[:-2])
+    m[0], m[-1] = q[1] - q[0], q[-1] - q[-2]
+    u = (np.arange(sub, dtype=np.float64) / sub)[:, None]
+    h00, h10, h01, h11 = 2 * u**3 - 3 * u**2 + 1, u**3 - 2 * u**2 + u, -2 * u**3 + 3 * u**2, u**3 - u**2
+    out = np.concatenate([h00 * q[i] + h10 * m[i] + h01 * q[i + 1] + h11 * m[i + 1] for i in range(len(q) - 1)] + [q[-1:]])
+    out[:, 2] = (out[:, 2] + math.pi) % (2 * math.pi) - math.pi
+    out[::sub] = p
+    return out
+
+
 def sha256(p: Path) -> str:
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -127,7 +152,7 @@ def load_scene(root: Path):
     return scenes[0], sd, man, ego
 
 
-def write_bag(root: Path, out: Path, max_frames: int, obstacle_z: float, revision: str) -> dict:
+def write_bag(root: Path, out: Path, max_frames: int, obstacle_z: float, revision: str, tf_sub: int = 6) -> dict:
     from rosbags.interfaces import Qos, QosDurability, QosHistory, QosLiveliness, QosReliability, QosTime
     from rosbags.rosbag2 import Writer
     from rosbags.typesys import Stores, get_typestore
@@ -213,6 +238,7 @@ def write_bag(root: Path, out: Path, max_frames: int, obstacle_z: float, revisio
                 put(c_inf[c], tl, info(c, tl), "sensor_msgs/msg/CameraInfo")
 
         pts_total = 0
+        smooth = interp_poses(np.asarray(ego["pose"][:n], dtype=np.float64), tf_sub)
         for i, fr in enumerate(frames):
             t = t0 + DT * i
             x, y, yaw = (float(v) for v in ego["pose"][i])
@@ -249,8 +275,17 @@ def write_bag(root: Path, out: Path, max_frames: int, obstacle_z: float, revisio
                 put(c_inf[c], t + 0.009, info(c, t), "sensor_msgs/msg/CameraInfo")
                 put(c_img[c], t + 0.01, CImg(header=hdr(t, c), format="bgr8; jpeg compressed bgr8",
                                              data=np.frombuffer(data, dtype=np.uint8)), "sensor_msgs/msg/CompressedImage")
+            if i + 1 < n:                                          # the drawn-only poses between this frame and the next
+                for k in range(1, tf_sub):
+                    tk = t + DT * k / tf_sub
+                    xk, yk, yawk = (float(v) for v in smooth[i * tf_sub + k])
+                    put(c_tf, tk, TF(transforms=[TFS(header=hdr(tk, "map"), child_frame_id="base_link",
+                                                     transform=Tr(translation=V3(x=xk, y=yk, z=0.0), rotation=quat_yaw(yawk)))]),
+                        "tf2_msgs/msg/TFMessage")
     manifest = {"tool": "meteor_scene_to_bag.py", "scene_root": str(root), "scene": scene, "dataset_revision": revision,
                 "frames": n, "dt_s": DT, "t0": t0, "obstacle_z_m": obstacle_z, "counts": counts,
+                "tf_hz": round(tf_sub / DT), "tf_between_frames": "cubic Hermite spline (Catmull-Rom) through the frame poses, "
+                "for drawing only" if tf_sub > 1 else "none",
                 "lidar_points_per_frame_mean": round(pts_total / max(n, 1), 1),
                 "inputs_sha256": {"manifest.json": sha256(sd / "manifest.json"), "ego_motion.npz": sha256(sd / "ego_motion.npz")}}
     (out / "conversion_manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
@@ -266,7 +301,10 @@ def main() -> int:
     ap.add_argument("--max-frames", type=int, default=0)
     ap.add_argument("--obstacle-z", type=float, default=0.3)
     ap.add_argument("--dataset-revision", default="258f9b2f842ab970d8f1faadb20fd699bbd7c259")
+    ap.add_argument("--tf-hz", type=int, default=30, help="rate of map -> base_link, a multiple of 5 (5 = the frames only)")
     a = ap.parse_args()
+    if a.tf_hz < 5 or a.tf_hz % 5:
+        die("--tf-hz must be a multiple of 5")
     root, out = a.scene_root.resolve(), a.out.resolve()
     if root in out.parents or out == root:
         die("--out must not be inside the dataset")
@@ -276,11 +314,11 @@ def main() -> int:
     stage = out.with_name(out.name + ".partial")
     if stage.exists():
         shutil.rmtree(stage)
-    m = write_bag(root, stage, a.max_frames, a.obstacle_z, a.dataset_revision)
+    m = write_bag(root, stage, a.max_frames, a.obstacle_z, a.dataset_revision, a.tf_hz // 5)
     if out.exists():
         shutil.rmtree(out)
     stage.rename(out)
-    print(f"wrote {out}: {m['frames']} frames at {1 / DT:.0f} Hz, {json.dumps(m['counts'])}, "
+    print(f"wrote {out}: {m['frames']} frames at {1 / DT:.0f} Hz, /tf at {m['tf_hz']} Hz, {json.dumps(m['counts'])}, "
           f"lidar raster {m['lidar_points_per_frame_mean']} points/frame")
     return 0
 
