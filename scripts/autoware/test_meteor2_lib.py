@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_meteor2_lib.py - checks of meteor2_lib.py (METEOR2 inputs and outputs). No ROS, no chip, no network.
+"""test_meteor2_lib.py - checks of meteor2_lib.py (METEOR 2 inputs and outputs). No ROS, no chip, no network.
 
   python3 -B scripts/autoware/test_meteor2_lib.py        numpy only; the cv2 check is skipped without cv2, the demo
                                                           scene check without ~/data/tt-autoware/meteor-demo-scenes

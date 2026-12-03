@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""meteor2_lib.py - METEOR2 (AutowareFoundation/meteor2 v1.0, TIER IV) input and output logic, shared by the CPU
+"""meteor2_lib.py - METEOR 2 (AutowareFoundation/meteor2 v1.0, TIER IV) input and output logic, shared by the CPU
 reference (meteor2_ref.py) and, later, the Autoware demo node.
 
-METEOR2 comes in two forms of one network that differ only in the camera-to-BEV lift (model card, param.yaml):
+METEOR 2 comes in two forms of one network that differ only in the camera-to-BEV lift (model card, param.yaml):
   gather  19.4 M parameters; the camera calibration (K, T_cam_ego) is a run-time input, evaluated with GridSample.
   npu     370.3 M parameters, 351.5 M of them learned low-rank lift maps (constant MatMul); the geometry of TIER IV's
           8-camera rig is inside the weights, there is no calibration input (other rigs need re-training).

@@ -1,11 +1,12 @@
-# METEOR2: CPU reference and the way to the p150 demo
+# METEOR 2: CPU reference and the way to the p150 demo
 
 Status, 2026-12-03, Machine 1. **CPU reference only.** The p150 port (Hugging Face `changh95/METEOR-2-p150`, profiles
 `gather` and `npu`) and the Autoware demo node do not exist yet. Plan and decisions: PLAN.md, section "새 모델".
 
-METEOR2 (`AutowareFoundation/meteor2` v1.0, revision `0f10c8ee`, Apache-2.0, trained by TIER IV) is the successor of
-METEOR v157, the model of the current demo ([meteor.md](meteor.md)). Same eight-camera rig (TIER IV's Co-MLOps DRS),
-same kind of outputs plus a 6 s ego path, metric depth and 3D occupancy. Like v157 it has no Autoware node.
+METEOR 2 (`AutowareFoundation/meteor2` v1.0, revision `0f10c8ee`, Apache-2.0, trained by TIER IV) is the successor of
+METEOR 1 (v157, the model of the current demo, published as `changh95/meteor-p150`; [meteor.md](meteor.md)). Same
+eight-camera rig (TIER IV's Co-MLOps DRS), same kind of outputs plus a 6 s ego path, metric depth and 3D occupancy. Like
+METEOR 1 it has no Autoware node.
 
 ## 1. Two forms of one network
 
@@ -19,10 +20,10 @@ same kind of outputs plus a 6 s ego path, metric depth and 3D occupancy. Like v1
 
 The card's own numbers put the two forms within 0.01 of each other on every metric. The choice for the demo will
 therefore most likely come from the p150 (device time, real-time rate) and from the data: if the demo data becomes
-KITScenes (6 cameras of another rig), only the Gather form can run, and the KITScenes fine-tune of METEOR2 is not
+KITScenes (6 cameras of another rig), only the Gather form can run, and the KITScenes fine-tune of METEOR 2 is not
 released.
 
-Not available: METEOR2 Nano (weights "coming soon"; one 720x1280 camera, so a separate package when they come) and the
+Not available: METEOR 2 Nano (weights "coming soon"; one 720x1280 camera, so a separate package when they come) and the
 KITScenes fine-tune (research only, not released).
 
 ## 2. Inputs, as built here
@@ -56,7 +57,7 @@ against the release's `SHA256SUMS` at every run). Runs write to `$TTAW_HOME/logs
 Run of 2026-12-03 (`$TTAW_HOME/logs/meteor2_ref/20261203_{gather,npu}`, comparisons in
 `compare_gather_vs_npu_{none,recorded}.json` next to them): both TIER IV demo scenes on disk, `valday` (147 frames)
 and `arterial_day` (148 frames), 5 Hz, both route modes, onnxruntime 1.23.2 on the host CPU with 8 threads.
-Which demo scenes METEOR2 was trained on is not published (the card says the four scenes of its demo video are not in
+Which demo scenes METEOR 2 was trained on is not published (the card says the four scenes of its demo video are not in
 its training set, without naming them), so this is not a held-out score.
 
 Ego path against the recorded drive, frames with the full 4 s ego history (4.5 s into each scene and later):
@@ -97,8 +98,10 @@ p150 port of each form is to be checked against its own form here, not against t
 ## 4. What the demo node will ask of `METEOR-2-p150` (proposal)
 
 The p150 package is made in the porting repository, like `meteor-p150`, and published as `changh95/METEOR-2-p150`.
-The server container is named `tt-model-<name>-<profile>` after the `name` in the package manifest, not after the
-Hugging Face repository, so the demo script takes that name from the package once it exists.
+The Hugging Face repository and the package `name` are set apart: the publish step takes the repository id as an
+argument, and tt-model-manager accepts only a lowercase slug as `name` (for example `meteor-2-p150`). The server
+container is named `tt-model-<name>-<profile>` after that `name` (`tt-model-meteor-2-p150-gather` in the example), so
+the demo script takes it from the package once it exists.
 
 For the Autoware side, these points keep the p150 output comparable with this CPU reference:
 
@@ -119,7 +122,7 @@ For the Autoware side, these points keep the p150 output comparable with this CP
 
 1. Port both forms to the p150 (`changh95/METEOR-2-p150`).
 2. Split the current METEOR demo into shared parts (bag conversion, RViz config, ego mesh, recording) and model parts,
-   then add METEOR2 to the node (`--model meteor2 --form gather|npu`): inputs of section 2, 6 s path and occupancy
+   then add METEOR 2 to the node (`--model meteor2 --form gather|npu`): inputs of section 2, 6 s path and occupancy
    display.
-3. Comparison table on the same scenes for v157, gather and npu: device time, round trip, real-time rate, agreement
+3. Comparison table on the same scenes for METEOR 1, gather and npu: device time, round trip, real-time rate, agreement
    with this CPU reference, 3 s ADE against the recorded drive. Pick the demo form from it.

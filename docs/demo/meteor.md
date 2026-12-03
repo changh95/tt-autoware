@@ -1,6 +1,6 @@
 # Demo: METEOR on the Tenstorrent p150, inside Autoware
 
-METEOR (`AutowareFoundation/meteor` v157, trained by TIER IV) is a camera-only network: eight surround cameras in, 3D boxes with futures, 2D boxes, the traffic light, a bird's-eye lane map and an ego plan out. Autoware has no node for it. This demo is the integration: a ROS 2 node in the Autoware container sends every camera set of a replay to the `changh95/meteor-p150` server on the p150 and publishes the answer as Autoware messages, shown in RViz and recorded to mp4.
+METEOR 1 (`AutowareFoundation/meteor` v157, trained by TIER IV; successor: METEOR 2, [meteor2.md](meteor2.md)) is a camera-only network: eight surround cameras in, 3D boxes with futures, 2D boxes, the traffic light, a bird's-eye lane map and an ego plan out. Autoware has no node for it. This demo is the integration: a ROS 2 node in the Autoware container sends every camera set of a replay to the `changh95/meteor-p150` server on the p150 and publishes the answer as Autoware messages, shown in RViz and recorded to mp4.
 
 Status (2026-12-03): run end to end on Machine 1 (p150a, `fast` profile) on two datasets. The video in the GitHub release [`demo-videos`](https://github.com/changh95/tt-autoware/releases/tag/demo-videos) is `meteor_tt_p150_tier4_demo_scenes.mp4` (TIER IV scenes, METEOR's own domain; 30 fps since the 10:10 KST run, see the results).
 
