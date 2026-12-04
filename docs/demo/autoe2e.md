@@ -1,7 +1,8 @@
 # AutoE2E (Reactive v1.0, KITScenes checkpoint) on the p150
 
-Status (2026-12-05): porting. Recon and CPU reference done, the BEV encoder's port form matches upstream, the
-device feasibility bench is measured; the device modules are next. Bundle: `~/tt-autoware/auto_e2e-p150` (local
+Status (2026-12-05): **one full step runs on the p150** and agrees with upstream's fp32 golden (controls rel L2
+1.9 %, trajectory 2.1 cm off at 5 s; section 5). Untraced and stateless for now; next: the stateful traced runner,
+the KITScenes evaluation (3,110 samples) and speed. Bundle: `~/tt-autoware/auto_e2e-p150` (local
 git). Package name when published: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
 (owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
 
@@ -75,17 +76,48 @@ and 32 products at HiFi4). Ways forward, in order: a 4-level kernel (one program
 levels), the fidelity of the weight broadcast, skipping sample points outside the image, then the frame split over
 several chips (the 8 BEV frames are independent until T8; on QB2 the three VisionPilot networks fit on one chip).
 
-## 5. Plan
+## 5. Device port (bundle `tt/`, `host/`)
 
-1. Device BEV encoder frame (TSA, rebatched 4-level SCA, FFN, LayerNorms) from the BEVFormer port's kernels; check
-   against the port form per layer.
-2. ResNet-50 + FPN per view (512 and 1024 px), T8 fusion (DRAM-sliced 2048-channel 3 x 3 conv), front fusion,
-   navigation encoders + map fusion + GRU planner; per-module checks against the golden intermediates.
+Split: the device runs the image branch (ResNet-50 + FPN, BatchNorm folded, cameras as batch), the 8 BEV frames,
+the front fusion, T8 and the map fusion; the host runs the geometry (reference points, visibility, the rebatched
+rows of every frame), the navigation encoder (it depends only on the rasters, so it overlaps the device), the GRU
+planner (its 64-step lookup samples 8 points per step: the value projection after the sample is exact) and the
+rollout. The host parts are exact against upstream (navigation BEV and planner controls rel 1e-7 or 0).
+
+The deformable attention uses the BEVFormer-small port's `msda_k` kernel, vendored and extended: value maps shared
+by head blocks (the t1 self-attention's two queue entries over one 300 x 200 map), the level's 8 point columns
+inside a head's 32-column softmax (4-level cross-attention, one call per level), the merged sampling-projection
+layout, and per-camera row segments read at run time from a device table (the visible-cell counts per camera vary
+from frame to frame: front 29.5k-39.6k, rear 2.3k-9.4k, total ~88k; one 98,304-row capacity covers them).
+Device unit test against a numpy emulation: rel L2 1.7e-3 (bf16) in every form.
+
+Golden sample, everything on the device from the images (`tests/dev_step.py`):
+
+| stage | rel L2 vs upstream fp32 | PCC |
+| --- | --- | --- |
+| FPN levels (6 x 512 px / 1024 px front) | 2.4-3.1 % | >= 0.9995 |
+| one BEV frame from the golden FPN | 0.46 % | 0.99999 |
+| 7 history BEVs / current BEV (from device FPN) | 1.2-1.7 % / 1.5 % | >= 0.99985 |
+| T8 image BEV / fused BEV | 2.5 % / 2.9 % | 0.9997 / 0.9996 |
+| **controls (acceleration, curvature)** | **1.9 %** (max abs 0.003) | **0.99992** |
+
+Trajectory (upstream rollout) vs the fp32 golden's: 1 mm at 1 s, 7.8 mm at 3 s, 2.1 cm at 5 s. ADE against the
+logged trajectory 0.080 / 0.561 / 1.642 m (golden 0.080 / 0.563 / 1.646 m).
+
+Times, untraced, every frame from its images: images (8 x 6 views + front) 1.19 s, 8 BEV frames 2.65 s, front +
+T8 + map fusion 0.21 s, host planner 17 ms. One BEV frame profiled: 335 ms, of which the cross-attention kernel
+169 ms and its glue (projections, position build, softmax, value maps, camera scatter) ~94 ms; the stateful form
+runs the image branch on the current frame only (~0.15 s).
+
+## 6. Plan
+
+1. (done) Device BEV encoder frame, image branch, T8, front and map fusion; host navigation and planner.
+2. (done) One full step against the golden.
 3. The step as traces: FPN ring of the last 7 frames on the device, host geometry per step; KITScenes evaluation on
    the 3,110 samples (controls and trajectories against the fp32 / bf16 references and the logged trajectories).
 4. Speed work (section 4), then the server (stateful streams), packaging and the Hugging Face package.
 
-## 6. Open
+## 7. Open
 
 - Licence: the checkpoint is CC BY-NC-SA 4.0 (non-commercial); the package will point at the upstream repository at
   the pinned commit, not redistribute it. Booth use needs a legal check (PLAN.md).
