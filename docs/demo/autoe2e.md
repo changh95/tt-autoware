@@ -109,6 +109,31 @@ T8 + map fusion 0.21 s, host planner 17 ms. One BEV frame profiled: 335 ms, of w
 169 ms and its glue (projections, position build, softmax, value maps, camera scatter) ~94 ms; the stateful form
 runs the image branch on the current frame only (~0.15 s).
 
+### 5.1 Stateful traced runner (`tt/runner.py`)
+
+The FPN pyramids of the last 7 frames stay on the device as trace state (a ring, slot 0 the oldest); one `step`
+replay runs the image branch on the current 6 views and the 1024 px front, the 8 BEV frames, the front fusion, T8
+and the map fusion, and shifts the ring; `push` (image branch only) primes a stream from its 7 history frames. The
+host uploads the backbone inputs (bf16), the geometry of the 8 frames and the front, and the navigation BEV. On the
+golden sample the primed stateful step gives the same controls as the stateless run (rel L2 1.88 % to upstream fp32),
+as upstream's own cache path does.
+
+### 5.2 Speed work so far (one BEV frame, profiled, golden sample)
+
+| change | frame | note |
+| --- | --- | --- |
+| first device frame | 321 ms | cross-attention kernel 169 ms, glue ~94 ms |
+| pixel-pair value maps (BEVFormer port's `pairmap2` kernels) | 231 ms | the kernel was bound by its 32-byte value reads (probe: 7.1 ms with reads, 2.1 ms without); a 128-byte read now brings two corners: 6.8 -> 3.4 ms per level call, same values bit for bit |
+| t1 self-attention with the kernel's own softmax (compact logits) | 221 ms | removes an 8x padded logit projection, a head split and a softmax |
+| tried: anchors added in the kernel (fp32 offsets + table, `LOCF`) | 249 ms | correct, but the per-point float -> int work on the reader RISC-Vs costs more than the device add it saves; kept as an option, unused |
+| tried: the 32-column softmax inside each of the 4 level calls | slower | repeats the softmax 4x per item; unused |
+| tried: 4 corner steps per DEST acquire in the compute kernel | same | the compute side is not the bound |
+
+The cross-attention kernel is now bound by the per-point scalar work of its reader RISC-Vs (positions decoded per
+point and row), the rest of a frame by memory-bound glue (projections over 98,304 rebatched rows, the camera
+scatter, the value maps). Full step (stateful, traced): ~2.2 s device + host geometry / navigation (0.7 s, to be
+overlapped with the device).
+
 ## 6. Plan
 
 1. (done) Device BEV encoder frame, image branch, T8, front and map fusion; host navigation and planner.
