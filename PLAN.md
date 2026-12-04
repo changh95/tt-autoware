@@ -377,13 +377,16 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
   - 진행(2026-12-04): VisionPilot 3개가 p150에서 돈다.
     - 방식: VisionPilot이 쓰는 공식 ONNX를 그대로 읽어 장치 그래프로 옮긴다.
     - 코드: 포팅 번들 `~/tt-autoware/visionpilot-p150`(로컬 git). Python API와 HTTP 서버가 있고, 스모크 테스트를 셋 다 통과했다.
-    - KITScenes 3개 장면 1,130프레임에서 fp32 CPU 대비 일치도:
-      - AutoSteer: 경로 오차 중앙값 0.14~0.33 px
-      - AutoSpeed: 재현율·정밀도 99.7% 이상
-      - AutoDrive: 거리 오차 중앙값 0.04~0.10 m, 앞차 판정 99.7% 이상 일치
-    - 속도(1920×1080 프레임 1회 호출): AutoSteer 5.2 ms, AutoSpeed 10.8 ms, AutoDrive 8.0 ms(스트림 4.5 ms).
+    - KITScenes 12개 장면 4,210프레임에서 fp32 CPU 대비 일치도:
+      - AutoSteer: 경로 오차 중앙값 0.24 px, p99 4.0 px
+      - AutoSpeed: 재현율 99.68%, 정밀도 99.63%
+      - AutoDrive: 거리 오차 중앙값 0.11 m, 앞차 판정 99.90% 일치
+    - 속도(KITScenes 프레임 1회 호출): AutoSteer 5.2 ms, AutoSpeed 10.6 ms, AutoDrive 7.9 ms(스트림 4.5 ms).
+    - 패키지: tt-model 패키지 3개를 빌드했고, 패키지 이미지로 띄워 스모크 테스트를 셋 다 통과했다.
     - 자세한 내용: `docs/demo/visionpilot.md`.
-    - 남은 것: 나머지 9개 장면, HF 패키지(빌드 중), AutoE2E.
+    - 남은 것:
+      - HF 업로드(사용자 결정 대기: AutoSteer·AutoDrive 가중치를 각 패키지 저장소 `weights/`에 둘지, 공개 범위)
+      - AutoE2E
 - [ ] 데모: Autoware RViz 화면 두 개를 좌우로 띄워 같은 입력에서 VisionPilot과 AutoE2E를 비교한다.
 - [ ] 나중에 VisionPilot과 AutoE2E의 업스트림에 PR을 낸다. 그래서 TT 지원 코드는 각 저장소의 포크 브랜치에서 그 저장소의 규칙(코딩 규칙, 린트, 테스트)에 맞춰 쓴다. 이 저장소의 `overlay/patches/`에는 넣지 않는다.
 - 정할 것:

@@ -1,8 +1,9 @@
 # VisionPilot (AutoSteer, AutoSpeed, AutoDrive) on the p150
 
 Status (2026-12-04): the three networks run on one Blackhole p150 from the published ONNX files, through a Python API
-and the HTTP server of the Autoware collection; all three pass their smoke tests and agree with the fp32 CPU run on
-KITScenes frames. Not yet packaged on Hugging Face (open decisions in section 7). The port lives in its own bundle
+and the HTTP server of the Autoware collection; all three agree with the fp32 CPU run on 12 KITScenes scenes (4,210
+frames), and the three tt-model packages are built and pass their smoke tests when served from the packaged images.
+Not yet on Hugging Face (open decisions in section 7). The port lives in its own bundle
 repository (`~/tt-autoware/visionpilot-p150`, local git); this repository holds the KITScenes side
 (`scripts/autoware/kitscenes_lib.py`) and this report. PLAN.md "새 모델" has the decisions.
 
@@ -71,28 +72,43 @@ JPEG q95 frames with the ego speed and pose. AutoSteer / AutoSpeed then get Visi
 ### 4.1 Agreement with the fp32 network on KITScenes
 
 The three networks on the p150 against onnxruntime (fp32, CPU) on the published files, frame by frame, same network
-images (OpenCV 4.11 on both sides); AutoDrive on consecutive pairs (t-1, t). Scenes so far:
+images (OpenCV 4.11 on both sides); AutoDrive on consecutive pairs (t-1, t). All 12 scenes, 4,210 frames (session
+`w15_kits12`, 2026-12-04):
 
-| scene (city, road) | frames | AutoSteer `xp` diff median / p99 / max (px of 1024) | AutoSpeed recall / precision (same class, IoU >= 0.5) | AutoDrive distance diff median / p99 | curvature diff p99 (1/m) | CIPO presence equal |
-| --- | --- | --- | --- | --- | --- | --- |
-| `ba826f49` (Frankfurt, arterial) | 370 | 0.14 / 2.9 / 8.3 | 99.73 % / 99.80 % | 0.06 / 0.93 m | 8.2e-5 | 100 % |
-| `9ffae20c` (Karlsruhe, arterial) | 400 | 0.25 / 4.5 / 13.5 | 99.67 % / 99.67 % | 0.10 / 0.70 m | 2.4e-3 | 99.75 % |
-| `d7b1c9c6` (Frankfurt, arterial) | 360 | 0.33 / 5.0 / 18.0 | 99.77 % / 99.73 % | 0.04 / 0.54 m | 1.5e-4 | 99.72 % |
+| | AutoSteer `xp` diff (px of 1024) | AutoSpeed recall / precision (same class, IoU >= 0.5) | AutoDrive distance diff | curvature diff p99 | CIPO presence equal |
+| --- | --- | --- | --- | --- | --- |
+| all 12 scenes | median 0.24, p99 4.0, max 22.4 | 99.68 % (40,235 of 40,364) / 99.63 % (of 40,386) | median 0.11 m, p99 0.73 m | 1.8e-3 1/m | 99.90 % of 4,198 pairs |
 
-- AutoSpeed: of the 26 unmatched detections of `ba826f49`, 22 have a raw class probability within 0.02 of the
-  effective threshold 0.405 (bf16 noise moves them across it).
-- AutoDrive curvature: `9ffae20c` has tight turns (|curvature| up to 0.11 1/m, radius 9-50 m); the largest
-  differences are 5-10 % of the curvature in those frames (0.47 deg of front-wheel angle at most), while the fp32
-  network itself jumps from -0.046 to +0.062 between frames there.
-- Stream form vs two-frame form on the device: equal bit for bit on 1,126 of 1,127 pairs; one pair of `d7b1c9c6`
-  differs by 0.006 (cause not found).
+| scene (city, road) | frames | `xp` median / p99 / max | recall / precision | distance median / p99 | curvature p99 (1/m) | presence equal | stream vs pair, max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `04a39028` (Frankfurt, arterial) | 280 | 0.12 / 3.1 / 9.5 | 99.90 % / 99.80 % | 0.12 / 0.61 m | 5.1e-05 | 100.00 % | 0.00228 |
+| `3a616875` (Karlsruhe, local) | 500 | 0.43 / 5.0 / 16.3 | 99.56 % / 99.33 % | 0.16 / 0.78 m | 1.8e-03 | 100.00 % | 0.0227 |
+| `6f47eb66` (Karlsruhe, local) | 600 | 0.24 / 3.9 / 15.0 | 99.70 % / 99.68 % | 0.08 / 0.66 m | 2.6e-03 | 100.00 % | 0 |
+| `9ffae20c` (Karlsruhe, arterial) | 400 | 0.25 / 4.5 / 13.5 | 99.67 % / 99.67 % | 0.09 / 0.70 m | 2.4e-03 | 99.75 % | 0.0173 |
+| `ba2f9a7d` (Frankfurt, local) | 270 | 0.22 / 3.6 / 22.4 | 99.60 % / 99.38 % | 0.13 / 0.97 m | 1.4e-03 | 100.00 % | 0 |
+| `ba826f49` (Frankfurt, arterial) | 370 | 0.14 / 2.9 / 8.3 | 99.73 % / 99.80 % | 0.06 / 0.93 m | 8.2e-05 | 100.00 % | 0 |
+| `c78f7cc6` (Karlsruhe, arterial) | 220 | 0.13 / 2.3 / 10.8 | 99.79 % / 99.59 % | 0.17 / 0.69 m | 5.5e-05 | 100.00 % | 0 |
+| `ced33ece` (Frankfurt, local) | 300 | 0.21 / 3.5 / 14.5 | 99.39 % / 99.63 % | 0.15 / 0.56 m | 2.1e-04 | 100.00 % | 0.000526 |
+| `d7b1c9c6` (Frankfurt, arterial) | 360 | 0.33 / 5.0 / 18.0 | 99.77 % / 99.73 % | 0.04 / 0.54 m | 1.5e-04 | 99.72 % | 0 |
+| `d96782f8` (Frankfurt, local) | 430 | 0.34 / 4.1 / 11.6 | 99.61 % / 99.19 % | 0.13 / 0.76 m | 2.4e-03 | 99.77 % | 0.00931 |
+| `eca7bf3a` (Frankfurt, arterial) | 280 | 0.21 / 3.7 / 9.1 | 99.77 % / 99.68 % | 0.13 / 0.64 m | 1.1e-03 | 100.00 % | 0 |
+| `fd274f08` (Frankfurt, local) | 200 | 0.22 / 3.8 / 9.0 | 99.55 % / 99.25 % | 0.25 / 0.62 m | 1.1e-04 | 99.50 % | 0 |
+
+- AutoSpeed: 80 % of the unmatched detections (of the 280 listed, at most 40 per scene) have a raw class
+  probability within 0.02 of VisionPilot's effective threshold 0.405: bf16 noise moves them across it.
+- AutoDrive curvature: the Karlsruhe scenes have tight turns (|curvature| up to 0.11 1/m, radius 9-50 m); there the
+  largest differences are 5-10 % of the curvature (0.47 deg of front-wheel angle at most in `9ffae20c`), while the
+  fp32 network itself jumps from -0.046 to +0.062 between frames.
+- Stream form vs two-frame form on the device: equal in most pairs; 5 of 12 scenes have a few pairs that differ
+  (largest 0.023 in a logit). `9ffae20c` gave 0 in an earlier session (`w10_kits`) and 0.017 here, so this is
+  run-to-run variation on the device, not a property of the stream form (cause not investigated).
 
 ### 4.2 Speed (one p150a, batch 1, warm)
 
 | | AutoSteer | AutoSpeed | AutoDrive pair | AutoDrive stream |
 | --- | --- | --- | --- | --- |
 | traced graph (replay) | 2.5 ms | 3.5 ms | 4.2 ms | not timed alone |
-| call on a 1920x1080 frame (pre-processing, upload, device, readback, host tail), median | 5.2 ms | 10.8 ms | 8.0 ms | 4.5 ms |
+| network call on a KITScenes frame (upload, device, readback, host tail), median over 12 scenes | 5.2 ms | 10.6 ms | 7.9 ms | 4.5 ms |
 
 The three networks on one chip take about 20 ms per frame (with the stream form), far inside VisionPilot's 10 Hz.
 
@@ -127,9 +143,12 @@ bin/chip_session.sh <name> '!bin/devserve_smoke.sh autosteer autospeed autodrive
 
 ## 7. Open
 
-- Packaging: the three tt-model manifests are generated (`packaging/gen.py`) and validate; `auto_speed-p150` is being
-  built. AutoSteer's and AutoDrive's weights need a Hugging Face home (tt-model only points at HF repositories):
-  proposed, the unmodified files in `weights/` of their own package repositories, pinned by commit.
-- The remaining 9 KITScenes scenes (downloading), then the cards' numbers.
+- Packaging: the three tt-model manifests are generated (`packaging/gen.py`, cards with the numbers above) and the
+  three images are built (`auto_speed-p150:b7c2b2eeb7c4`, `auto_steer-p150:e682f9ef6673`,
+  `auto_drive-p150:07797cbf91b2`); served as `tt-model serve` starts them (`bin/built_smoke.sh`), all pass the smoke
+  test (AutoSpeed with its weights downloaded from `AutowareFoundation/auto_speed` at the pinned commit; first start
+  40-56 s of kernel compilation). AutoSteer's and AutoDrive's weights need a Hugging Face home (tt-model only points
+  at HF repositories): proposed, the unmodified files in `weights/` of their own package repositories with
+  `weights/SOURCE.md`, pinned by commit; then their manifests get that commit and the images are rebuilt.
 - Autoware RViz demo with AutoE2E side by side (QB2): not started. On QB2 the four chips fit VisionPilot (3) and
   AutoE2E (1), which needs `ttserve.sh` to allow more than one server (Phase 5 D1).
