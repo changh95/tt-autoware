@@ -367,6 +367,13 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
 **QB2: VisionPilot 대 AutoE2E (나중)**
 
 - [ ] VisionPilot의 모델 3개(AutoSteer, AutoDrive, AutoSpeed)와 AutoE2E(Reactive 모델)를 각각 포팅해 HF에 올린다.
+  - 패키지 이름(사용자 결정, 2026-12-04): Autoware Foundation이 쓰는 이름에 `-p150`만 붙인다.
+    - `changh95/auto_steer-p150`
+    - `changh95/auto_speed-p150`
+    - `changh95/auto_drive-p150`
+    - `changh95/auto_e2e-p150`
+
+    HF의 `AutowareFoundation/auto_speed`와 `AutowareFoundation/auto_e2e`를 따랐다. `auto_steer`와 `auto_drive`는 Autoware Foundation HF에 없어서 GitHub 저장소 이름(`autowarefoundation/auto_steer`, `auto_drive`)을 따랐다. 패키지 매니페스트의 `name`도 같은 이름이다(tt-model 규칙 `[a-z0-9][a-z0-9._-]*`에 맞는다).
 - [ ] 데모: Autoware RViz 화면 두 개를 좌우로 띄워 같은 입력에서 VisionPilot과 AutoE2E를 비교한다.
 - [ ] 나중에 VisionPilot과 AutoE2E의 업스트림에 PR을 낸다. 그래서 TT 지원 코드는 각 저장소의 포크 브랜치에서 그 저장소의 규칙(코딩 규칙, 린트, 테스트)에 맞춰 쓴다. 이 저장소의 `overlay/patches/`에는 넣지 않는다.
 - 정할 것:
