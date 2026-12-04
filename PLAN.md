@@ -354,6 +354,15 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
 - [x] 비교: METEOR 1(v157), gather, npu를 같은 장면에서 돌려 표 하나로 만든다. 항목은 장치 시간, 왕복 시간, 실시간 처리율, CPU 기준과의 일치도, 기록된 주행 경로 대비 3초 경로 오차(ADE)다. 이 표를 보고 데모에 쓸 형태를 고른다. 2026-12-04 완료(`docs/demo/meteor2.md` 6절). **데모 형태는 Gather.** 장치 시간 88 ms(NPU 115 ms, METEOR 1 122 ms), 데모에서 295프레임 중 293프레임 처리(NPU 262), 3초 ADE 0.410 m(NPU 0.434 m), 다른 카메라 구성(KITScenes 등)도 받는다.
 - [x] HF 업로드: 2026-12-04 `changh95/METEOR-2-p150`으로 공개(리비전 `a540985`). 모델 카드에 Gather 데모 영상을 넣었다(`media/`, 출처와 라이선스는 `media/ATTRIBUTION.md`. 장면 데이터는 CC BY 4.0, 연구·시연 용도). 다른 패키지처럼 `build_info.json`도 올렸다. `install_tt_tooling.sh`로 받아 검증까지 통과했다(이 머신의 classic 이미지 저장소로 빌드한 패키지도 검증하도록 `oci_config` 검사를 고쳤다). `ttserve.sh`로 두 형태를 띄워 스모크 테스트를 통과했고, Gather로 데모를 돌려 295프레임을 모두 처리했다(녹화 없이). 같은 영상을 GitHub 릴리스 `demo-videos`에도 올렸다. 결과는 `docs/demo/meteor2.md` 4절.
 - 데이터: 지금은 TIER IV 데모 장면(5 Hz, 768×432)을 1152×648로 키워서 넣는다. 나중 데이터는 TIER IV의 10 FPS 데이터나 KITScenes가 될 수 있다(사용자가 TIER IV에 확인한다). KITScenes가 되면 NPU 형태는 쓸 수 없다(카메라 배치가 다르다).
+  - 제안(2026-12-04, 사용자 미결): METEOR 2는 TIER IV 데이터(지금 데모 장면, 나중에 10 FPS 데이터)를 유지한다. 이유:
+    - v1.0이 TIER IV 자체 주행 데이터로 학습한 Apache-2.0 가중치다.
+    - 두 형태가 모두 돈다.
+    - KITScenes에서 v1.0을 쓰면 카메라 구성과 나라가 모두 다르다.
+
+    TIER IV가 KITScenes 미세조정판(연구용, 비공개)을 준다면 METEOR 2도 KITScenes로 맞춰 세 모델을 같은 장면에서 비교할 수 있다. 두 README가 같은 KITScenes val 202개 키프레임의 경로 오차를 보고한다. 요청할 때 함께 물을 것:
+    - 레시피(full은 v1.0에 없는 HD 맵·경로 입력을 쓴다)
+    - Gather ONNX로 줄 수 있는지
+    - 부스·영상 사용과 포팅본 공개 가능 여부
 
 **QB2: VisionPilot 대 AutoE2E (나중)**
 
@@ -363,7 +372,21 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
 - 정할 것:
   - VisionPilot 결과 표시: VisionPilot의 ROS 2 인터페이스는 카메라와 속도를 받아 조향·가속 명령만 낸다. RViz에 경로와 앞차를 띄우려면 결과 토픽을 더해야 한다(업스트림 PR 후보). ROS 2 배포판도 다르다. VisionPilot 문서의 예시는 Jazzy이고 이 저장소는 Humble이다.
   - 칩 배치: 칩 하나에 서버 하나만 돈다. VisionPilot 3개를 서버 하나(칩 1개)로 묶을지 칩 3개를 쓸지 정한다. Phase 7 배치표(4칸)와의 관계도 정한다.
-  - 데이터: VisionPilot은 화각 52~55°, 1~2 MP 앞 카메라를 원한다. 데모 장면의 앞 카메라는 30°와 98°이고 768×432다. AutoE2E는 0.5초 간격 과거 프레임 7장과 지도 래스터를 쓴다(5 Hz에서 0.5초는 2.5프레임이라 맞지 않는다). 데이터 요청 항목: 10 Hz, 앞 카메라 원본 해상도, Lanelet2 지도, 차량 속도·조향, 보정값.
+  - (결정함, 2026-12-04) 데이터: VisionPilot과 AutoE2E는 같은 데이터셋 **KITScenes Multimodal**(KIT-MRT, v2.0.0, https://huggingface.co/datasets/KIT-MRT/KITScenes-Multimodal)을 쓴다. 이유:
+    - AutoE2E에 공식 KITScenes 가중치(`AutowareFoundation/auto_e2e`의 `kitscenes-epoch-5`, train 분할로만 학습)가 있다.
+    - 서라운드 카메라 6대(링 카메라, 3200×2200, 수평 화각 약 87°)가 있다.
+    - 10 Hz라 0.5초가 5프레임으로 맞는다.
+    - Lanelet2 HD 맵이 있다(Autoware 폐루프로 검증됨). 그래서 Autoware RViz에 그대로 띄울 수 있다.
+    - VisionPilot이 원하는 52~55°는 앞 링 카메라 가운데를 잘라 약 1680×840(1.4 MP)으로 맞춘다.
+
+    조건:
+    - 라이선스: CC BY-NC 4.0과 추가 조건(영상 같은 매체에 쓰면 kitscenes.com 링크). 부스 사용은 AutoE2E 체크포인트와 함께 법무 확인이 필요하다.
+    - 접근: gated. 사용자가 HF에서 약관에 동의해야 받을 수 있다.
+    - 3D 박스 라벨이 아직 없어서 비교는 기록된 주행 경로 대비 경로 오차(ADE)로 한다.
+    - 데모 장면은 val 분할(288개)에서 고른다(학습에 없던 장면).
+    - 전체 12.1 TB라 일부만 받는다. 메타데이터·지도·포즈는 장면당 약 20 MB, 링 카메라만 받을 수 있다(`--components ring-cameras`). 이 머신의 빈 공간은 약 166 GB다.
+
+    (예전 메모: 지금 TIER IV 데모 장면의 앞 카메라는 30°와 98°, 768×432이고 5 Hz라서 VisionPilot과 AutoE2E에 맞지 않는다.)
   - 라이선스: AutoE2E 체크포인트는 CC BY-NC-SA 4.0이다. 포팅한 가중치도 같은 라이선스로 올려야 하고, 부스에서 쓰려면 법무 확인이 필요하다. KITScenes는 CC BY-NC다.
   - AutoE2E는 과거 프레임을 쓰므로 서버가 스트림별 상태를 가진다(BEVFormer의 이전 BEV와 같은 구조).
 
