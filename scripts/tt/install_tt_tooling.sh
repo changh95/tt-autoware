@@ -19,7 +19,8 @@
 #   scripts/tt/install_tt_tooling.sh [options]
 #     --models "a/b c/d"   container packages to pull (default: changh95/diffusion-planner-p150
 #                          changh95/centerpoint-p150; also available: changh95/bevformer-p150,
-#                          changh95/meteor-p150, changh95/METEOR-2-p150)
+#                          changh95/meteor-p150, changh95/METEOR-2-p150, changh95/auto_steer-p150,
+#                          changh95/auto_speed-p150, changh95/auto_drive-p150)
 #     --skip-cli           do not install the `tt` CLI venv
 #     --skip-pull          install tooling only, do not pull images
 #     --force-pull         re-pull even if the image is already loaded and matches the manifest

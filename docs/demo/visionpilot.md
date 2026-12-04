@@ -3,7 +3,8 @@
 Status (2026-12-04): the three networks run on one Blackhole p150 from the published ONNX files, through a Python API
 and the HTTP server of the Autoware collection; all three agree with the fp32 CPU run on 12 KITScenes scenes (4,210
 frames), and the three tt-model packages are built and pass their smoke tests when served from the packaged images.
-Not yet on Hugging Face (open decisions in section 7). The port lives in its own bundle
+Published 2026-12-05 (public, HF collection `autoware`): `changh95/auto_steer-p150`, `changh95/auto_speed-p150`,
+`changh95/auto_drive-p150` (section 4.4). The port lives in its own bundle
 repository (`~/tt-autoware/visionpilot-p150`, local git); this repository holds the KITScenes side
 (`scripts/autoware/kitscenes_lib.py`) and this report. PLAN.md "새 모델" has the decisions.
 
@@ -119,6 +120,27 @@ pass `server/smoke_test.py` (health, ETH dispatch and the 12x10 grid in `/info`,
 its stored fp32 reference, AutoDrive also in the stream form, 400 on a bad request). The sample is a procedurally drawn
 road scene (no third-party data) with two cars that AutoSpeed detects.
 
+### 4.4 Published packages (2026-12-05)
+
+Owner decisions (2026-12-05): AutoSteer's and AutoDrive's unmodified ONNX files go to `weights/` of their own package
+repositories (with `weights/SOURCE.md`: source commit, sha256, the Apache-2.0 wording of the VisionPilot README),
+and the packages are public.
+
+| package (HF revision) | weights (pinned commit) | image |
+| --- | --- | --- |
+| `changh95/auto_steer-p150@7d7fddc` | `changh95/auto_steer-p150@c6f1e13` `weights/autosteer_fp32.onnx` | `tt-model/auto_steer-p150:fa75306679b0` |
+| `changh95/auto_speed-p150@7fedee6` | `AutowareFoundation/auto_speed@cee87c3` `models/autospeed_2_fp32.onnx` | `tt-model/auto_speed-p150:070274e20fb0` |
+| `changh95/auto_drive-p150@c147de1` | `changh95/auto_drive-p150@541c0fd` `weights/autodrive_fp32.onnx` | `tt-model/auto_drive-p150:c57de22eb1ae` |
+
+The three images share the code (`code_sha256` `42b4eae881fe`) and differ in the serve environment (`VP_NETWORK`).
+Before the push each image was served as `tt-model serve` starts it, with no local weights (`bin/built_smoke.sh`): the
+server downloaded its pinned weights from Hugging Face and all three passed the smoke test (chip window
+`w16_built_pinned`, first start 42-63 s of kernel compilation). Release steps (bundle): `packaging/gen.py`,
+`tt-model package --container packaging/<pkg>.yaml`, `packaging/finish_stage.py <stage>` (writes `build_info.json`;
+drops the self-referencing `base_model` that tt-model writes when the weights repo is the package repo),
+`tt-model push <stage> --public`. After the push, `scripts/tt/install_tt_tooling.sh --skip-cli --models "changh95/auto_steer-p150 changh95/auto_drive-p150 changh95/auto_speed-p150"` (pinned to the three revisions above) pulled
+the three packages and verified them: tag, recorded image id, `build_info.json` and OCI config all match (2026-12-05).
+
 ## 5. Upstream notes (for the later PRs)
 
 - VisionPilot's AutoSpeed decode applies a sigmoid to the class outputs (`auto_speed.cpp post_process`, also the
@@ -143,12 +165,5 @@ bin/chip_session.sh <name> '!bin/devserve_smoke.sh autosteer autospeed autodrive
 
 ## 7. Open
 
-- Packaging: the three tt-model manifests are generated (`packaging/gen.py`, cards with the numbers above) and the
-  three images are built (`auto_speed-p150:b7c2b2eeb7c4`, `auto_steer-p150:e682f9ef6673`,
-  `auto_drive-p150:07797cbf91b2`); served as `tt-model serve` starts them (`bin/built_smoke.sh`), all pass the smoke
-  test (AutoSpeed with its weights downloaded from `AutowareFoundation/auto_speed` at the pinned commit; first start
-  40-56 s of kernel compilation). AutoSteer's and AutoDrive's weights need a Hugging Face home (tt-model only points
-  at HF repositories): proposed, the unmodified files in `weights/` of their own package repositories with
-  `weights/SOURCE.md`, pinned by commit; then their manifests get that commit and the images are rebuilt.
 - Autoware RViz demo with AutoE2E side by side (QB2): not started. On QB2 the four chips fit VisionPilot (3) and
   AutoE2E (1), which needs `ttserve.sh` to allow more than one server (Phase 5 D1).

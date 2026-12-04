@@ -384,9 +384,15 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
     - 속도(KITScenes 프레임 1회 호출): AutoSteer 5.2 ms, AutoSpeed 10.6 ms, AutoDrive 7.9 ms(스트림 4.5 ms).
     - 패키지: tt-model 패키지 3개를 빌드했고, 패키지 이미지로 띄워 스모크 테스트를 셋 다 통과했다.
     - 자세한 내용: `docs/demo/visionpilot.md`.
-    - 남은 것:
-      - HF 업로드(사용자 결정 대기: AutoSteer·AutoDrive 가중치를 각 패키지 저장소 `weights/`에 둘지, 공개 범위)
-      - AutoE2E
+  - [x] HF 업로드(2026-12-05, 공개): 사용자 결정(2026-12-05): AutoSteer·AutoDrive 원본 가중치는 각 패키지 저장소 `weights/`에 둔다, 공개로 올린다.
+    - 리비전:
+      - `changh95/auto_steer-p150@7d7fddc` (가중치 커밋 `c6f1e13`)
+      - `changh95/auto_drive-p150@c147de1` (가중치 커밋 `541c0fd`)
+      - `changh95/auto_speed-p150@7fedee6` (가중치는 `AutowareFoundation/auto_speed@cee87c3`)
+    - 올리기 전에 세 이미지 모두 HF의 고정 커밋에서 가중치를 직접 받아 스모크 테스트를 통과했다.
+    - `build_info.json`을 함께 올렸고, HF 컬렉션 `autoware`에 넣었다.
+    - `install_tt_tooling.sh`로 세 패키지를 받아 검증을 통과했다(태그, 이미지 ID, `build_info.json`, OCI 설정).
+  - 남은 것: AutoE2E
 - [ ] 데모: Autoware RViz 화면 두 개를 좌우로 띄워 같은 입력에서 VisionPilot과 AutoE2E를 비교한다.
 - [ ] 나중에 VisionPilot과 AutoE2E의 업스트림에 PR을 낸다. 그래서 TT 지원 코드는 각 저장소의 포크 브랜치에서 그 저장소의 규칙(코딩 규칙, 린트, 테스트)에 맞춰 쓴다. 이 저장소의 `overlay/patches/`에는 넣지 않는다.
 - 정할 것:
