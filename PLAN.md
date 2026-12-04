@@ -392,7 +392,12 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
     - 올리기 전에 세 이미지 모두 HF의 고정 커밋에서 가중치를 직접 받아 스모크 테스트를 통과했다.
     - `build_info.json`을 함께 올렸고, HF 컬렉션 `autoware`에 넣었다.
     - `install_tt_tooling.sh`로 세 패키지를 받아 검증을 통과했다(태그, 이미지 ID, `build_info.json`, OCI 설정).
-  - 남은 것: AutoE2E
+  - AutoE2E 진행(2026-12-05): 자세한 내용은 `docs/demo/autoe2e.md`, 번들은 `~/tt-autoware/auto_e2e-p150`(로컬 git).
+    - 분석과 CPU 기준값을 끝냈다(`~/ttaw-phase0/logs/autoe2e_port/recon.md`). 한 스텝에 16.7 TFLOP이고, 과거 7개 프레임의 BEV는 매 스텝 다시 계산해야 한다(현재 차량 좌표계로 다시 만들기 때문이다).
+    - BEV 인코더를 칩 계산 순서대로 다시 짠 기준 구현(port form)이 upstream과 일치한다(한 프레임 상대 L2 오차 2.1e-6).
+    - 평가 데이터: VisionPilot과 같은 KITScenes 12개 장면의 AutoE2E 전처리 val 파티션(3,110개 샘플).
+    - 칩 한 개 속도 추정(벤치마크): 지금 커널로는 한 스텝에 약 2초(0.5 Hz)다. upstream 설계 주기는 2 Hz(500 ms)다. 70%가 SCA 샘플링이다. 커널 최적화(4레벨 통합 등)와 QB2에서 칩 여러 개로 프레임을 나누는 방법을 검토한다.
+    - 다음: 칩 BEV 인코더 → 백본/T8/헤드 → 스텝 전체와 KITScenes 평가 → 속도 → 서버와 패키지.
 - [ ] 데모: Autoware RViz 화면 두 개를 좌우로 띄워 같은 입력에서 VisionPilot과 AutoE2E를 비교한다.
 - [ ] 나중에 VisionPilot과 AutoE2E의 업스트림에 PR을 낸다. 그래서 TT 지원 코드는 각 저장소의 포크 브랜치에서 그 저장소의 규칙(코딩 규칙, 린트, 테스트)에 맞춰 쓴다. 이 저장소의 `overlay/patches/`에는 넣지 않는다.
 - 정할 것:
