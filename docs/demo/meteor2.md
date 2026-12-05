@@ -1,6 +1,7 @@
 # METEOR 2: CPU reference, p150 port and Autoware demo
 
-Status, 2026-12-04, Machine 1. Both forms of METEOR 2 run on the p150 and in the Autoware demo
+Status, 2026-12-06, Machine 1 (republished with host optimizations: section 5.1). Both forms of METEOR 2 run on the
+p150 and in the Autoware demo
 (`run_meteor_demo.sh --model meteor2 --form gather|npu`); **the demo form is Gather** (section 6). The package is
 public on Hugging Face as [`changh95/METEOR-2-p150`](https://huggingface.co/changh95/METEOR-2-p150), with the Gather
 demo video on its card, and is served with `ttserve.sh` like the other packages (section 5). Plan and decisions:
@@ -216,6 +217,35 @@ The two forms see the same scenes alike (counts above; light red on `arterial_da
 work of 2026-12-04 (camera upscale on the uint8 image, `METEOR2_RESIZE`), the Gather server spent 42 ms upscaling
 and the run processed 130 of 147 / 129 of 148 sets (round trip 193-196 ms).
 
+### 5.1 Host optimization round (2026-12-06, owner: "METEOR2 도 계속 해")
+
+The device graph is unchanged (its 78 ms replay is spread over many 1-2 ms ops); the host path around it was the
+slack. All outputs are unchanged: the 295 frames of both scenes, both forms and both route settings give the same
+arrays as the previous build (1,180 output files compared), and the two demo scenes' 2,360 JPEGs decode to the same
+pixels.
+
+| change (bundle `METEOR-2-p150`) | before | after |
+| --- | --- | --- |
+| request decode in the server (8 JPEGs, base64): `host/fastio.py` in front of the vendored `ttaw.io` (one strict `binascii` pass instead of a whitespace regex; OpenCV's decode of complete RGB JPEGs, the GIL released; anything else goes the vendored way) | 19 ms | 2.4 ms |
+| upscale + space-to-depth: each camera resized straight into a reused padded canvas, the 2 x 2 blocks by `cv2.merge` of the even / odd canvas rows | 9.5 ms | 2.6 ms |
+| response JSON (`to_dict`): lane PNG and occupancy npz at zlib level 1 (the same decoded arrays), the occupancy gate without `np.isin` | 17.8 ms | 5.6 ms |
+| frame upload: `ttnn.from_torch` of the uint8 rows instead of the generic host-tensor conversion | 10.7 ms | 4.9 ms |
+
+Through the Python API on the 295 frames (`scripts/eval_scenes.py`, session `m16_eval`), median / p90:
+Gather 115 / 135 -> 101 / 118 ms, NPU 142 / 156 -> 128 / 147 ms (device 84 / 113 ms, unchanged).
+
+Republished as `changh95/METEOR-2-p150@072db80` (image `tt-model/meteor-2-p150:26a9d690c94a`; card speed rows
+updated, the demo video kept). The packaged image passed the smoke test for both profiles (Gather 5 of 5 boxes, path
+ADE 0.039 m; NPU 5 of 5, 0.037 m) and ran the Autoware demo offscreen (`demo_session.sh` with the built image):
+
+| | Gather | NPU |
+| --- | --- | --- |
+| frames processed, `valday` / `arterial_day` | 146 of 147 / 148 of 148 | 147 of 147 / 147 of 148 |
+| client round trip, median (p90) | 120.6 (150.8) / 123.0 (152.0) ms | 155.9 (182.1) / 161.2 (192.4) ms |
+| before this round (offscreen, Gather) | 153 / 155 ms | |
+
+`install_tt_tooling.sh` passes all six checks anonymously.
+
 ## 6. METEOR 1, Gather and NPU side by side; the demo form
 
 | | METEOR 1 (v157, `meteor-p150` `fast`) | METEOR 2 Gather | METEOR 2 NPU |
@@ -240,6 +270,6 @@ Done on 2026-12-04: the package is published (section 4) and the Gather video is
 (`meteor2_gather_tt_p150_tier4_demo_scenes.mp4`, next to METEOR 1's) and on the model card.
 
 1. Optional, with the owner at the machine (a hang would take the shared chip down): custom device kernels for the
-   lift and the polar product (about 4 ms), a faster JPEG decode in the server (18 ms now, mostly under the GIL).
+   lift and the polar product (about 4 ms). The server's JPEG decode is done (section 5.1: 19 -> 2.4 ms).
 2. New data (TIER IV 10 FPS or KITScenes): Gather only for KITScenes; the 10 Hz rate leaves 100 ms per frame, which
-   neither form meets today (Gather's server total is 156 ms in the demo).
+   neither form meets today (Gather's round trip is about 121 ms in the demo after section 5.1).

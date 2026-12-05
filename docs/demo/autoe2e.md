@@ -1,11 +1,11 @@
 # AutoE2E (Reactive v1.0, KITScenes checkpoint) on the p150
 
-Status (2026-12-05): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
+Status (2026-12-06): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
 than upstream's own bf16 run** on 12 KITScenes scenes (626 steps; section 6). Python API, HTTP server and the
 tt-model package are built and pass their smoke tests; the package is public on Hugging Face
-(`changh95/auto_e2e-p150@c6227f0`, republished 2026-12-05 with the optimized build and a KITScenes demo video on its
-card). Speed after two optimization rounds (sections 5.4, 5.5): **0.82 s of device replay per step, 1.05 s per
-streaming API call** (first port: 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150`
+(`changh95/auto_e2e-p150@2f4b96a`, republished 2026-12-06 with the third round's build and the KITScenes demo video
+on its card). Speed after three optimization rounds (sections 5.4-5.6): **0.64 s of device replay per step, 0.86 s
+per streaming API call** (first port: 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150`
 (local git). Package name: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
 (owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
 
@@ -233,6 +233,39 @@ KITScenes 12 scenes / 626 steps with this build (`dev_eval/v4`, vs GPU fp32): co
 (fp32 0.137 / 0.708 / 1.815). The small rise of the controls' median comes from the explicit matmul configs (another
 K accumulation order) and the softmax column positions of the self-attention.
 
+### 5.6 Third optimization round (2026-12-06, owner: "AutoE2E도 계속해")
+
+| change | frame (golden) | step replay | note |
+| --- | --- | --- | --- |
+| start (5.5) | 83 ms | 815 ms | |
+| SCA projection inside `msda_cm` (layers 1-5): the compute kernel multiplies block b's query by its head's `[W; bias]` tiles (96 columns, fp32 DEST started from the bias), no 256 -> 768 linear, no fp32 projection in DRAM | 77.7 ms | 774 ms | more precise: frame rel L2 vs upstream 4.53e-3 -> 4.25e-3 (ttnn's fp32 linear rounds the partial sums to tf32 before its bias add) |
+| anchor terms added in the compute kernel (`cm_anchors`: the frame's anchors in the offsets' column layout, once per frame) | 73.4 ms | 739 ms | the readers load sampling positions directly; bit for bit |
+| corner weights on the compute kernel's SFPU from the position tiles; the reader RISC-Vs only issue the value reads | 65.3 ms | 674 ms | new column layout: level l's point q in SFPU lane (2q + 7(l & 1)) & 7, x / y as the two column parities, odd levels rotated one lane (`subvec_shflror1`) to the broadcast columns 4q; rows without a slot get a far-off sentinel position; the 1 / camera-count factor multiplies the softmax. Kernel 6.77 -> 5.42 ms per layer (reader 6.5 -> 4.9 ms) |
+| front fusion in the cell-major form (`msda_cm` with one camera slot) | | 642 ms | 13.8 -> 10.7 ms; attention output rel 2.8e-3 to the rebatched form, fused BEV vs golden equal (the trained gate is ~0) |
+
+Not bit for bit with round 2: the device softmax depends on the column order of its logits
+(`tests/dev_sm_order.py`: 36 % of the values change, by up to 3.6e-3 relative; both orders are 8.6e-4 from fp64), and
+the new lane layout reorders them. Tried and dropped: the TSA offsets / logits as one linear (slower), HiFi3 products
+in `msda_cm` (5.42 -> 4.92 ms per call, frame error 4.27e-3 -> 4.30e-3), HiFi2 in T8 (-18 ms per step, controls
+median 0.98 -> 1.09 %), a vectorised cell table on the host (no gain).
+
+Device profile of one frame after the round (`tests/dev_frame_prof.py`, 64.6 ms of kernel time): the cross-attention
+kernel 32.6 ms (4.9 ms in layer 0 rising to 6.2 ms in layer 5: more of the later layers' points fall inside the maps),
+the t1 self-attention kernel 1.76 ms x 5, its projections / adds / typecast 0.9 ms x 5, FFN 0.88 ms x 6, the three
+LayerNorms 0.24 ms each, the value maps 0.44 ms (cross) / 0.43 ms (self) per layer. The eager per-block timings
+over-state small kernels by their ~1.7 ms launch cost; the device profile is the reference.
+
+| | round 2 (5.5) | round 3 |
+| --- | --- | --- |
+| frame (golden, warm) | 83 ms | 65 ms |
+| device replay per step | 0.82 s | 0.64 s |
+| streaming API call (preprocess / device / postprocess) | 1.05 s (0.16 / 0.88 / 0.02) | 0.86 s (0.13 / 0.71 / 0.02) |
+| API call after a reset | 1.47 s | 1.03 s |
+
+KITScenes 12 scenes / 626 steps with this build (`dev_eval/v6`, vs GPU fp32): controls rel L2 median 0.98 % (round
+2 0.97 %, upstream bf16 1.40 %), p95 4.35 %, max 12.1 %; 5 s trajectory median 3.43 cm; ADE 1 / 3 / 5 s 0.136 /
+0.708 / 1.814 m (fp32 0.137 / 0.708 / 1.815).
+
 ## 6. KITScenes evaluation (12 scenes, 626 steps)
 
 The 12 scenes of the VisionPilot check (val in KITScenes v1 and v2, so not in AutoE2E's training split), through
@@ -284,6 +317,11 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
   virtual 54 degree front camera at 10 Hz, carried through the logged poses on the road 2.05 m below the roof-level
   base frame, inset with upstream fp32 and the logged path; `media/ATTRIBUTION.md`: CC BY-NC 4.0 + KITScenes terms,
   kitscenes.com linked). Hub revision `c6227f0`; `install_tt_tooling.sh` passes all six checks anonymously.
+- Republished 2026-12-06 after the third round (section 5.6; owner: "AutoE2E도 계속해. METEOR2 도 계속 해"): image
+  `tt-model/auto_e2e-p150:94f01b2815f8` (packaged image smoke test PASS, ADE 2.05 cm), card numbers from
+  `dev_eval/v6` and `tests/dev_api.py` (replay 0.64 s, streaming call 0.86 s, reset call 1.03 s), the demo video
+  re-rendered from `dev_eval/v6` (same two scenes). Hub revision `2f4b96a`; `install_tt_tooling.sh` passes all six
+  checks anonymously.
 
 ## 8. Plan
 
@@ -291,11 +329,12 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
 2. (done) One full step against the golden.
 3. (done) Stateful traced runner, KITScenes evaluation, API, server, package.
 4. (done) Hugging Face (public, 2026-12-05), install verify.
-5. Speed on one chip: two rounds (sections 5.4, 5.5): 1.76 -> 0.82 s replay, ~2.7 -> 1.05 s per streaming call;
-   republished. Left: the cross-attention kernel's reader (the point geometry on the SFPU with lane shuffles), the
-   front / map fusions (24 ms per step), T8's 3 x 3 convs (~70 ms per step).
-6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~1.05 s per streaming step (~1 Hz, half the 2 Hz
-   cadence); VisionPilot one chip
+5. Speed on one chip: three rounds (sections 5.4-5.6): 1.76 -> 0.64 s replay, ~2.7 -> 0.86 s per streaming call;
+   republished. Left (device profile, section 5.6): the cross-attention kernel (32.6 of a frame's 64.6 ms), the t1
+   self-attention kernel (1.76 ms per layer) and its projections, T8's convs (~69 ms per step), the host geometry of
+   the 8 frames (~120 ms of the 130 ms pre-processing, GIL-bound).
+6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~0.86 s per streaming step (~1.2 Hz, the 2 Hz design
+   cadence needs 0.5 s); VisionPilot one chip
    per network. The side-by-side demo runs both models in real time (owner decision
    2026-12-05; similar rates for both would be preferred). Four servers at once need
    `ttserve.sh` to allow more than one server (Phase 5 D1).
