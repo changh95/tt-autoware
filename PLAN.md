@@ -366,7 +366,7 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
 
 **QB2: VisionPilot 대 AutoE2E (나중)**
 
-- [ ] VisionPilot의 모델 3개(AutoSteer, AutoDrive, AutoSpeed)와 AutoE2E(Reactive 모델)를 각각 포팅해 HF에 올린다.
+- [x] VisionPilot의 모델 3개(AutoSteer, AutoDrive, AutoSpeed)와 AutoE2E(Reactive 모델)를 각각 포팅해 HF에 올린다.
   - 패키지 이름(사용자 결정, 2026-12-04): Autoware Foundation이 쓰는 이름에 `-p150`만 붙인다.
     - `changh95/auto_steer-p150`
     - `changh95/auto_speed-p150`
@@ -403,8 +403,16 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
     - 상태 유지 trace 실행기, Python API, HTTP 서버, tt-model 패키지(`changh95/auto_e2e-p150`)를 만들었고 스모크 테스트를 통과했다.
     - KITScenes 12개 장면 626스텝 평가: GPU fp32 기준 대비 제어값 상대 L2 중앙값 0.93%(upstream 자체 bf16은 1.40%), 5초 궤적 차이 중앙값 3.4 cm(bf16은 10.3 cm). 기록 궤적 대비 ADE는 fp32와 같다(1.814 m @5 s).
     - 속도: 장치 1.76초/스텝, 서버 요청 약 3.3초(모델 설계 주기는 2 Hz).
-    - 사용자 결정 대기(2026-12-05): HF 공개 여부, QB2 칩 배치(VisionPilot 3개를 칩 1개에, AutoE2E 8프레임을 칩 3개에 나눌지).
+    - [x] HF 업로드(2026-12-05, 공개): 사용자 결정(2026-12-05) "공개로 올려".
+      - `changh95/auto_e2e-p150@31ffdfe`(이미지 `b6f032f80564`). 처음엔 비공개로 올렸고 `tt-model push --public`으로 공개만 바꿨다(새 커밋 없음).
+      - 가중치는 upstream 고정 커밋(`AutowareFoundation/auto_e2e@881e6a8`, CC BY-NC-SA 4.0, 비상업)을 가리키기만 하고 재배포하지 않는다.
+      - HF 컬렉션 `autoware`에 넣었고, `install_tt_tooling.sh` 검증을 토큰 없이 통과했다(6개 항목 모두).
+    - QB2 칩 배치(사용자 방향, 2026-12-05): VisionPilot 3개를 칩 3개에 하나씩, AutoE2E를 칩 1개에 올린다.
+      - 패키지를 그대로 쓰므로 새 포팅 작업이 없다(AutoE2E 프레임을 칩 여러 개로 나누는 작업은 하지 않는다).
+      - AutoE2E는 칩 하나로 스트림 한 스텝에 약 2.7초(추정, 약 0.4 Hz)라 설계 주기 2 Hz보다 약 5배 느리다. VisionPilot은 모델마다 5~11 ms라 칩 하나씩이면 여유가 크다.
 - [ ] 데모: Autoware RViz 화면 두 개를 좌우로 띄워 같은 입력에서 VisionPilot과 AutoE2E를 비교한다.
+  - 재생 방식(제안, 사용자 확인 전): 로그 재생을 AutoE2E 스텝에 맞춰 한 스텝에 0.5초씩 진행하고(두 모델이 같은 프레임을 본다), 녹화한 영상을 배속해 보여 준다(배속 표시).
+  - 칩 4개에 서버 4개를 동시에 띄우려면 `ttserve.sh`가 서버 여러 개를 허용해야 한다(Phase 5 D1, QB2 첫날 확인 항목).
 - [ ] 나중에 VisionPilot과 AutoE2E의 업스트림에 PR을 낸다. 그래서 TT 지원 코드는 각 저장소의 포크 브랜치에서 그 저장소의 규칙(코딩 규칙, 린트, 테스트)에 맞춰 쓴다. 이 저장소의 `overlay/patches/`에는 넣지 않는다.
 - 정할 것:
   - VisionPilot 결과 표시: VisionPilot의 ROS 2 인터페이스는 카메라와 속도를 받아 조향·가속 명령만 낸다. RViz에 경로와 앞차를 띄우려면 결과 토픽을 더해야 한다(업스트림 PR 후보). ROS 2 배포판도 다르다. VisionPilot 문서의 예시는 Jazzy이고 이 저장소는 Humble이다.

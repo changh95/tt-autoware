@@ -2,9 +2,9 @@
 
 Status (2026-12-05): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
 than upstream's own bf16 run** on 12 KITScenes scenes (626 steps; section 6). Python API, HTTP server and the
-tt-model package (`changh95/auto_e2e-p150`) are built and pass their smoke tests; not yet on Hugging Face (owner
-decision pending). Speed: 1.76 s of device time per step, ~3.3 s per served step (the model's cadence is 2 Hz). Bundle: `~/tt-autoware/auto_e2e-p150` (local
-git). Package name when published: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
+tt-model package are built and pass their smoke tests; the package is public on Hugging Face
+(`changh95/auto_e2e-p150@31ffdfe`, owner decision 2026-12-05). Speed: 1.76 s of device time per step, ~3.3 s per served step (the model's cadence is 2 Hz). Bundle: `~/tt-autoware/auto_e2e-p150` (local
+git). Package name: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
 (owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
 
 ## 1. The model
@@ -75,7 +75,8 @@ encoder alone, ~2 s per step in total (0.5 Hz) as is**. Upstream's design cadenc
 SCA sampling is 70 % of it and compute-bound in the kernel (per 32-query x head item: 32 corner-weight broadcasts
 and 32 products at HiFi4). Ways forward, in order: a 4-level kernel (one program per SCA, fp32 accumulation over the
 levels), the fidelity of the weight broadcast, skipping sample points outside the image, then the frame split over
-several chips (the 8 BEV frames are independent until T8; on QB2 the three VisionPilot networks fit on one chip).
+several chips (the 8 BEV frames are independent until T8). QB2 chip layout (owner direction 2026-12-05): one chip
+per VisionPilot network and one chip for AutoE2E, so the frame split over chips is not planned.
 
 ## 5. Device port (bundle `tt/`, `host/`)
 
@@ -183,19 +184,26 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
 - Package `auto_e2e-p150` (tt-model container v5.1): weights pointer `AutowareFoundation/auto_e2e@881e6a83`
   (CC BY-NC-SA 4.0, not redistributed); the packaged image passes the smoke test served as `tt-model serve`
   starts it (first start on an empty kernel cache 96 s).
-- Pushed **private** to `changh95/auto_e2e-p150@31ffdfe` (image `tt-model/auto_e2e-p150:b6f032f80564`) until the
-  owner decides on public. `install_tt_tooling.sh` pulled it (tag, recorded image id: OK); its `build_info` /
-  `oci_config` checks fetch the repo anonymously and fail on a private repo (HTTP 401): checked by hand with the
-  token instead, both match (build_info tag / digest = the manifest's, OCI config digest = the recorded digest).
+- Public on Hugging Face since 2026-12-05 (owner decision): `changh95/auto_e2e-p150@31ffdfe` (image
+  `tt-model/auto_e2e-p150:b6f032f80564`), in the `autoware` collection. It was first pushed private;
+  `tt-model push --public` then flipped the visibility without a new commit. `install_tt_tooling.sh` passes all six
+  checks anonymously (tag suffix, image present, recorded image id, `build_info`, config is the digest, OCI config).
+  While the repo was private the anonymous `build_info` / `oci_config` fetches failed (HTTP 401) and were checked by
+  hand with the token.
 
 ## 8. Plan
 
 1. (done) Device BEV encoder frame, image branch, T8, front and map fusion; host navigation and planner.
 2. (done) One full step against the golden.
 3. (done) Stateful traced runner, KITScenes evaluation, API, server, package.
-4. Hugging Face (owner decision pending: public or not), install verify.
-5. Speed: device-side tiling of the per-step tables, the cross-attention kernel's reader work, the camera scatter;
-   on QB2 the 8 BEV frames split over several chips (owner decision on the chip layout).
+4. (done) Hugging Face (public, 2026-12-05), install verify.
+5. Speed on one chip: device-side tiling of the per-step tables, the cross-attention kernel's reader work, the camera
+   scatter.
+6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~2.7 s per served stream step (estimate: 0.46 s host
+   pre-processing + ~2.2 s device with uploads; ~0.4 Hz, about 5x below the 2 Hz cadence); VisionPilot one chip
+   per network. Proposal for the side-by-side demo: replay the log in lockstep with AutoE2E (0.5 s of log per
+   step, both models on the same frames) and show the recording sped up, labelled. Four servers at once need
+   `ttserve.sh` to allow more than one server (Phase 5 D1).
 
 ## 9. Open
 
