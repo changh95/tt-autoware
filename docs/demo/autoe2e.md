@@ -3,7 +3,9 @@
 Status (2026-12-05): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
 than upstream's own bf16 run** on 12 KITScenes scenes (626 steps; section 6). Python API, HTTP server and the
 tt-model package are built and pass their smoke tests; the package is public on Hugging Face
-(`changh95/auto_e2e-p150@31ffdfe`, owner decision 2026-12-05). Speed: 1.76 s of device time per step, ~3.3 s per served step (the model's cadence is 2 Hz). Bundle: `~/tt-autoware/auto_e2e-p150` (local
+(`changh95/auto_e2e-p150@31ffdfe`, owner decision 2026-12-05; that package is the pre-optimization build).
+Speed after the optimization round of 2026-12-05 (section 5.4): 1.00 s of device replay per step, **1.24 s per
+streaming API call** (was 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150` (local
 git). Package name: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
 (owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
 
@@ -146,6 +148,47 @@ overlapped with the device).
 Step (traced replay) 1.76 s; with uploads and readback 2.2 s; the uploads (~0.4 s) are mostly host-tilized
 geometry tables (the anchor table of 9 frames, [Q, 1] scale / visibility tensors padded to tiles): the next item.
 
+### 5.4 Optimization round (2026-12-05, owner request)
+
+Tools: `tests/dev_prof.py` (traced call split into host conversion / host -> device / replay / readback, per input
+group), `tests/dev_frame_prof.py` (the device profiler over one BEV frame; with `AE_MSDA_DEBUG=timing` the kernels
+record per-RISC phase timers), `tests/dev_msda_riscs.py`, `tests/dev_t8_prof.py`. What bound the cross-attention
+kernel: not the FPU (no change with the accumulate steps removed or at HiFi2) and not the reads' latency (barrier
+waits ~2 %), but the reader RISC-V's per-point scalar work and read issue (~170 cycles per point and row), and then
+the hot spots of one value map being read by all 120 cores at once.
+
+| change | frame (golden) | note |
+| --- | --- | --- |
+| start (5.3) | 201 ms | |
+| TSA: `[q, q + pos]` projections folded to `(Wa + Wb) q` + a per-layer constant | 197 ms | controls 1.88 -> 1.92 % |
+| kernel: points entirely outside a map read nothing + strided items (load balance) | 197 ms | no gain alone (the reader loop, not the reads, was the bound) |
+| kernel: lean 128-byte reads (bank from the firmware tables, only the changing NOC registers), fractions as fp32 `2^23 + q` (no clz on the reader) | 188 ms | same outputs bit for bit |
+| quad value maps for the cross-attention (`[N, h + 1, w + 1, 128]`: the 4 corners of a point in one 256-byte read) | 181 ms | bit for bit |
+| head-minor work items (the cores running together read 8 maps, not one: a small level's map is ~100 pages) | 164 ms | bit for bit |
+| cell-major cross-attention `msda_cm` (one kernel per layer over the cells, 2 camera slots, offsets / weights once per cell, layer 0's constant; no gather / scatter / level sum; fp32 sum over slots and levels) | 138 ms | frame rel 4.63e-3 -> 4.53e-3 |
+| `msda_cm` reader loop rewritten (row bases, unrolled points, no volatile loads) | 107 ms | bit for bit |
+| TSA reader fast path + next-item prefetch, left-face weight SFPU | 105 ms | bit for bit |
+
+Outside the frame: images uploaded as image rows (39 -> 1 ms), the navigation BEV converted to bf16 on the host
+pool, `observed` from the cell table on the device, bf16 readback (42 -> 14 ms); T8 block 0's conv1 and projection as
+one 2048 -> 1024 conv (51.5 -> 36 ms, same math); the step as two traces so the host computes the navigation BEV
+while the device runs the first (API preprocess 348 -> 159 ms).
+
+| | before | after |
+| --- | --- | --- |
+| device replay per step | 1.76 s | 1.00 s |
+| streaming API call (preprocess / device / postprocess) | ~2.7 s | 1.24 s (0.13 / 1.08 / 0.02) |
+| API call after a reset (7 history pushes) | 3.26 s | 1.63 s |
+
+KITScenes 12 scenes / 626 steps after the cell-major kernel (`dev_eval/v3`, vs GPU fp32): controls rel L2 median
+0.918 % (before 0.926 %, upstream bf16 1.40 %), p95 4.29 %; 5 s trajectory median 3.42 cm (before 3.44 cm); ADE
+1 / 3 / 5 s 0.136 / 0.708 / 1.814 m (fp32 0.137 / 0.708 / 1.815). Tried and dropped: HiFi2 for the FFN / output /
+value projections / T8 (~2 ms per frame, larger intermediate errors), HiFi3 in `msda_cm` (same accuracy, ~1 ms).
+
+Where a frame's 105 ms go now: the cross-attention kernel 49 ms (reader and compute both ~10 M cycles per call:
+balanced), its projections 15 ms, the t1 self-attention 25 ms (kernel 12, projections 7, output 4, maps 3), FFN 10
+ms. One chip with the exact model stays well above the 2 Hz cadence; see section 8.
+
 ## 6. KITScenes evaluation (12 scenes, 626 steps)
 
 The 12 scenes of the VisionPilot check (val in KITScenes v1 and v2, so not in AutoE2E's training split), through
@@ -197,8 +240,9 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
 2. (done) One full step against the golden.
 3. (done) Stateful traced runner, KITScenes evaluation, API, server, package.
 4. (done) Hugging Face (public, 2026-12-05), install verify.
-5. Speed on one chip: device-side tiling of the per-step tables, the cross-attention kernel's reader work, the camera
-   scatter.
+5. Speed on one chip: done in large part (section 5.4: 1.76 -> 1.00 s replay, ~2.7 -> 1.24 s per streaming call).
+   Left: the cross-attention kernel's compute steps and reader (balanced), the self-attention softmax, the
+   projections' memory traffic; the HF package is still the pre-optimization build (republish when this settles).
 6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~2.7 s per served stream step (estimate: 0.46 s host
    pre-processing + ~2.2 s device with uploads; ~0.4 Hz, about 5x below the 2 Hz cadence); VisionPilot one chip
    per network. The side-by-side demo runs both models in real time (owner decision
