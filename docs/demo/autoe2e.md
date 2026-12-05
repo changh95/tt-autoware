@@ -1,8 +1,9 @@
 # AutoE2E (Reactive v1.0, KITScenes checkpoint) on the p150
 
-Status (2026-12-05): **one full step runs on the p150** and agrees with upstream's fp32 golden (controls rel L2
-1.9 %, trajectory 2.1 cm off at 5 s; section 5). Untraced and stateless for now; next: the stateful traced runner,
-the KITScenes evaluation (3,110 samples) and speed. Bundle: `~/tt-autoware/auto_e2e-p150` (local
+Status (2026-12-05): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
+than upstream's own bf16 run** on 12 KITScenes scenes (626 steps; section 6). Python API, HTTP server and the
+tt-model package (`changh95/auto_e2e-p150`) are built and pass their smoke tests; not yet on Hugging Face (owner
+decision pending). Speed: 1.76 s of device time per step, ~3.3 s per served step (the model's cadence is 2 Hz). Bundle: `~/tt-autoware/auto_e2e-p150` (local
 git). Package name when published: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
 (owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
 
@@ -134,15 +135,65 @@ point and row), the rest of a frame by memory-bound glue (projections over 98,30
 scatter, the value maps). Full step (stateful, traced): ~2.2 s device + host geometry / navigation (0.7 s, to be
 overlapped with the device).
 
-## 6. Plan
+### 5.3 More speed work
+
+| change | frame | note |
+| --- | --- | --- |
+| value projections straight to L1, fp32 adds of the bf16 partials (no typecast passes) | 202 ms | same results (frame rel 4.606e-3 vs 4.602e-3) |
+| host geometry of the 9 frames and the navigation encoder in parallel threads | - | host part 0.68 -> 0.37 s |
+
+Step (traced replay) 1.76 s; with uploads and readback 2.2 s; the uploads (~0.4 s) are mostly host-tilized
+geometry tables (the anchor table of 9 frames, [Q, 1] scale / visibility tensors padded to tiles): the next item.
+
+## 6. KITScenes evaluation (12 scenes, 626 steps)
+
+The 12 scenes of the VisionPilot check (val in KITScenes v1 and v2, so not in AutoE2E's training split), through
+AutoE2E's own preprocessed `kitscenes-val/v3.5` partitions; one evaluator lane per scene (every 500 ms: the
+stateful stream of upstream's evaluator; the first step primes the FPN ring from the sample's 7 history frames).
+Device inputs dumped through upstream's loader (`tools/dump_inputs.py`), the device run is `tests/dev_eval.py`
+(bundle 37c2b38), the references upstream `predict_control` on the RTX 5090 (`tools/gpu_reference.py`, torch 2.11
+cu128; fp32 with TF32 off agrees with the recon's CPU golden to 3.5e-7), compared by `tools/compare_eval.py`:
+
+| against the fp32 reference | p150 port | upstream's own bf16 autocast |
+| --- | --- | --- |
+| controls rel L2, median / p95 / max | 0.93 % / 4.3 % / 12.0 % | 1.40 % / 5.1 % / 14.6 % |
+| trajectory distance at 1 s, median / p95 | 1.3 / 5.8 mm | 4.0 / 12.9 mm |
+| at 3 s | 1.1 / 3.4 cm | 3.6 / 9.7 cm |
+| at 5 s | 3.4 / 10.8 cm (max 53 cm) | 10.3 / 27.2 cm (max 49 cm) |
+
+| ADE / FDE against the logged trajectory | 1 s | 3 s | 5 s |
+| --- | --- | --- | --- |
+| p150 port | 0.136 / 0.268 | 0.708 / 1.902 | 1.814 / 5.137 |
+| upstream fp32 | 0.137 / 0.268 | 0.708 / 1.902 | 1.815 / 5.139 |
+| upstream bf16 | 0.137 / 0.269 | 0.714 / 1.918 | 1.827 / 5.170 |
+
+Device time per step in the evaluation 2.13 s (upload + replay + readback), host 0.6 s.
+
+## 7. API, server, package
+
+- `api.AutoE2E` (ttaw `ModelBase`): the 6 cameras (any size; resized as upstream's KITScenes loader does), their
+  K and `T_ref_from_camera` into the model's ego frame, `stream` (id, reset, `T_world_from_ego`) and the ego
+  history / optional navigation rasters per 500 ms step -> 64 x (x, y, yaw, speed, accel, curvature). The host
+  keeps the last 7 steps' projections and poses: history projections `P_k inv(T_k) T_now`; a reset copies the
+  current step into the history (upstream's no-history behaviour). `tests/dev_api.py`: the API reproduces the
+  runner's controls exactly (difference 0) on the golden frame.
+- Server: `server/app.py` (ttaw `create_app`); `SERVING.md`; smoke test on a synthetic sample (a straight road seen
+  by a synthetic 6-camera rig, rasters, ego history; no third-party data) against its upstream fp32 reference:
+  trajectory ADE 1.8-2.0 cm, FDE 5.5-6.1 cm.
+- Package `auto_e2e-p150` (tt-model container v5.1): weights pointer `AutowareFoundation/auto_e2e@881e6a83`
+  (CC BY-NC-SA 4.0, not redistributed); the packaged image passes the smoke test served as `tt-model serve`
+  starts it (first start on an empty kernel cache 96 s).
+
+## 8. Plan
 
 1. (done) Device BEV encoder frame, image branch, T8, front and map fusion; host navigation and planner.
 2. (done) One full step against the golden.
-3. The step as traces: FPN ring of the last 7 frames on the device, host geometry per step; KITScenes evaluation on
-   the 3,110 samples (controls and trajectories against the fp32 / bf16 references and the logged trajectories).
-4. Speed work (section 4), then the server (stateful streams), packaging and the Hugging Face package.
+3. (done) Stateful traced runner, KITScenes evaluation, API, server, package.
+4. Hugging Face (owner decision pending: public or not), install verify.
+5. Speed: device-side tiling of the per-step tables, the cross-attention kernel's reader work, the camera scatter;
+   on QB2 the 8 BEV frames split over several chips (owner decision on the chip layout).
 
-## 7. Open
+## 9. Open
 
 - Licence: the checkpoint is CC BY-NC-SA 4.0 (non-commercial); the package will point at the upstream repository at
   the pinned commit, not redistribute it. Booth use needs a legal check (PLAN.md).
