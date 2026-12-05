@@ -3,10 +3,10 @@
 Status (2026-12-05): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
 than upstream's own bf16 run** on 12 KITScenes scenes (626 steps; section 6). Python API, HTTP server and the
 tt-model package are built and pass their smoke tests; the package is public on Hugging Face
-(`changh95/auto_e2e-p150@31ffdfe`, owner decision 2026-12-05; that package is the pre-optimization build).
-Speed after the optimization round of 2026-12-05 (section 5.4): 1.00 s of device replay per step, **1.24 s per
-streaming API call** (was 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150` (local
-git). Package name: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
+(`changh95/auto_e2e-p150@c6227f0`, republished 2026-12-05 with the optimized build and a KITScenes demo video on its
+card). Speed after two optimization rounds (sections 5.4, 5.5): **0.82 s of device replay per step, 1.05 s per
+streaming API call** (first port: 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150`
+(local git). Package name: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
 (owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
 
 ## 1. The model
@@ -189,6 +189,50 @@ Where a frame's 105 ms go now: the cross-attention kernel 49 ms (reader and comp
 balanced), its projections 15 ms, the t1 self-attention 25 ms (kernel 12, projections 7, output 4, maps 3), FFN 10
 ms. One chip with the exact model stays well above the 2 Hz cadence; see section 8.
 
+### 5.5 Second optimization round (2026-12-05 evening, owner request)
+
+Tools added: `tests/dev_cm_probe.py` (the cross-attention kernel on layer 1's real inputs, with parts switched off:
+reader alone, compute alone, no reads, no weights / tilize / products), `tests/dev_layer_ops.py` (every op of a
+layer timed, and a sweep of explicit matmul program configs), `tests/dev_t8_sweep.py` (conv configs of T8).
+
+What the probe showed: after round 1 the cross-attention kernel was balanced (reader 7.7 ms, compute 7.4 ms per
+call), and inside the compute the corner-weight broadcast as a matmul with `E_p` (1.7 ms) and the product with the
+weight moved from DEST to srcB (`mul_reuse_dest`, 3.1 ms) were the cost, not the packer.
+
+| change | frame (golden) | note |
+| --- | --- | --- |
+| start (5.4) | 105 ms | |
+| products as ONE column-broadcast FPU multiply per (point, corner): the weight of own point q sits in column 4 q of its tile, and the unpacker reads the tile 16 q bytes on, so the broadcast column 0 is that point's | | compute 7.3 -> 4.5 ms per call, bit for bit (the weight is the same tf32 value in srcB); L1-accumulation switches only where the state changes |
+| linears with explicit matmul program configs (1D in1-multicast / 2D, the full K per block where it fits, kept under an L1 budget beside the value maps) | 94 ms | 1.2-1.8x per linear; results within one rounding step |
+| per-RISC headers: the offset / logit columns reordered on the host so each reader RISC reads one offset tile and two att faces | 93 ms | header DRAM traffic 480 -> 300 MB per call |
+| the offsets' typecast and the per-head softmax in the kernel's compute (one item ahead; the readers hand it the raw projection tiles and get the converted ones back) | 86.5 ms | removes 3 ops per layer (SCA projections 13.4 -> 6.5 ms per frame), bit for bit |
+| the same column-broadcast products in the t1 self-attention kernel (point p in column 4 p) | 84.3 ms | TSA 11.4 -> 9.5 ms per frame |
+| FFN hidden in L1; SCA offsets + logits as one 256 -> 768 projection | 83 ms | |
+
+Outside the frame: T8's convs with double-buffered activations and weights (block-sharded DRAM slices; 3 x 3 512:
+8.4 -> 7.4 ms, the fused 2048 -> 1024 conv 34.6 -> 30.1 ms; same outputs bit for bit).
+
+Tried and dropped: hoisting the reader's loads ahead of the arithmetic, a point-major reader loop and copying the
+anchors into the RISC's local memory (all slower: the RV32 core spills); double buffering in the image branch (no
+gain); the TSA / SCA kernel outputs in L1 (they do not fit beside their maps).
+
+The cross-attention kernel is now bound by its reader RISC-Vs (7.3 ms per call; compute 5.1 ms): about 80 cycles
+per sampled point and row (5 L1 loads, 3 stores, the address arithmetic and 5 NOC register accesses). The next step
+there is a different division of work (the point geometry on the SFPU, the readers only issuing reads), which needs
+lane shuffles to bring the compact offset columns to the broadcast columns.
+
+| | round 1 (5.4) | round 2 |
+| --- | --- | --- |
+| frame (golden, warm) | 105 ms | 83 ms |
+| device replay per step | 1.00 s | 0.82 s |
+| streaming API call (preprocess / device / postprocess) | 1.24 s | 1.05 s (0.16 / 0.88 / 0.02) |
+| API call after a reset | 1.63 s | 1.47 s |
+
+KITScenes 12 scenes / 626 steps with this build (`dev_eval/v4`, vs GPU fp32): controls rel L2 median 0.97 % (round
+1 0.92 %, upstream bf16 1.40 %), p95 4.38 %; 5 s trajectory median 3.45 cm; ADE 1 / 3 / 5 s 0.136 / 0.708 / 1.814 m
+(fp32 0.137 / 0.708 / 1.815). The small rise of the controls' median comes from the explicit matmul configs (another
+K accumulation order) and the softmax column positions of the self-attention.
+
 ## 6. KITScenes evaluation (12 scenes, 626 steps)
 
 The 12 scenes of the VisionPilot check (val in KITScenes v1 and v2, so not in AutoE2E's training split), through
@@ -233,6 +277,13 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
   checks anonymously (tag suffix, image present, recorded image id, `build_info`, config is the digest, OCI config).
   While the repo was private the anonymous `build_info` / `oci_config` fetches failed (HTTP 401) and were checked by
   hand with the token.
+- Republished 2026-12-05 (owner: "계속 최적화하고 끝나면 HF에 다시 올려", "Model card에 꼭 비디오 데모"): image
+  `tt-model/auto_e2e-p150:0f4b5bb0adf1` (packaged image smoke test PASS, ADE 2.0 cm on the synthetic sample), card
+  numbers from `dev_eval/v4` and `tests/dev_api.py`, and the demo video `media/auto_e2e_p150_kitscenes_demo.mp4`
+  (`tools/render_demo.py`: two KITScenes val scenes, Frankfurt and Karlsruhe, 49 s; the p150 plan drawn on KITScenes'
+  virtual 54 degree front camera at 10 Hz, carried through the logged poses on the road 2.05 m below the roof-level
+  base frame, inset with upstream fp32 and the logged path; `media/ATTRIBUTION.md`: CC BY-NC 4.0 + KITScenes terms,
+  kitscenes.com linked). Hub revision `c6227f0`; `install_tt_tooling.sh` passes all six checks anonymously.
 
 ## 8. Plan
 
@@ -240,11 +291,11 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
 2. (done) One full step against the golden.
 3. (done) Stateful traced runner, KITScenes evaluation, API, server, package.
 4. (done) Hugging Face (public, 2026-12-05), install verify.
-5. Speed on one chip: done in large part (section 5.4: 1.76 -> 1.00 s replay, ~2.7 -> 1.24 s per streaming call).
-   Left: the cross-attention kernel's compute steps and reader (balanced), the self-attention softmax, the
-   projections' memory traffic; the HF package is still the pre-optimization build (republish when this settles).
-6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~2.7 s per served stream step (estimate: 0.46 s host
-   pre-processing + ~2.2 s device with uploads; ~0.4 Hz, about 5x below the 2 Hz cadence); VisionPilot one chip
+5. Speed on one chip: two rounds (sections 5.4, 5.5): 1.76 -> 0.82 s replay, ~2.7 -> 1.05 s per streaming call;
+   republished. Left: the cross-attention kernel's reader (the point geometry on the SFPU with lane shuffles), the
+   front / map fusions (24 ms per step), T8's 3 x 3 convs (~70 ms per step).
+6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~1.05 s per streaming step (~1 Hz, half the 2 Hz
+   cadence); VisionPilot one chip
    per network. The side-by-side demo runs both models in real time (owner decision
    2026-12-05; similar rates for both would be preferred). Four servers at once need
    `ttserve.sh` to allow more than one server (Phase 5 D1).
