@@ -183,6 +183,10 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
 - Package `auto_e2e-p150` (tt-model container v5.1): weights pointer `AutowareFoundation/auto_e2e@881e6a83`
   (CC BY-NC-SA 4.0, not redistributed); the packaged image passes the smoke test served as `tt-model serve`
   starts it (first start on an empty kernel cache 96 s).
+- Pushed **private** to `changh95/auto_e2e-p150@31ffdfe` (image `tt-model/auto_e2e-p150:b6f032f80564`) until the
+  owner decides on public. `install_tt_tooling.sh` pulled it (tag, recorded image id: OK); its `build_info` /
+  `oci_config` checks fetch the repo anonymously and fail on a private repo (HTTP 401): checked by hand with the
+  token instead, both match (build_info tag / digest = the manifest's, OCI config digest = the recorded digest).
 
 ## 8. Plan
 
