@@ -201,8 +201,8 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
    scatter.
 6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~2.7 s per served stream step (estimate: 0.46 s host
    pre-processing + ~2.2 s device with uploads; ~0.4 Hz, about 5x below the 2 Hz cadence); VisionPilot one chip
-   per network. Proposal for the side-by-side demo: replay the log in lockstep with AutoE2E (0.5 s of log per
-   step, both models on the same frames) and show the recording sped up, labelled. Four servers at once need
+   per network. The side-by-side demo runs both models in real time (owner decision
+   2026-12-05; similar rates for both would be preferred). Four servers at once need
    `ttserve.sh` to allow more than one server (Phase 5 D1).
 
 ## 9. Open
