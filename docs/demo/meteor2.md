@@ -329,6 +329,39 @@ the bytes the convs move, give 0.17 ms. So the device time is neither math- nor 
 ops and their data-movement steps (halo, reshard, tilize; 264 profiled ops, convs 38.9 ms of 62.9 ms, the rest adds,
 layout changes, permutes and upsampling), as the earlier rounds found.
 
+### 5.5 The `megakernel` profile (2026-12-07, owner: "METEOR 2는 profile 만들어서 'megakernel' profile 만들어줘. 이 데모를 위해서 완벽한 megakernel을 만들어줘")
+
+A third serve profile, `megakernel` = the Gather form with `METEOR2_FUSED=1`: the model's op chains as single
+kernels (`tt/fused.py`, `ttnn.generic_op` like the gather kernel) and the BEV trunk kept in L1. Device time per Gather
+frame (`scripts/dev_prof.py`, sum of the profiled ops):
+
+| step (bundle commit) | what | device ms | outputs vs `gather` |
+| --- | --- | --- | --- |
+| published `gather` | | 62.86 | |
+| 1 (`5f1977c`) | `occ_post`: the occupancy classes (82 ops: slab slices, max / exp / divide / eq chain) in one fp32 pass (2.96 -> 0.38 ms); `lane_argmax`: the lane logits' add + channel argmax (2.13 -> 1.11 ms); `gather_add`: nearest up-sampling + residual add as row gather + tilize + add, at the four up-samplings (image FPN 2.15 -> 1.19 ms) | 56.61 | identical (295 / 295 frames) |
+| 2 (`b0fee5e`) | `polar`: the polar stage (two permutes, transpose, batched matmul, permute) as one kernel: per half column block the tile halves in L1, columns copied out, tilize, transpose, P^T C in fp32 DEST, rows scattered (3.59 -> 1.35 ms) | 54.31 | identical |
+| 3 (`1903a35`) | `METEOR2_KEEP_L1`: the BEV trunk (`b0`, `b1`) and the occupancy branch keep their conv outputs in L1 | 52.77 | 279 / 295 identical (a few occupancy cells, one box by 1 mm: the L1 path blocks the convs differently); agreement with fp32 unchanged |
+
+Tried and dropped: weight / activation double buffering (at most -0.35 ms), split reader, `enable_activation_reuse`
+(fails on the image convs; on the BEV L1 convs it hung the chip, and the planner server then needed a reset), merging
+sibling convs (+0.5 ms), stem variants (16-channel padding, act blocks 128-1024, the window columns folded into 48
+channels for a 4x1 conv: slower), block-float PTQ (5.4). Keeping the other BEV groups in L1 does not fit (400 x 250 maps).
+
+Built and published as `changh95/METEOR-2-p150@3cfd716` (image `tt-model/meteor-2-p150:e0e5be10d9b4`; bundle
+`e9e37d1`; anonymous `install_tt_tooling.sh` verify OK); all three profiles
+passed the package smoke test with the built image (megakernel 5 of 5 boxes, path ADE 0.047 m, as gather) and ran the
+Autoware demo, 295 of 295 frames each:
+
+| profile | round trip, median (`valday` / `arterial_day`) | server device, median |
+| --- | --- | --- |
+| `megakernel` (recorded: the card's new video) | 107.4 / 105.9 ms | 65.7 / 65.6 ms |
+| `gather` | 113.8 / 114.6 ms | 75.1 / 75.4 ms |
+| `npu` | 153.6 / 151.9 ms | |
+
+The remaining device time is the convolutions (about 38 ms) and the residual adds on the large maps (about 4 ms), all
+bound by DRAM traffic on 8 x 162 x 288 x 64-128 maps; going further needs hand-written conv kernels that keep the
+maps in L1 across layers (a fused stem conv + max pool, a persistent BEV-stage kernel).
+
 ## 6. METEOR 1, Gather and NPU side by side; the demo form
 
 | | METEOR 1 (v157, `meteor-p150` `fast`) | METEOR 2 Gather | METEOR 2 NPU |

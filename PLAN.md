@@ -356,6 +356,7 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
     - `changh95/METEOR-2-p150@97999e3`(이미지 `651f36f95935`)로 다시 올렸고, 카드 비디오는 그대로 둔다. 자세한 내용은 `docs/demo/meteor2.md` 5.2절.
     - 카드 비디오 다시 녹화(2026-12-06 밤, 사용자 질문 "METEOR 2 데모 새로 찍은거 맞아?"): 그때까지 카드 비디오는 12-04 원본 빌드로 찍은 것이었다. 공개 이미지 `651f36f95935`로 다시 녹화했다(295/295 프레임, 왕복 128/122 ms, 장치 76 ms). `changh95/METEOR-2-p150@62cf971`. 자세한 내용은 `docs/demo/meteor2.md` 5.3절.
     - PTQ 시험(2026-12-07, 사용자 질문 "PTQ를 해서라도 속도를 더 올려볼 수 없을까?"): bfp8/bfp4 가중치·LoFi·bfp8 활성값을 전체·층 그룹별로 시험했다. 최대 5.4 ms(8.6 %) 빨라지지만 모든 정확도 지표가 떨어지고(bfp8 가중치만으로 박스 일치율 98.6 → 91.2 %), bfp4는 모델이 망가지며, bfp8 활성값은 0.17 ms뿐이다. 채택하지 않음: 장치 시간이 계산량이나 바이트가 아니라 op 개수와 데이터 이동에 묶여 있다. 자세한 내용은 `docs/demo/meteor2.md` 5.4절.
+    - megakernel 프로파일(2026-12-07, 사용자 요청 "METEOR 2는 profile 만들어서 'megakernel' profile 만들어줘"): op 체인을 커널 하나씩으로 합침(occupancy 후처리 82개 op, lane argmax, upsample+덧셈 4곳, polar 단계 전체)과 BEV trunk·occupancy conv 출력 L1 유지. 칩 시간 62.86 → 52.77 ms, 데모 왕복 114 → 107 ms, fp32 대비 일치율 그대로. `changh95/METEOR-2-p150@3cfd716`(이미지 `e0e5be10d9b4`), 카드 영상도 megakernel로 다시 녹화. 남은 시간은 대부분 conv(약 38 ms)라 더 줄이려면 conv를 직접 짠 커널(stem conv+maxpool, BEV persistent 커널)이 필요하다. 자세한 내용은 `docs/demo/meteor2.md` 5.5절.
   - Gather: 1,940만 파라미터. 카메라 보정값(K, T_cam_ego)을 입력으로 받고 GridSample로 BEV를 만든다. 다른 카메라 구성에서도 돈다(그 경우의 정확도는 측정된 적 없다).
   - NPU: 3.7억 파라미터이고 그중 3.5억이 고정 MatMul인 저랭크 lift 맵이다. 카메라 배치가 가중치 안에 들어 있어서 TIER IV DRS 8카메라 구성에서만 쓸 수 있다.
   - 지금 못 하는 것: METEOR 2 Nano(가중치 미공개. 나오면 별도 패키지로 한다. 입력이 카메라 1대 720×1280), KITScenes 미세조정판(가중치 비공개).
