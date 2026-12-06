@@ -171,6 +171,54 @@ licences in each repo's `media/ATTRIBUTION.md`):
 
 Each packaged image passed `bin/built_smoke.sh` (served as `tt-model serve` starts it, weights from Hugging Face).
 
+### 4.6 The demo videos: what was wrong, what the outputs mean (2026-12-06, owner: "AutoDrive 데모 보면 엄청 이상해", "AutoSteer 데모도 보면 불안정한 부분이 많아")
+
+**Not the port.** On the two scenes of the first videos the p150 matches onnxruntime fp32 frame by frame (`xp`
+median 0.25 / 0.33 px of 1024, curvature 2e-5 1/m, distance 0.04-0.09 m; session `x5_final`) and the frame-to-frame
+jumps are the same size on both (AutoSteer path at 20 m: median 5.0 vs 5.0 px, p95 57 vs 57 px).
+
+**What the videos did wrong.** They drew the raw per-frame outputs: AutoSteer's 64 waypoints joined as a line, and
+AutoDrive's curvature as an arc 60 m ahead. Upstream VisionPilot shows neither (`modules/safety_guardian/fusion`,
+`modules/visualization`): AutoSteer's waypoints go to the road through the camera homography, a RANSAC quadratic
+(0.20 m inliers, 80 tries, at least 12 inliers, |CTE| <= 3 m) is drawn as a 2 m corridor, and particle filters smooth
+CTE / yaw (300 particles) and curvature (fusing the path's with AutoDrive's `0.21 raw`); AutoDrive's curvature is
+shown only as a number / steering-wheel angle (its training label is the driver's steering through a bicycle model,
+wheelbase 2.984 m, ratio 16.8, ZOD), and the CIPO distance goes through a 500-particle filter gated at presence
+probability 0.40. The first scene, `9ffae20c`, also starts with a left turn across tram tracks, the networks' worst
+case.
+
+**What the networks do on this data** (device outputs, 12 scenes, the curvature the car drove from the logged poses
+over +-0.5 s as the yardstick):
+
+| | intersection turns (driven radius < 50 m, 637 frames): direction right | straight roads (2,540 frames): above 0.01 1/m |
+| --- | --- | --- |
+| AutoSteer path curvature (VisionPilot fit + filter) | 59 % | 3.4 % |
+| AutoDrive curvature, raw | 66 % | 2.2 % |
+| AutoDrive curvature, VisionPilot filter | 65 % | 1.9 % |
+
+Straight roads are fine; intersection turns are not (`9ffae20c`, driven radius 12 m: AutoDrive gives 0 or the wrong
+sign for the first 3 s of the turn, then the right curvature). AutoSteer was trained on TuSimple (US highways),
+OpenLane (Waymo, US) and CurveLanes (China) with the lane centre line as ground truth; none has German streets or
+tram tracks. VisionPilot's camera recommendation (windscreen dash cam, 1-3 deg down) differs from KITScenes' roof
+camera (1.85 m above the road, level).
+
+**AutoDrive's input, checked.** VisionPilot's C++ warps the camera image with `C` = the camera's ground homography
+onto its fixed ZOD model view `V` (`scripts/find_homography_C_matrix.py`); the port uses the 50 deg centre crop of
+AutoDrive's training loader. With the exact `C` of the virtual camera (bundle `tools/ad_ground_homography.py`, CPU, 12
+scenes): the curvature is no better (turn direction 63 % vs 67 % with the crop, correlation with the driven curvature
+0.18 vs 0.34), the CIPO distance is less biased against AutoSpeed's closest level-1 box on the road (median +0.1 vs
++2.8 m, |error| 4.3 vs 5.6 m). The rows of the road agree between the two views (centre line at 10 / 20 / 50 m:
+rows 465 / 361 / 299 crop, 467 / 362 / 299 `V`); `V` is about 1.2x wider across. The package input stays the crop.
+
+**New videos** (bundle `3133128`): `tools/vp_fusion.py` is a numpy port of `lateral_fusion.cpp` /
+`longitudinal_fusion.cpp` (default `Config`, seeded), used only to draw. AutoSteer: the raw waypoints as dots and
+upstream's corridor of the RANSAC fit, an inset tracing the filtered path curvature against the driven one.
+AutoDrive: steering-wheel dial (raw / filtered / driven), the same as a 15 s trace, the filtered CIPO distance as a
+bar. AutoSpeed: the closest in-path box labelled with its road distance (`select_cipo`). Scenes `ba826f49` (arterial)
+and `d96782f8` (local road, two intersection turns), 25 s each; the cards state the limits above. Uploaded as card +
+media commits (no repackaging; built images unchanged): `changh95/auto_steer-p150@64c1894`, `auto_speed-p150@5b6db6d`,
+`auto_drive-p150@3cdbc3e`. `install_tt_tooling.sh` (anonymous, `--force-pull`) verifies all six checks at these revisions (2026-12-07).
+
 ## 5. Upstream notes (for the later PRs)
 
 - VisionPilot's AutoSpeed decode applies a sigmoid to the class outputs (`auto_speed.cpp post_process`, also the

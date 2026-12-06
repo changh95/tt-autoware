@@ -310,6 +310,22 @@ round's speed, the video re-rendered from `dev_eval/v8`). The packaged image, se
 passed the smoke test (trajectory ADE 0.0148 m to the shipped reference); `install_tt_tooling.sh` passes all six
 checks anonymously.
 
+### 5.8 The plan against the logged path (2026-12-06, owner: "logged path랑 너무 달라. 왜 이런거야?")
+
+The distance is the model's own, not the port's. On the 626 steps the p150 plan stays within 0.1-0.5 m of upstream's
+fp32 run on the RTX 5090 (98 steps of the two video scenes: at most 0.2-0.5 m, mostly under 0.1 m), and both are as
+far from the logged path: FDE 3 s / 5 s 1.90 / 5.14 m (fp32 1.90 / 5.14 m); upstream's card reports 2.02 / 5.56 m on
+all 117 val scenes (11,035 samples). Per scene FDE 5 s runs from 2.87 m (`04a39028`) to 6.63 m (`3a616875`). It is
+largest in turns and lane changes: the first video started both scenes in a turn (Frankfurt `ba2f9a7d`, right turn:
+FDE 5 s 13 m; Karlsruhe `9ffae20c`, left turn: 18 m) where the plan stays straight although the route raster
+(upstream's own shard, oracle route) shows the turn. The video also drew the whole 6.4 s plan against the 5 s of
+logged path that KITScenes' labels cover.
+
+New video (bundle `e8ef99c`): the plan is solid to 5 s and faint after, upstream's fp32 GPU plan is drawn on the
+camera too (it lies on the green), the bottom line gives the distance from the logged path at 5 s, scenes
+`ba826f49` (arterial) + `d96782f8` (local road, two turns), and the card states the model's own error next to the
+video. Uploaded as a card + media commit: `changh95/auto_e2e-p150@9645b81` (image unchanged, `e951b4f3b759`). `install_tt_tooling.sh` (anonymous, `--force-pull`) verifies all six checks at these revisions (2026-12-07).
+
 ## 6. KITScenes evaluation (12 scenes, 626 steps)
 
 The 12 scenes of the VisionPilot check (val in KITScenes v1 and v2, so not in AutoE2E's training split), through

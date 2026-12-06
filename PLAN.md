@@ -354,6 +354,8 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
     - 특징 conv를 HiFi3로(정확도 그대로, HiFi2는 박스 일치가 떨어져서 뺐다), lift·paint를 gather 가중합 커널 하나로(`tt/gws.py`, 표는 L1), polar 단계를 TILE permute로.
     - 장치 커널 시간 72.8 → 62.9 ms. API 장치 구간 Gather 84.3 → 74.7 ms, Python 호출 101 → 92 ms. Autoware 데모 왕복 Gather 121 → 114~119 ms. fp32 기준과의 일치도는 그대로다.
     - `changh95/METEOR-2-p150@97999e3`(이미지 `651f36f95935`)로 다시 올렸고, 카드 비디오는 그대로 둔다. 자세한 내용은 `docs/demo/meteor2.md` 5.2절.
+    - 카드 비디오 다시 녹화(2026-12-06 밤, 사용자 질문 "METEOR 2 데모 새로 찍은거 맞아?"): 그때까지 카드 비디오는 12-04 원본 빌드로 찍은 것이었다. 공개 이미지 `651f36f95935`로 다시 녹화했다(295/295 프레임, 왕복 128/122 ms, 장치 76 ms). `changh95/METEOR-2-p150@62cf971`. 자세한 내용은 `docs/demo/meteor2.md` 5.3절.
+    - PTQ 시험(2026-12-07, 사용자 질문 "PTQ를 해서라도 속도를 더 올려볼 수 없을까?"): bfp8/bfp4 가중치·LoFi·bfp8 활성값을 전체·층 그룹별로 시험했다. 최대 5.4 ms(8.6 %) 빨라지지만 모든 정확도 지표가 떨어지고(bfp8 가중치만으로 박스 일치율 98.6 → 91.2 %), bfp4는 모델이 망가지며, bfp8 활성값은 0.17 ms뿐이다. 채택하지 않음: 장치 시간이 계산량이나 바이트가 아니라 op 개수와 데이터 이동에 묶여 있다. 자세한 내용은 `docs/demo/meteor2.md` 5.4절.
   - Gather: 1,940만 파라미터. 카메라 보정값(K, T_cam_ego)을 입력으로 받고 GridSample로 BEV를 만든다. 다른 카메라 구성에서도 돈다(그 경우의 정확도는 측정된 적 없다).
   - NPU: 3.7억 파라미터이고 그중 3.5억이 고정 MatMul인 저랭크 lift 맵이다. 카메라 배치가 가중치 안에 들어 있어서 TIER IV DRS 8카메라 구성에서만 쓸 수 있다.
   - 지금 못 하는 것: METEOR 2 Nano(가중치 미공개. 나오면 별도 패키지로 한다. 입력이 카메라 1대 720×1280), KITScenes 미세조정판(가중치 비공개).
@@ -394,6 +396,7 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
     - 자세한 내용: `docs/demo/visionpilot.md`.
   - [x] HF 업로드(2026-12-05, 공개): 사용자 결정(2026-12-05): AutoSteer·AutoDrive 원본 가중치는 각 패키지 저장소 `weights/`에 둔다, 공개로 올린다.
   - 최적화와 재배포(2026-12-06 저녁, 사용자 요청 "나머지 Auto 시리즈의 model optimization 도 해주고, 호스트쪽 안 줄인거 있으면 그거도 줄여줘"): AutoSpeed 호스트 후처리를 임계값을 넘는 앵커만 계산하도록 바꿔 호출 10.6 → 6.6 ms(검출 결과 동일), AutoSteer 5.2 → 4.9 ms, AutoDrive 7.9 → 7.6 ms. 장치 쪽은 정밀도를 낮춰도(HiFi2) 2%밖에 안 줄어 그대로 둔다(op 개수가 병목). 세 카드에 KITScenes 데모 영상을 넣어 다시 올렸다(`auto_steer-p150@5b21240`, `auto_speed-p150@9319ce6`, `auto_drive-p150@08b189c`). 자세한 내용은 `docs/demo/visionpilot.md` 4.5절.
+  - 데모 영상 다시 만듦(2026-12-06 밤, 사용자: "AutoDrive 데모 보면 엄청 이상해", "AutoSteer 데모도 불안정"): 칩 출력은 CPU fp32와 프레임 단위로 같고, 흔들림은 모델 자체다. 영상이 원출력을 그대로 그린 것이 문제였다. upstream VisionPilot 후처리(RANSAC 경로 맞춤, particle filter, CIPO 판정)를 렌더러에 옮겨 upstream처럼 그렸고, 실제 주행 곡률과 나란히 보여 준다. 장면은 `ba826f49`(간선도로) + `d96782f8`(교차로 회전 2번). 한계: 반경 50 m 이하 회전에서 방향을 맞추는 비율 59 %(AutoSteer) / 66 %(AutoDrive), 직선은 문제없음. AutoDrive 입력을 C++ 방식(지면 호모그래피 C)으로 바꿔 봤지만 곡률이 나아지지 않아 크롭을 유지한다. 카드와 영상만 다시 올림(`auto_steer-p150@64c1894`, `auto_speed-p150@5b6db6d`, `auto_drive-p150@3cdbc3e`). 자세한 내용은 `docs/demo/visionpilot.md` 4.6절.
     - 리비전:
       - `changh95/auto_steer-p150@7d7fddc` (가중치 커밋 `c6f1e13`)
       - `changh95/auto_drive-p150@c147de1` (가중치 커밋 `541c0fd`)
@@ -429,6 +432,7 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
       - 장치: FFN·value·output 투영 가중치를 bf16으로, T8을 HiFi3으로. 장치 스텝 643 → 623 ms. 평가 v8: 제어값 중앙값 0.94%(이전 0.98%), ADE 5초 1.814 m.
       - 스트림 API 호출 0.86 → 0.73초(약 1.4 Hz), reset 호출 1.03 → 0.96초.
       - `changh95/auto_e2e-p150@13dd81e`(이미지 `e951b4f3b759`)로 다시 올렸다. 카드 비디오는 v8 평가로 다시 렌더링했다. 익명 설치 검증 6/6 통과.
+      - logged path와 차이(2026-12-06 밤, 사용자 질문): 모델 자체 오차다. 칩 = GPU fp32(차이 0.1~0.5 m), 둘 다 5초 FDE 5.14 m(upstream 공개 5.56 m). 영상이 6.4초 계획 전체를 5초 logged path와 비교했고, 두 장면 모두 회전으로 시작했다. 영상을 고쳐(5초까지 진하게, GPU 계획 표시, 5초 오차 표시, 장면 `ba826f49` + `d96782f8`) `changh95/auto_e2e-p150@9645b81`로 카드만 다시 올림. 자세한 내용은 `docs/demo/autoe2e.md` 5.8절.
       - cross-attention 커널은 compute(5.1 ms)와 reader(4.9 ms)가 둘 다 한계라 한쪽만 줄여서는 더 빨라지지 않는다. 자세한 내용은 `docs/demo/autoe2e.md` 5.7절.
       - 핵심: cross-attention을 칸 단위 커널 하나로(`msda_cm`), 커널 reader 루프·읽기 경량화, 꼭짓점 4개 한 번에 읽는 맵, 작업 순서(블록 우선), T8 합성곱 합치기, 업로드 형식, nav를 장치 실행과 겹치기.
       - 정확도(KITScenes 626스텝, GPU fp32 대비): 제어값 상대 L2 중앙값 0.918%(이전 0.926%), ADE 5초 1.814 m(fp32 1.815 m). 자세한 내용은 `docs/demo/autoe2e.md` 5.4절.

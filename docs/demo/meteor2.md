@@ -280,6 +280,55 @@ path ADE 0.047 m; NPU 5 of 5, 0.035 m) and ran the Autoware demo offscreen:
 | client round trip, median (p90) | 113.5 (139.5) / 119.4 (143.1) ms | 156.0 (182.5) / 154.9 (183.8) ms |
 | before this round (5.1) | 120.6 (150.8) / 123.0 (152.0) ms | 155.9 (182.1) / 161.2 (192.4) ms |
 
+### 5.3 Demo video re-recorded (2026-12-06, owner: "METEOR 2 데모 새로 찍은거 맞아?")
+
+The card still showed the recording of 2026-12-04 (image `0f13125974a6`). Re-recorded with the published image
+`tt-model/meteor-2-p150:651f36f95935` (`demo_session.sh gather --record` with `TTAW_M2_BUILT`; smoke test PASS first,
+5 of 5 boxes, path ADE 0.047 m), RViz in software GL on the same host:
+
+| | 2026-12-04 video | 2026-12-06 video |
+| --- | --- | --- |
+| camera sets processed, `valday` / `arterial_day` | 146 of 147 / 147 of 148 | 147 of 147 / 148 of 148 |
+| client round trip, median | 165.8 / 162.8 ms | 128.3 / 121.7 ms |
+| server total / device, median | 156 / 88 ms | 120.8 / 75.6 ms, 113.8 / 75.7 ms |
+
+Run `~/ttaw-phase0/logs/meteor/demo_20261206T140228Z` (58.2 s, 64.2 MB). Uploaded with the caption and
+`media/ATTRIBUTION.md` updated: `changh95/METEOR-2-p150@62cf971` (bundle `1ded8ee`). `install_tt_tooling.sh` (anonymous, `--force-pull`) verifies all six checks at these revisions (2026-12-07).
+
+### 5.4 Post-training quantization probe (2026-12-07, owner: "PTQ를 해서라도 속도를 더 올려볼 수 없을까?")
+
+On the p150 the PTQ formats are block floats: `bfloat8_b` / `bfloat4_b` (16 values share an exponent) for weights and
+activations, with a lower math fidelity (LoFi), no calibration set needed. Device profile of one Gather frame
+(`scripts/dev_prof.py`, now taking `METEOR2_CONV`) and the 295 demo frames against the fp32 CPU reference
+(`meteor2_ref.py --compare`), session `m25_ptq`:
+
+| feature convs (heads stay HiFi4, fp32 weights) | device ms | path vs fp32 (m) | lane | occupancy | box recall / precision | box centre (m) |
+| --- | --- | --- | --- | --- | --- | --- |
+| HiFi3, bf16 weights (published) | 62.86 | 0.048 | 99.7 % | 98.3 % | 98.6 / 97.0 % | 0.030 |
+| HiFi3, bfp8 weights | 62.46 | 0.245 | 98.5 % | 90.3 % | 91.2 / 89.8 % | 0.217 |
+| HiFi2, bfp8 weights | 60.21 | 0.262 | 98.5 % | 90.1 % | 89.2 / 90.9 % | 0.215 |
+| LoFi, bfp8 weights | 57.91 | 0.335 | 97.8 % | 86.2 % | 80.2 / 92.8 % | 0.193 |
+| LoFi, bfp4 weights | 57.46 | 7.13 | 75.5 % | 55.7 % | 23.9 / 81.2 % | 0.763 |
+
+Per group (LoFi + bfp8 weights on that group only; `METEOR2_CONV_RULES`, experiment knob, empty by default), and
+bfp8 activations out of the ResNet stages (`METEOR2_ACT_RULES`):
+
+| variant | device ms | path (m) | occupancy | box recall / precision |
+| --- | --- | --- | --- | --- |
+| ResNet stages | 61.00 | 0.148 | 95.5 % | 96.1 / 93.3 % |
+| stem conv only (bfp8, HiFi3) | 62.68 | 0.180 | 94.1 % | 93.4 / 92.0 % |
+| FPN + `f_x` | 62.08 | 0.075 | 96.0 % | 95.5 / 96.4 % |
+| 2D heads' convs (`ctx`, `depth`, `pp_mix`, `segproj`) | 61.77 | 0.161 | 95.6 % | 94.4 / 97.1 % |
+| BEV stage | 61.76 | 0.104 | 92.2 % | 89.7 / 97.4 % |
+| ResNet stages: bfp8 activations | 62.69 | 0.079 | 97.6 % | 97.7 / 96.2 % |
+| ResNet stages: bfp8 activations + LoFi bfp8 weights | 60.78 | 0.124 | 95.9 % | 95.8 / 93.6 % |
+
+Not adopted. The most a block-float PTQ buys is 5.4 ms (8.6 %) and it costs every agreement row (bfp4 breaks the
+model); each group alone gives 0.2-1.9 ms for 2-9 points of box recall or occupancy; bfp8 activations, which halve
+the bytes the convs move, give 0.17 ms. So the device time is neither math- nor byte-bound: it goes to the number of
+ops and their data-movement steps (halo, reshard, tilize; 264 profiled ops, convs 38.9 ms of 62.9 ms, the rest adds,
+layout changes, permutes and upsampling), as the earlier rounds found.
+
 ## 6. METEOR 1, Gather and NPU side by side; the demo form
 
 | | METEOR 1 (v157, `meteor-p150` `fast`) | METEOR 2 Gather | METEOR 2 NPU |
