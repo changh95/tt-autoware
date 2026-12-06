@@ -4,7 +4,7 @@
 #
 # USAGE
 #   scripts/autoware/run_meteor_demo.sh [--data demo|pandaset] [--seqs LIST] [--rate R] [--record] [--x11] [--size 1920x1080]
-#                                       [--fps 30] [--profile fast] [--model meteor|meteor2] [--form gather|npu]
+#                                       [--fps 30] [--profile fast] [--model meteor|meteor2] [--form gather|npu|megakernel]
 #                                       [--server-url URL] [--param K=V]... [--name ttaw-aw-meteor]
 #                                       [--keep] [--dry-run]
 #   --data demo      (default) AutowareFoundation/meteor-demo-scenes: TIER IV's own eight-camera rig, METEOR's domain, 5 Hz;
@@ -27,7 +27,7 @@
 #   --model M        meteor (changh95/meteor-p150, default) or meteor2 (changh95/METEOR-2-p150: the node sends the ego
 #                    inputs METEOR 2 takes, draws the 6 s path and the 3D occupancy); METEOR 1's --param defaults are
 #                    not sent to METEOR 2
-#   --form F         meteor2: the served form, gather (default) or npu; names the container tt-model-meteor-2-p150-<form>
+#   --form F         meteor2: the served profile, gather (default), npu or megakernel (gather with fused kernels); names the container tt-model-meteor-2-p150-<form>
 #   --server-url U   URL of the METEOR server from inside the container (default http://tt-model-meteor-p150-<profile>:20000)
 #   --keep           leave the container running at the end (default: stopped and removed)
 #   --dry-run        print what would run, touch nothing
@@ -105,7 +105,7 @@ esac
 case "$MODEL" in
   meteor) case "$PROFILE" in fast|accurate) ;; *) die "--profile must be fast or accurate" ;; esac
           SERVER="tt-model-meteor-p150-$PROFILE"; TTSERVE_NAME=meteor ;;
-  meteor2) case "$FORM" in gather|npu) ;; *) die "--form must be gather or npu" ;; esac
+  meteor2) case "$FORM" in gather|npu|megakernel) ;; *) die "--form must be gather, npu or megakernel" ;; esac
            PROFILE="$FORM"; SERVER="tt-model-meteor-2-p150-$FORM"; TTSERVE_NAME=METEOR-2 ;;
   *) die "--model must be meteor or meteor2" ;;
 esac
