@@ -393,6 +393,7 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
     - 패키지: tt-model 패키지 3개를 빌드했고, 패키지 이미지로 띄워 스모크 테스트를 셋 다 통과했다.
     - 자세한 내용: `docs/demo/visionpilot.md`.
   - [x] HF 업로드(2026-12-05, 공개): 사용자 결정(2026-12-05): AutoSteer·AutoDrive 원본 가중치는 각 패키지 저장소 `weights/`에 둔다, 공개로 올린다.
+  - 최적화와 재배포(2026-12-06 저녁, 사용자 요청 "나머지 Auto 시리즈의 model optimization 도 해주고, 호스트쪽 안 줄인거 있으면 그거도 줄여줘"): AutoSpeed 호스트 후처리를 임계값을 넘는 앵커만 계산하도록 바꿔 호출 10.6 → 6.6 ms(검출 결과 동일), AutoSteer 5.2 → 4.9 ms, AutoDrive 7.9 → 7.6 ms. 장치 쪽은 정밀도를 낮춰도(HiFi2) 2%밖에 안 줄어 그대로 둔다(op 개수가 병목). 세 카드에 KITScenes 데모 영상을 넣어 다시 올렸다(`auto_steer-p150@5b21240`, `auto_speed-p150@9319ce6`, `auto_drive-p150@08b189c`). 자세한 내용은 `docs/demo/visionpilot.md` 4.5절.
     - 리비전:
       - `changh95/auto_steer-p150@7d7fddc` (가중치 커밋 `c6f1e13`)
       - `changh95/auto_drive-p150@c147de1` (가중치 커밋 `541c0fd`)
