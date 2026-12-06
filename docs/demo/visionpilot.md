@@ -109,9 +109,9 @@ images (OpenCV 4.11 on both sides); AutoDrive on consecutive pairs (t-1, t). All
 | | AutoSteer | AutoSpeed | AutoDrive pair | AutoDrive stream |
 | --- | --- | --- | --- | --- |
 | traced graph (replay) | 2.5 ms | 3.5 ms | 4.2 ms | not timed alone |
-| network call on a KITScenes frame (upload, device, readback, host tail), median over 12 scenes | 5.2 ms | 10.6 ms | 7.9 ms | 4.5 ms |
+| network call on a KITScenes frame (upload, device, readback, host tail), median over 12 scenes | 4.9 ms | 6.6 ms | 7.6 ms | 4.3 ms |
 
-The three networks on one chip take about 20 ms per frame (with the stream form), far inside VisionPilot's 10 Hz.
+The three networks on one chip take about 16 ms per frame (with the stream form; 20 ms before section 4.5), far inside VisionPilot's 10 Hz.
 
 ### 4.3 Serving
 
@@ -158,6 +158,18 @@ The fast tail gives the same detections as the full numpy tail on all 4,210 KITS
 1.2e-4 px: the full tail's BLAS matmul rounds by row position, the fast one sums the 16 bins in order). Device side:
 the graphs are bound by op count, not by the math: HiFi2 convs gain 0.04-0.08 ms per network (2 %), a two-stage
 `mean` (the 128 x 256 map's mean runs on one core) was slower (375 -> 478 us); both dropped.
+
+Republished 2026-12-06 evening with the cards' KITScenes demo videos (`media/<pkg>_kitscenes_demo.mp4`, two val scenes
+`9ffae20c` and `d7b1c9c6`, 25 s each, drawn from the device outputs of `tests/dev_kitscenes.py --save`; sources and
+licences in each repo's `media/ATTRIBUTION.md`):
+
+| package (HF revision) | image | network call on a KITScenes frame, median (before) |
+| --- | --- | --- |
+| `changh95/auto_steer-p150@5b21240` | `tt-model/auto_steer-p150:5f0d4fe5e6fb` | 4.9 ms (5.2) |
+| `changh95/auto_speed-p150@9319ce6` | `tt-model/auto_speed-p150:84f65f24ef5b` | 6.6 ms (10.6) |
+| `changh95/auto_drive-p150@08b189c` | `tt-model/auto_drive-p150:ab70cfc8e062` | 7.6 ms pair, 4.3 ms stream (7.9, 4.5) |
+
+Each packaged image passed `bin/built_smoke.sh` (served as `tt-model serve` starts it, weights from Hugging Face).
 
 ## 5. Upstream notes (for the later PRs)
 
