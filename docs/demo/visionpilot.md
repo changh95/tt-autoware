@@ -141,6 +141,24 @@ drops the self-referencing `base_model` that tt-model writes when the weights re
 `tt-model push <stage> --public`. After the push, `scripts/tt/install_tt_tooling.sh --skip-cli --models "changh95/auto_steer-p150 changh95/auto_drive-p150 changh95/auto_speed-p150"` (pinned to the three revisions above) pulled
 the three packages and verified them: tag, recorded image id, `build_info.json` and OCI config all match (2026-12-05).
 
+### 4.5 Optimization round (2026-12-06, owner: "나머지 Auto 시리즈의 model optimization 도 해주고, 호스트쪽 안 줄인거
+있으면 그거도 줄여줘")
+
+Where a call's time went (`tests/dev_breakdown.py`, golden sample 0, median of 30): the device replay is 2.5 / 3.5 /
+4.3 ms; AutoSpeed spent 5.6 ms more on the host (packed readback of 10,752 anchors x 68 channels in float32 0.8 ms,
+the NCHW unpack 0.9 ms, the numpy tail 3.8 ms, decode + NMS 0.4 ms).
+
+| change (bundle `visionpilot-p150`) | before | after |
+| --- | --- | --- |
+| AutoSpeed's host tail for the anchors over the class threshold only (`outputs.AutoSpeedRows`, straight from the cut rows, no unpack): the class rows of all anchors through the sigmoid and the threshold, the DFL softmax / expectation and the box only for the anchors that pass, in a fixed summation order | API call 10.6 ms (postprocess 3.1 ms) | 6.4 ms (0.5-1.4 ms) |
+| the s2d4 input pack as one strided copy of 12-byte items | 0.63 ms | 0.38 ms |
+| `host.fastio` (strict base64, OpenCV JPEG decode; earlier today) | request decode 19.6 ms | 7.0 ms |
+
+The fast tail gives the same detections as the full numpy tail on all 4,210 KITScenes frames (boxes within
+1.2e-4 px: the full tail's BLAS matmul rounds by row position, the fast one sums the 16 bins in order). Device side:
+the graphs are bound by op count, not by the math: HiFi2 convs gain 0.04-0.08 ms per network (2 %), a two-stage
+`mean` (the 128 x 256 map's mean runs on one core) was slower (375 -> 478 us); both dropped.
+
 ## 5. Upstream notes (for the later PRs)
 
 - VisionPilot's AutoSpeed decode applies a sigmoid to the class outputs (`auto_speed.cpp post_process`, also the

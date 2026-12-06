@@ -3,9 +3,9 @@
 Status (2026-12-06): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
 than upstream's own bf16 run** on 12 KITScenes scenes (626 steps; section 6). Python API, HTTP server and the
 tt-model package are built and pass their smoke tests; the package is public on Hugging Face
-(`changh95/auto_e2e-p150@2f4b96a`, republished 2026-12-06 with the third round's build and the KITScenes demo video
-on its card). Speed after three optimization rounds (sections 5.4-5.6): **0.64 s of device replay per step, 0.86 s
-per streaming API call** (first port: 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150`
+(`changh95/auto_e2e-p150@13dd81e`, republished 2026-12-06 evening with the fourth round's build and the KITScenes
+demo video on its card). Speed after four optimization rounds (sections 5.4-5.7): **0.62 s of device replay per step,
+0.73 s per streaming API call** (first port: 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150`
 (local git). Package name: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
 (owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
 
@@ -265,6 +265,50 @@ over-state small kernels by their ~1.7 ms launch cost; the device profile is the
 KITScenes 12 scenes / 626 steps with this build (`dev_eval/v6`, vs GPU fp32): controls rel L2 median 0.98 % (round
 2 0.97 %, upstream bf16 1.40 %), p95 4.35 %, max 12.1 %; 5 s trajectory median 3.43 cm; ADE 1 / 3 / 5 s 0.136 /
 0.708 / 1.814 m (fp32 0.137 / 0.708 / 1.815).
+
+### 5.7 Fourth round: the host side and the precision of the linears (2026-12-06, owner: "호스트쪽 안 줄인거 있으면
+그거도 줄여줘")
+
+Tools added: `tests/dev_step_prof.py` (device profile of every block of a step, each ttnn call / conv attributed to
+its calling function: the step's 632 ms of kernel time are the 8 BEV frames 511 ms, T8 69 ms, the image branch 35 ms,
+the front fusion 10 ms, the map fusion 7 ms), `tests/host_cm_fast.py`, `tests/host_prep.py` (host-only exactness
+checks).
+
+Host (the same outputs: `dev_eval/v7` equals `v6` bit for bit on all 626 steps, the API equals the runner):
+
+| change | before | after |
+| --- | --- | --- |
+| the step as two traces: `step_img` (the image branch) starts as soon as the images are up, `step_bev` (the frames) when the host has the geometry | geometry before the device starts | geometry hidden behind the image branch |
+| `cm_geometry_fast`: the reference einsum, then per-coordinate contiguous passes, a 4-byte view for the visibility, int8 slot counts (bit for bit on 5,634 geometries) | 34 ms per frame | 18 ms |
+| camera preprocessing per channel plane on the host pool (numpy's broadcasting over a 3-wide last axis was the cost; bit for bit) | front 65 ms, side 15 ms | 17 / 6 ms |
+| the fused BEV read as bf16 and handed to the planner as is (it converts only the rows it samples) | 21.6 ms read + conversion | ~3 ms |
+| `host.fastio` (strict base64, OpenCV JPEG decode) for the server's request images | PIL | as METEOR 2 / VisionPilot |
+
+Device precision (one step replay; each candidate on the golden sample first, then the set on the 626 steps):
+
+| change | step replay | note |
+| --- | --- | --- |
+| start | 643 ms | |
+| bf16 weights in the FFN | -10 ms | HiFi2 there gains nothing more |
+| bf16 weights in the value / output projections | -3 / -2 ms | |
+| T8 convs at HiFi3 | -9 ms | HiFi2: -18 ms, but controls median 0.98 -> 1.09 % (round 3) |
+| all four (`dev_eval/v8`) | 623 ms | controls median 0.94 %, p95 4.27 %, ADE 5 s 1.8141 m: the same agreement |
+| tried: `msda_cm` at HiFi3 | +2 ms | no gain inside the step |
+
+Where `msda_cm` stands (`tests/dev_cm_probe.py`, layer 1): the kernel 5.33 ms, its compute alone 5.12 ms (of which
+tilize ~0.95 ms, products ~0.76 ms, packs ~0.6 ms, the fused projection / softmax / weights ~2.0 ms, fixed cost 1.7 ms),
+its readers alone 4.92 ms: both halves bound it, so neither alone gives more.
+
+| | round 3 (5.6) | round 4 |
+| --- | --- | --- |
+| device replay per step | 0.64 s | 0.62 s |
+| streaming API call (preprocess / device / postprocess) | 0.86 s (0.13 / 0.71 / 0.02) | 0.73 s (0.05 / 0.65 / 0.03) |
+| API call after a reset | 1.03 s | 0.96 s |
+
+Republished as `changh95/auto_e2e-p150@13dd81e` (image `tt-model/auto_e2e-p150:e951b4f3b759`; card: eval v8, the
+round's speed, the video re-rendered from `dev_eval/v8`). The packaged image, served as `tt-model serve` starts it,
+passed the smoke test (trajectory ADE 0.0148 m to the shipped reference); `install_tt_tooling.sh` passes all six
+checks anonymously.
 
 ## 6. KITScenes evaluation (12 scenes, 626 steps)
 

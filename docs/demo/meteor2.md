@@ -1,6 +1,7 @@
 # METEOR 2: CPU reference, p150 port and Autoware demo
 
-Status, 2026-12-06, Machine 1 (republished with host optimizations: section 5.1). Both forms of METEOR 2 run on the
+Status, 2026-12-06, Machine 1 (republished with host optimizations, section 5.1, then with the device round, section
+5.2: `changh95/METEOR-2-p150@97999e3`). Both forms of METEOR 2 run on the
 p150 and in the Autoware demo
 (`run_meteor_demo.sh --model meteor2 --form gather|npu`); **the demo form is Gather** (section 6). The package is
 public on Hugging Face as [`changh95/METEOR-2-p150`](https://huggingface.co/changh95/METEOR-2-p150), with the Gather
@@ -245,6 +246,39 @@ ADE 0.039 m; NPU 5 of 5, 0.037 m) and ran the Autoware demo offscreen (`demo_ses
 | before this round (offscreen, Gather) | 153 / 155 ms | |
 
 `install_tt_tooling.sh` passes all six checks anonymously.
+
+### 5.2 Device round (2026-12-06, owner: "METEOR 2 모델의 최적화")
+
+Device profile first (`scripts/dev_prof.py`: one eager frame under the device profiler, every conv / ttnn call
+followed by a profiler dump, so each program is attributed to its call): 72.8 ms of kernel time per Gather frame, of
+which convs 41 ms, residual adds 6.5 ms, layout conversions 6.3 ms, the lift / paint gathers 6.0 ms, the polar
+permutes 2.9 ms.
+
+| change | device kernel time per frame | agreement with the fp32 CPU network (295 frames, no route) |
+| --- | --- | --- |
+| start | 72.8 ms | path 0.049 m, same best 99.0 %, light 99.7 %, lane 99.73 %, occupancy 98.25 %, boxes 98.6 / 96.7 % |
+| feature convs at HiFi3 (`METEOR2_CONV`; heads stay HiFi4) | -2.3 ms | the same (path 0.048 m, light 100 %, boxes 98.6 / 97.0 %) |
+| tried: HiFi2 | -4.5 ms | boxes of the CPU found 98.6 -> 96.0 %, light 99.7 -> 98.3 %: dropped (the convs are not bound by the math) |
+| the lift and the paint as one gather + weighted-sum kernel each (`tt/gws.py`, `kernels/gws_*.cpp`: per block of 32 cells the reader gathers each tap's table rows, the compute tilizes them and sums `diag(w_t) @ rows_t` in fp32 DEST): no table pad, no gathered copy, no channel-repeated weight table, no tap sum | lift 6.0 -> 1.6 ms, paint 2.0 -> 0.7 ms | the same; vs fp64 the kernel is more precise than the op chain (1.7e-3 vs 2.3e-3 relative) |
+| the gather tables in L1 (random 64 / 128-byte row reads) | lift 0.5 ms, paint 0.3 ms | the same outputs |
+| the polar stage's per-column layout by a TILE permute (no untilize, RM permute, tilize) | polar 6.0 -> 3.6 ms | the same products bit for bit |
+| **all** | **62.9 ms** | path 0.048 m, same best 99.0 %, light 100 %, lane 99.74 %, occupancy 98.27 %, boxes 98.6 / 97.0 % |
+
+The NPU form takes the HiFi3 convs only (its lift is the low-rank matmuls): device 112.6 -> 110.4 ms through the API,
+agreement unchanged (path 0.051 m, same best 99.3 %, boxes 98.5 / 96.2 %).
+
+Through the Python API on the 295 frames (`eval_scenes.py`, session `m24`), median / p90: Gather device 84.3 -> 74.7
+ms, `model()` call 101 / 118 -> 92 / 111 ms; NPU device 112.6 -> 110.7 ms, call 128 / 147 -> 127 / 150 ms.
+
+Republished as `changh95/METEOR-2-p150@97999e3` (image `tt-model/meteor-2-p150:651f36f95935`; card speed and agreement
+rows updated, the demo video kept). The packaged image passed the smoke test for both profiles (Gather 5 of 5 boxes,
+path ADE 0.047 m; NPU 5 of 5, 0.035 m) and ran the Autoware demo offscreen:
+
+| | Gather | NPU |
+| --- | --- | --- |
+| frames processed, `valday` / `arterial_day` | 147 of 147 / 148 of 148 | 147 of 147 / 148 of 148 |
+| client round trip, median (p90) | 113.5 (139.5) / 119.4 (143.1) ms | 156.0 (182.5) / 154.9 (183.8) ms |
+| before this round (5.1) | 120.6 (150.8) / 123.0 (152.0) ms | 155.9 (182.1) / 161.2 (192.4) ms |
 
 ## 6. METEOR 1, Gather and NPU side by side; the demo form
 
