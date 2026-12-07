@@ -362,6 +362,63 @@ The remaining device time is the convolutions (about 38 ms) and the residual add
 bound by DRAM traffic on 8 x 162 x 288 x 64-128 maps; going further needs hand-written conv kernels that keep the
 maps in L1 across layers (a fused stem conv + max pool, a persistent BEV-stage kernel).
 
+### 5.6 Hand-written conv kernels in the `megakernel` profile (2026-12-07, owner: "응 진행해")
+
+The next level of 5.5: the convolutions themselves as kernels (`tt/fused.py`, `ttnn.generic_op`), still behind
+`METEOR2_FUSED=1` (`METEOR2_FUSED_STEM=0` / `METEOR2_FUSED_C3=0` turn either back to ttnn):
+
+- `stem`: the space-to-depth stem (conv 4x4 on 12 channels, bias, ReLU) and the 3x3 / s2 max pool as one kernel. Per
+  pool row, two conv rows of 32 pool columns at the pool window's three positions (2j-1, 2j, 2j+1) are one matmul: K
+  = the 6 input pixels of each input row (72 values), a constant 1 whose weight row is the bias and a column-0 mask
+  whose weight is -2^20 (the conv at x = -1 does not exist); the max over positions and rows runs in fp32 DEST, the
+  ReLU after it, one bf16 rounding. The 191 MB conv map never leaves L1. It reads the uploaded space-to-depth image
+  rows `[N*H, W*12]` directly, so the serving path also drops the reshape to pixel rows.
+- `conv3x3`: `act(conv3x3(x) + b (+ residual))`, stride 1, pad 1, on TILE NHWC maps whose width is a multiple of 32
+  (the 8 x 162 x 288 image maps). Per input row the reader reads the centre tiles and builds the 1-pixel-shifted
+  copies in L1 by face-row copies (the missing pixel from the neighbour tile, 0 at the border); the bias comes in
+  through a ones tile, the residual through identity rows of the weight matrix, so the whole block (3 column tiles x
+  2 channel tiles per `matmul_block`) accumulates in fp32 DEST and is rounded once. Used for the `stem.4` blocks,
+  the `f_x`, `pp_mix` and `depth_x` residual blocks (the add inside the second conv) and `ctx.0` + `depth.0` (both
+  128 -> 96 on `fx`: one 128 -> 192 pass, two outputs).
+
+| step (bundle commit) | device ms (`dev_prof.py`) | API device / `model()` median | agreement with fp32 (box recall both ways, occupancy, path) |
+| --- | --- | --- | --- |
+| 5.5, published | 52.77 | 64.7 / 81.5 ms | 98.6 / 97.0 %, 98.27 %, 4.8 cm |
+| 4 (`373f3c3`): `stem` (8.73 -> 0.94 ms eager, conv + pool) | 46.68 | 56.6 / 73.7 ms | 98.6 / 96.8 %, 98.26 %, 4.8 cm |
+| 5 (`84e0604`): `conv3x3` (1.5-2.3x per conv, lower error than ttnn's conv + add) | 41.86 | 52.5 / 68.7 ms | 98.6 / 97.2 %, 98.30 %, 4.7 cm |
+| 6 (`d1ab19c`): 3 column tiles per matmul block, `ctx.0` + `depth.0` in one pass | 40.68 | 50.7 / 66.9 ms | same as step 5 |
+
+The kernels round less often than ttnn's chains (one bf16 rounding per kernel instead of one per op), so the outputs
+are no longer bit for bit those of `gather`; against float64 the stem's mean error is the same as ttnn's conv + pool
+(0.00056) and `conv3x3`'s is the same or lower (with a residual 0.00085 vs 0.00111).
+
+What limits the convs now: with the reader's L1 copies switched off nothing changes, with the matmuls switched off
+the 128-channel conv still takes 63 % of its time. The 162 x 288 convs are DRAM-bound (one 128-channel map read and
+written: 192 MB at about 300 GB/s), so the next step is keeping the intermediate maps in L1 (both convs of a residual
+block in one kernel). ttnn has nothing better for `l3` (256 channels at 41 x 72, 1.05 ms per conv, two thirds of it
+DRAM slicing): every L1 configuration fails to allocate, height / width slicing and larger activation blocks are
+slower (`bench_conv3.jsonl`).
+
+Built and published as `changh95/METEOR-2-p150@5f6806d` (image `tt-model/meteor-2-p150:2c632a5e61c3`, bundle
+`67e4b47`); the card's `megakernel` column, its demo video and the bit-for-bit row were redone. Every profile passed
+the package smoke test with the built image (shipped sample: 5 of 5 boxes; path ADE / lane cells equal:
+`megakernel` 0.043 m / 99.45 %, `gather` 0.047 m / 99.43 %, `npu` 0.035 m / 98.56 %) and ran the Autoware demo,
+295 of 295 frames each:
+
+| profile | round trip, median (`valday` / `arterial_day`) | server device, median |
+| --- | --- | --- |
+| `megakernel` (recorded: the card's new video) | 102.5 / 98.4 ms | 51.6 / 51.8 ms |
+| `gather` | 116.0 / 114.8 ms | 75.3 / 75.2 ms |
+| `npu` | 154.7 / 156.3 ms | 112.2 / 112.3 ms |
+
+With the device at 52 ms, the host side is now a large share of the round trip (decode, preprocess, the box decode
+and ego MLPs, the response JSON, the Autoware client; RViz recording on the same host slows the host parts).
+
+Chip incident: the first `conv3x3` deadlocked (its input rows sat in CB slots by image row % 4, which collides at
+the boundary of two segments on one core); after `docker stop` of the dev container the chip stayed unusable (even
+device open hung) and needed a reset, which the owner allowed. Since then every new kernel's CB protocol is simulated
+in Python first (the simulator reproduces that deadlock), then run on small shapes with the watcher, then at full size.
+
 ## 6. METEOR 1, Gather and NPU side by side; the demo form
 
 | | METEOR 1 (v157, `meteor-p150` `fast`) | METEOR 2 Gather | METEOR 2 NPU |
