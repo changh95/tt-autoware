@@ -389,6 +389,10 @@ The next level of 5.5: the convolutions themselves as kernels (`tt/fused.py`, `t
 | 6 (`d1ab19c`): 3 column tiles per matmul block, `ctx.0` + `depth.0` in one pass | 40.68 | 50.7 / 66.9 ms | same as step 5 |
 | 7 (`860ae84`): the `l3.0` / `l4.0` 1x1 stride-2 projections as a row gather (`gather_add` on the even rows and columns) + one `ttnn.linear` (the conv spent 0.92 of its 1.07 ms preparing its DRAM-sliced input) | 39.43 | 49.5 / 66.2 ms | 98.5 / 97.0 %, 98.30 %, 4.7 cm |
 | 8 (`cb6e806`): the four `l3` 3x3 convs as two half-channel convs each on ttnn's L1 path + a concat (with half the weights per core L1 fits; 1.05 -> 0.40 ms per conv) | 36.74 | 46.8 / 63.0 ms | same as step 7 |
+| 9 (`13a4d27`): `pointwise_softmax`: `depth.1` + softmax(64) + bf16, and `seg2d` + softmax(32) -> `segproj` + `ctx.1` + add, one kernel each (row max by FPU reduce, exp / reciprocal / products on the SFPU in fp32, row sums by a matmul with an all-ones tile); 12x / 3.6x lower error than ttnn's softmax | 34.26 | 44.0 / 60.1 ms | 98.5 / 98.2 %, 98.43 %, 4.2 cm (same candidate 99.3 %) |
+| 10 (`1815fec`): `l2.0.conv1` on the L1 path (0.87 -> 0.37 ms); `box_rows`: the K-split 1x1 box head with fp32 weights in one pass, the writer cutting out the two heat rows (1.91 -> 0.37 ms) | 32.78 | 42.7 / 59.3 ms | same as step 9 |
+| 11 (`40ede0b`): lane argmax split over two RISCs (1.11 -> 0.68 ms, still exact); `gipm_proj.1` computed inside the `a13` gather + add | 31.96 | 41.9 / 58.1 ms | same (lane 99.75 %) |
+| 12 (`bf3bcc2`): `lat1` computed inside the image FPN's gather + add | 31.13 | 40.9 / 58.2 ms | 98.8 / 98.4 %, 98.43 %, 4.2 cm |
 
 The kernels round less often than ttnn's chains (one bf16 rounding per kernel instead of one per op), so the outputs
 are no longer bit for bit those of `gather`; against float64 the stem's mean error is the same as ttnn's conv + pool
@@ -419,6 +423,13 @@ passed the smoke test again and the megakernel recording (the card's video, 295 
 91.7 / 98.8 ms, server 85.3 / 92.9 ms, device 50.2 / 50.5 ms (`gather`: 114.9 / 112.2 ms, device 75.5 ms). The same
 video replaces the 2026-12-03 Gather video in the GitHub release `demo-videos`
 (`meteor2_megakernel_tt_p150_tier4_demo_scenes.mp4`). Step 8 came after that build and is not published yet.
+
+Republished after step 11: `changh95/METEOR-2-p150@373717f` (image `tt-model/meteor-2-p150:98b08c616e91`, bundle
+`738942e`; anonymous verify OK). Smoke test with the built image: all three profiles pass (`megakernel`: 5 of 5
+boxes, lane cells 99.45 %, sample path ADE 0.071 m against 0.047 m for `gather`, while on the 295 demo frames its
+path is closer to the fp32 reference than `gather`'s, 4.2 vs 4.8 cm). The megakernel recording (the card's and the
+release's video) gave round trip 87.1 / 88.8 ms, server 81.2 / 80.8 ms, device 43.4 / 43.2 ms (`gather`:
+111.9 / 116.5 ms, device 75.4 ms; `npu`: 153.0 / 161.9 ms). Step 12 came after that build.
 
 With the device at 52 ms, the host side is now a large share of the round trip (decode, preprocess, the box decode
 and ego MLPs, the response JSON, the Autoware client; RViz recording on the same host slows the host parts).
