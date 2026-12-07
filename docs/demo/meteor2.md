@@ -387,6 +387,8 @@ The next level of 5.5: the convolutions themselves as kernels (`tt/fused.py`, `t
 | 4 (`373f3c3`): `stem` (8.73 -> 0.94 ms eager, conv + pool) | 46.68 | 56.6 / 73.7 ms | 98.6 / 96.8 %, 98.26 %, 4.8 cm |
 | 5 (`84e0604`): `conv3x3` (1.5-2.3x per conv, lower error than ttnn's conv + add) | 41.86 | 52.5 / 68.7 ms | 98.6 / 97.2 %, 98.30 %, 4.7 cm |
 | 6 (`d1ab19c`): 3 column tiles per matmul block, `ctx.0` + `depth.0` in one pass | 40.68 | 50.7 / 66.9 ms | same as step 5 |
+| 7 (`860ae84`): the `l3.0` / `l4.0` 1x1 stride-2 projections as a row gather (`gather_add` on the even rows and columns) + one `ttnn.linear` (the conv spent 0.92 of its 1.07 ms preparing its DRAM-sliced input) | 39.43 | 49.5 / 66.2 ms | 98.5 / 97.0 %, 98.30 %, 4.7 cm |
+| 8 (`cb6e806`): the four `l3` 3x3 convs as two half-channel convs each on ttnn's L1 path + a concat (with half the weights per core L1 fits; 1.05 -> 0.40 ms per conv) | 36.74 | 46.8 / 63.0 ms | same as step 7 |
 
 The kernels round less often than ttnn's chains (one bf16 rounding per kernel instead of one per op), so the outputs
 are no longer bit for bit those of `gather`; against float64 the stem's mean error is the same as ttnn's conv + pool
@@ -410,6 +412,13 @@ the package smoke test with the built image (shipped sample: 5 of 5 boxes; path 
 | `megakernel` (recorded: the card's new video) | 102.5 / 98.4 ms | 51.6 / 51.8 ms |
 | `gather` | 116.0 / 114.8 ms | 75.3 / 75.2 ms |
 | `npu` | 154.7 / 156.3 ms | 112.2 / 112.3 ms |
+
+Republished after step 7 at the owner's request ("일단 지금 상태에서 데모 영상도 최신거로 업데이트해줘"):
+`changh95/METEOR-2-p150@bb9b0a7` (image `tt-model/meteor-2-p150:5a87f61440b4`, bundle `b3039c2`); all three profiles
+passed the smoke test again and the megakernel recording (the card's video, 295 of 295 frames) gave round trip
+91.7 / 98.8 ms, server 85.3 / 92.9 ms, device 50.2 / 50.5 ms (`gather`: 114.9 / 112.2 ms, device 75.5 ms). The same
+video replaces the 2026-12-03 Gather video in the GitHub release `demo-videos`
+(`meteor2_megakernel_tt_p150_tier4_demo_scenes.mp4`). Step 8 came after that build and is not published yet.
 
 With the device at 52 ms, the host side is now a large share of the round trip (decode, preprocess, the box decode
 and ego MLPs, the response JSON, the Autoware client; RViz recording on the same host slows the host parts).
@@ -440,7 +449,8 @@ that can take another rig, such as KITScenes, if that becomes the demo data. The
 ## 7. Next steps
 
 Done on 2026-12-04: the package is published (section 4) and the Gather video is in the GitHub release `demo-videos`
-(`meteor2_gather_tt_p150_tier4_demo_scenes.mp4`, next to METEOR 1's) and on the model card.
+next to METEOR 1's and on the model card; since 2026-12-07 both show the `megakernel` recording (5.6;
+`meteor2_megakernel_tt_p150_tier4_demo_scenes.mp4` replaced `meteor2_gather_tt_p150_tier4_demo_scenes.mp4`).
 
 1. Optional, with the owner at the machine (a hang would take the shared chip down): custom device kernels for the
    lift and the polar product (about 4 ms). The server's JPEG decode is done (section 5.1: 19 -> 2.4 ms).
