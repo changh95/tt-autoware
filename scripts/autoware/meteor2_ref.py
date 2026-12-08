@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""meteor2_ref.py - METEOR 2 (both forms) with onnxruntime on the CPU over the TIER IV demo scenes: the reference that
+"""meteor2_ref.py - METEOR 2 (both forms) with onnxruntime on the CPU over the TIER IV demo scenes (AutowareFoundation/
+meteor-demo-scenes at tag v1.0, all six scenes by default; the 10 Hz 1280x720 main revision is not what the models
+run at): the reference that
 the p150 port (changh95/METEOR-2-p150) and the Autoware demo are checked against, and the first accuracy comparison
 of the two forms. No chip, no ROS, no network.
 
   ~/ttaw-phase0/venv/meteor2-ref/bin/python -B scripts/autoware/meteor2_ref.py \
-      [--forms gather npu] [--scenes valday arterial_day] [--route none recorded] [--frames N] [--threads 8]
+      [--forms gather npu] [--scenes valday arterial_day valcurve fast highway_day mountain_day] [--route none recorded] [--frames N] [--threads 8]
 
   ... meteor2_ref.py --compare <run A>/outputs/gather_none <run B>/outputs/npu_none [--json FILE]
       agreement of two saved output sets frame by frame (two forms, two runs, or later the p150 against this CPU run)
@@ -204,7 +206,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model-dir", default=DEF_MODEL_DIR)
     ap.add_argument("--scenes-root", default=DEF_SCENES_ROOT)
-    ap.add_argument("--scenes", nargs="+", default=["valday", "arterial_day"])
+    ap.add_argument("--scenes", nargs="+",          # meteor-demo-scenes v1.0: validation day, then training recordings
+                    default=["valday", "arterial_day", "valcurve", "fast", "highway_day", "mountain_day"])
     ap.add_argument("--forms", nargs="+", choices=M2.FORMS, default=list(M2.FORMS))
     ap.add_argument("--route", nargs="+", choices=ROUTE_MODES, default=list(ROUTE_MODES))
     ap.add_argument("--frames", type=int, default=0, help="first N frames of each scene (0 = all)")

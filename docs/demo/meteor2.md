@@ -439,6 +439,50 @@ the boundary of two segments on one core); after `docker stop` of the dev contai
 device open hung) and needed a reset, which the owner allowed. Since then every new kernel's CB protocol is simulated
 in Python first (the simulator reproduces that deadlock), then run on small shapes with the watcher, then at full size.
 
+### 5.7 Step 13 published, BEV convs (2026-12-08, owner: "megakernel 로 해서 영상 찍어서 model card에 올려줘", "계속 최적화 해줘")
+
+| step | change | profiler device time |
+| --- | --- | --- |
+| 13 (`a3cf238`) | `polar_rm`: the depth softmax and the `pp_mix` conv write their outputs row-major (pack untilize); the polar kernel reads 4 columns per 512 B, tilizes them side by side and accumulates P^T C with `matmul_block` (1.29 -> 0.43 ms, outputs bit for bit as step 12) | 30.28 ms |
+| 14 (`a527754`, not published) | `conv3x3` on even widths that are not a multiple of 32 (the 400 x 250 BEV maps): whole stored tiles staged with aligned reads and shifted in L1 (row-run DRAM reads were 2x slower); bit for bit the aligned kernel on the zero-padded map; used for `fuse`, `det.0`, `det.1`, `traj.0` | 29.95 ms |
+
+Published: `changh95/METEOR-2-p150@cc1ce3f` (image `8d4c71691f63`), then `@b0ec7e6` (image `b67417f476ee`, section
+5.8's fix); the card is rendered from a worktree of the published commit (`published-step13`) while main moves on.
+The megakernel recording (card and release video) gave round trip 84.4 / 88.8 ms, server 78.8 / 80.4 ms, device
+40.7 / 40.9 ms; all three profiles passed the smoke test and the demo.
+
+Work in progress on main (validated on small shapes only): 48-channel convs (weights zero-padded to 64), dilation 2
+(`det.2`, `seg_x1`), and `up2_tile`, an up-sampling kernel on TILE maps (0/1 selection matrix x staged input tiles).
+Chip incidents: a profiler test stopped by its deadline (`docker stop`) left the chip unusable; a dilation-2 conv with
+a residual deadlocked (the residual ring needs dilation + 1 blocks: the reader reserves output row y's block before it
+pushes input row y, and output row y waits for input row y + 2; the small tests had one output row per core and never
+reached it). The owner allowed a reset each time. The simulator now models the residual ring with the real
+reserve / push order (it reproduces the deadlock), and the small tests run several rows per core.
+
+### 5.8 Benchmark on `meteor-demo-scenes` v1.0, six scenes (2026-12-08, owner: "METEOR 2의 벤치마크는 meteor-demo-scenes 데이터셋으로 바꿔줘")
+
+The dataset's main revision moved to 10 Hz, 1280x720 on 2026-12-08; its tag `v1.0` (`bd5f94d`) keeps the 5 Hz,
+768x432 frames the released models run at, and its README points there for them. The benchmark uses `v1.0`, all six
+scenes: the validation day (`valday`, `arterial_day`, `valcurve` night expressway, `fast` dusk expressway; 590
+frames) and two training recordings (`highway_day`, `mountain_day`; 294 frames, reported apart). The fp32 CPU
+reference (`meteor2_ref.py`, now defaulting to the six scenes) of both forms was run on the four new scenes; the p150
+side is `eval_scenes.py` (same default) with the published code.
+
+| four validation-day scenes, 590 frames | `gather` | `megakernel` | `npu` |
+| --- | --- | --- | --- |
+| same chosen candidate / traffic light as the reference | 99.2 / 100 % | 99.3 / 100 % | 98.5 / 99.3 % |
+| distance between the chosen 6 s paths | 0.055 m | 0.044 m | 0.065 m |
+| lane / occupancy cells equal | 99.79 / 97.84 % | 99.81 / 98.02 % | 99.77 / 98.01 % |
+| reference boxes found on the p150 / p150 boxes in the reference | 99.0 / 96.3 % | 98.8 / 97.7 % | 98.7 / 96.7 % |
+| 3 s ego path ADE, p150 / fp32 (447 frames) | 0.658 / 0.652 m | 0.659 / 0.652 m | 0.694 / 0.688 m |
+| 6 s ADE with the route, p150 / fp32 (384 frames) | 1.546 / 1.539 m | 1.550 / 1.539 m | 1.604 / 1.590 m |
+| the two training scenes: candidate, path distance, boxes both ways | 98.6 %, 0.112 m, 99.0 / 96.1 % | 99.0 %, 0.078 m, 99.3 / 98.1 % | 97.3 %, 0.116 m, 99.5 / 93.3 % |
+
+Speed over the six scenes: device 74.8 / 40.1 / 110.4 ms, `model()` 91 / 111, 56 / 74, 128 / 151 ms (median / p90;
+`gather` / `megakernel` / `npu`). The new scenes found a package bug: on `highway_day` some frames have no box
+candidate and `decode_rows` raised (`reshape(0, -1)`), so such a request failed in every profile; fixed (`e11675d`,
+host side only) and republished as `changh95/METEOR-2-p150@b0ec7e6` with the six-scene card.
+
 ## 6. METEOR 1, Gather and NPU side by side; the demo form
 
 | | METEOR 1 (v157, `meteor-p150` `fast`) | METEOR 2 Gather | METEOR 2 NPU |
