@@ -4,10 +4,10 @@ Status (2026-12-10): **the port now runs in real time at 2.04 Hz on a single Bla
 0.49 s streaming API call, 0.51 s reset)**, meeting AutoE2E's 2 Hz (500 ms) design cadence while agreeing with
 upstream fp32 more closely than upstream's own CUDA bf16 autocast on 12 KITScenes val scenes (626 steps; sections
 5.9 and 6). Republished on Hugging Face as
-[`changh95/auto_e2e-p150@138f17b`](https://huggingface.co/changh95/auto_e2e-p150) (image
+[`changh95/auto_e2e-p150@b272532`](https://huggingface.co/changh95/auto_e2e-p150) (image
 `tt-model/auto_e2e-p150:1b0867ec22d4`, `AUTOE2E_NUM_CQS=2`, smoke test PASS ADE 0.0184 m / FDE 0.0535 m, multi-panel
-KITScenes demo video from `dev_eval/v9` showing 6 cameras + Lanelet2 HD map + route + ego-motion history, 6/6 anonymous
-checks OK). First port was 1.76 s replay / ~2.7 s streaming API
+KITScenes demo video from `dev_eval/v9` showing 6 cameras + Lanelet2 HD map + route + ego-motion history + live
+per-step device compute ms/FPS, 6/6 anonymous checks OK). First port was 1.76 s replay / ~2.7 s streaming API
 (3.7x / 5.5x total speedup on 1 chip). Bundle: `~/tt-autoware/auto_e2e-p150` (local git). Package name:
 `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal (owner decision 2026-12-04), through
 AutoE2E's own preprocessed val shards.
@@ -357,13 +357,28 @@ KITScenes 12 scenes / 626 steps with this build (`dev_eval/v9`, vs RTX 5090 fp32
 | ADE vs logged trajectory at 1 / 3 / 5 s (m) | **0.136 / 0.708 / 1.814** | 0.137 / 0.714 / 1.827 (fp32: 0.137 / 0.708 / 1.815) |
 | FDE vs logged trajectory at 1 / 3 / 5 s (m) | **0.267 / 1.902 / 5.136** | 0.269 / 1.918 / 5.170 (fp32: 0.268 / 1.902 / 5.139) |
 
-Republished as [`changh95/auto_e2e-p150@138f17b`](https://huggingface.co/changh95/auto_e2e-p150) (image
+Republished as [`changh95/auto_e2e-p150@b272532`](https://huggingface.co/changh95/auto_e2e-p150) (image
 `tt-model/auto_e2e-p150:1b0867ec22d4`, `AUTOE2E_NUM_CQS=2`, portable `x86-64-v3` `_cm_geo.so` verified inside the
 image). Packaged container smoke test (`bin/built_smoke.sh`): **PASS** (ADE `0.0184 m`, FDE `0.0535 m`, `eth` dispatch,
-`12x10` grid, `2` CQs). Multi-panel 1600x900 demo video (`media/auto_e2e_p150_kitscenes_demo.mp4`, linking
-`kitscenes.com`) re-rendered from `dev_eval/v9` showing all 6 surround cameras, the 14-channel Lanelet2 HD map +
-2-channel route corridor, and 6.4 s ego-motion history sparklines. All six anonymous HF + OCI + Docker checks pass
-(`verdict: OK`).
+`12x10` grid, `2` CQs). Multi-panel 1600x900 demo video (`media/auto_e2e_p150_kitscenes_demo.mp4`, also uploaded to the
+`demo-videos` GitHub release, linking `kitscenes.com`) re-rendered from `dev_eval/v9` showing all 6 surround cameras,
+the 14-channel Lanelet2 HD map + 2-channel route corridor, 6.4 s ego-motion history sparklines, and live per-step p150a
+device compute time & FPS (`ba826f49`: median 472.1 ms / 2.12 FPS; `d96782f8`: median 472.5 ms / 2.12 FPS). All six
+anonymous HF + OCI + Docker checks pass (`verdict: OK`).
+
+Reference upstream PyTorch latency on Machine 1's **NVIDIA GeForce RTX 5090** (torch 2.11+cu128, batch 1, warm, same
+checkpoint `kitscenes-epoch-5`, unoptimized upstream implementation):
+
+| RTX 5090 mode (upstream PyTorch) | median | rate |
+| --- | ---: | ---: |
+| stateless `fp32` (TF32 off / TF32 on) | 3,306 / 3,030 ms | 0.30 / 0.33 Hz |
+| stateless `bf16` autocast | 3,261 ms | 0.31 Hz |
+| stateful `StatefulCameraFPNCache` `fp32` (TF32 off / TF32 on) | 3,224 / 2,986 ms | 0.31 / 0.33 Hz |
+| stateful `StatefulCameraFPNCache` `bf16` autocast | 3,262 ms | 0.31 Hz |
+
+(Upstream PyTorch evaluates all 6 x 60,000 queries including the 75% out-of-view cells in 4096-row Python chunks, and
+forces fp32 casts around `grid_sample` under bf16 autocast; our single p150a cell-major port runs ~6.3x faster than
+stock PyTorch on the RTX 5090.)
 
 ## 6. KITScenes evaluation (12 scenes, 626 steps)
 
@@ -429,7 +444,7 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
 3. (done) Stateful traced runner, KITScenes evaluation, API, server, package.
 4. (done) Hugging Face (public, 2026-12-05), install verify.
 5. (done) Speed on one chip: five rounds (sections 5.4-5.9): 1.76 -> **0.47 s** replay, ~2.7 -> **0.49 s (2.04 Hz)**
-   per streaming call, 3.26 -> **0.51 s** reset; republished as `changh95/auto_e2e-p150@138f17b`. Meets AutoE2E's
+   per streaming call, 3.26 -> **0.51 s** reset; republished as `changh95/auto_e2e-p150@b272532`. Meets AutoE2E's
    2 Hz (500 ms) real-time design cadence on a single Blackhole p150a.
 6. QB2 (owner direction 2026-12-05): AutoE2E on one chip (**0.49 s / 2.04 Hz**, meeting 2 Hz real time) and unified
    VisionPilot (`changh95/vision_pilot-p150`) on one chip (**8.96 ms / 111.6 FPS** for all 3 networks together) — leaving

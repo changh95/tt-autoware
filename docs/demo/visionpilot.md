@@ -236,8 +236,8 @@ captured trace (`VP_NETWORK=all`, `all/stream` mode) on a single Blackhole p150:
   - AutoSpeed recall / precision (same class, IoU ≥ 0.5): `99.72%` / `99.73%`.
   - AutoDrive distance median / p99: `0.134 m` / `0.952 m`; CIPO presence agreement `99.88%`.
 - Published as [`changh95/vision_pilot-p150@2c4e3c3`](https://huggingface.co/changh95/vision_pilot-p150) (image
-  `tt-model/vision_pilot-p150:99a4c4665281`), with a combined KITScenes demo video linking `kitscenes.com` on the model
-  card and verified anonymously.
+  `tt-model/vision_pilot-p150:99a4c4665281`, added to the HF `autoware` collection), with a combined KITScenes demo
+  video linking `kitscenes.com` on the model card and on the `demo-videos` GitHub release, verified anonymously.
 
 ## 5. Upstream notes (for the later PRs)
 
