@@ -1,13 +1,15 @@
 # AutoE2E (Reactive v1.0, KITScenes checkpoint) on the p150
 
-Status (2026-12-06): **the port runs on one p150, traced and stateful, and agrees with upstream fp32 more closely
-than upstream's own bf16 run** on 12 KITScenes scenes (626 steps; section 6). Python API, HTTP server and the
-tt-model package are built and pass their smoke tests; the package is public on Hugging Face
-(`changh95/auto_e2e-p150@13dd81e`, republished 2026-12-06 evening with the fourth round's build and the KITScenes
-demo video on its card). Speed after four optimization rounds (sections 5.4-5.7): **0.62 s of device replay per step,
-0.73 s per streaming API call** (first port: 1.76 s / ~2.7 s); the model's cadence is 2 Hz. Bundle: `~/tt-autoware/auto_e2e-p150`
-(local git). Package name: `changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal
-(owner decision 2026-12-04), through AutoE2E's own preprocessed val shards.
+Status (2026-12-10): **the port now runs in real time at 2.04 Hz on a single Blackhole p150a (0.47 s device replay,
+0.49 s streaming API call, 0.51 s reset)**, meeting AutoE2E's 2 Hz (500 ms) design cadence while agreeing with
+upstream fp32 more closely than upstream's own CUDA bf16 autocast on 12 KITScenes val scenes (626 steps; sections
+5.9 and 6). Republished on Hugging Face as
+[`changh95/auto_e2e-p150@854da0f`](https://huggingface.co/changh95/auto_e2e-p150) (image
+`tt-model/auto_e2e-p150:1b0867ec22d4`, `AUTOE2E_NUM_CQS=2`, smoke test PASS ADE 0.0184 m / FDE 0.0535 m, fresh
+KITScenes demo video from `dev_eval/v9`, 6/6 anonymous checks OK). First port was 1.76 s replay / ~2.7 s streaming API
+(3.7x / 5.5x total speedup on 1 chip). Bundle: `~/tt-autoware/auto_e2e-p150` (local git). Package name:
+`changh95/auto_e2e-p150` (owner decision 2026-12-04). Data: KITScenes Multimodal (owner decision 2026-12-04), through
+AutoE2E's own preprocessed val shards.
 
 ## 1. The model
 
@@ -326,6 +328,40 @@ camera too (it lies on the green), the bottom line gives the distance from the l
 `ba826f49` (arterial) + `d96782f8` (local road, two turns), and the card states the model's own error next to the
 video. Uploaded as a card + media commit: `changh95/auto_e2e-p150@9645b81` (image unchanged, `e951b4f3b759`). `install_tt_tooling.sh` (anonymous, `--force-pull`) verifies all six checks at these revisions (2026-12-07).
 
+### 5.9 Fifth optimization round — real-time 2 Hz on one p150 (2026-12-09 – 2026-12-10, Phases AE-1..AE-4f)
+
+Target: bring the full streaming API call under **500 ms (≥ 2.0 Hz)** on a single Blackhole p150a without losing
+accuracy vs upstream fp32. Every new/modified kernel passed our 3-step gate (Python CB-protocol + numerical proof,
+small/non-multiple-of-32/multi-item-per-core shapes under `TT_METAL_WATCHER=3`, full-size profiling & verification).
+
+| phase | key changes | replay | stream API | reset API | golden `ctrl_rel` / 5 s |
+| --- | --- | --- | --- | --- | --- |
+| round 4 baseline (`v8`) | prior published build | 623 ms | 730 ms | 958 ms | 0.94% med (626) |
+| AE-1 + AE-2a (`71094e9`) | AVX2+OpenMP `_cm_geo.cpp` (96 -> 4.5 ms for 9 geos, 0/5,634 diffs), algebraically folded `PlannerWeights` (26 -> 3 ms), `cm_anchors(with_obs=True)`, L1 residual into `layer_norm` (-20 ms) | 596.6 ms | 654 ms | — | bit-exact |
+| AE-2b + AE-2c (`21739e5`) | `push_repeat7` single-pass fast reset, `HiFi2` exact `bf16×bf16` on T8 / VAL / OUT / FFN | 576.7 ms | 632.9 ms | 654.5 ms | 0.519% / 9.7 mm |
+| AE-3 (`4bae881`) | fused `msda_tsa` v3 kernel: 1-tile-per-head packed `tsa_oa` + precomputed `const_oa`, balanced dual-RISC reads, in-SFPU 4-way softmax, direct fp32 `DEST[0]` ELWMUL | 519.7 ms | 572.4 ms | — | 0.622% / 10.4 mm |
+| AE-4a (`19c5d54`) | `msda_cm` `bf16` `cb_w` + exact `HiFi2` 4-way interleaved `DEST[0..3]` ELWMUL + L3 quad pinning + `FASTLUT` (zero `udivsi3`) + `AE_CM0_PRE=1` | 483.8 ms | 530.8 ms | — | 0.589% / 11.2 mm |
+| AE-4c..4f (`541ae87`) | `2CQ` async H2D (`CQ1` uploads 9 RM geometry tables during `step_img` and `nav` during `step_bev`), fused L1-resident `front_u8_to_bgr_bf16_2x` + 1-wave parallel `load_camera` into persistent `HostStaging`, zero-copy `dlpack` D2H, `msda_cm` in-SFPU 32-col `msda_cm_sm32` + `POS_F32` + `front_fusion` `skip0=True`, 120-core 1D `ffn1` (426 -> 212 µs), `sca_v` full-K `budget="dram"`, `msda_tsa` v3.1 `bf16` L1 `proj` + `FASTLUT` | **470.2 ms** | **489.8 ms (2.04 Hz)** | **512.3 ms** | **0.507% / 7.0 mm** |
+
+Streaming API steady-state median (7 consecutive calls, all 486.4–492.6 ms): **preprocess 7.4 ms / device 478.5 ms /
+postprocess 2.9 ms / total 489.8 ms (2.042 Hz)**. `dev_api`: `api_vs_runner = 0.0`, `verdict = PASS`.
+
+KITScenes 12 scenes / 626 steps with this build (`dev_eval/v9`, vs RTX 5090 fp32 & upstream CUDA bf16 autocast):
+
+| against the fp32 reference (626 steps) | p150 (`v9`, 2.04 Hz) | upstream CUDA bf16 autocast |
+| --- | --- | --- |
+| controls rel L2, median / p95 / max | **1.16% / 4.73% / 14.2%** | 1.40% / 5.08% / 14.6% |
+| trajectory distance at 1 / 3 / 5 s, median | **1.6 mm / 1.3 cm / 4.2 cm** | 4.0 mm / 3.6 cm / 10.3 cm |
+| trajectory distance at 1 / 3 / 5 s, p95 | **7.0 mm / 4.4 cm / 13.5 cm** | 12.9 mm / 9.7 cm / 27.2 cm |
+| ADE vs logged trajectory at 1 / 3 / 5 s (m) | **0.136 / 0.708 / 1.814** | 0.137 / 0.714 / 1.827 (fp32: 0.137 / 0.708 / 1.815) |
+| FDE vs logged trajectory at 1 / 3 / 5 s (m) | **0.267 / 1.902 / 5.136** | 0.269 / 1.918 / 5.170 (fp32: 0.268 / 1.902 / 5.139) |
+
+Republished as [`changh95/auto_e2e-p150@854da0f`](https://huggingface.co/changh95/auto_e2e-p150) (image
+`tt-model/auto_e2e-p150:1b0867ec22d4`, `AUTOE2E_NUM_CQS=2`, portable `x86-64-v3` `_cm_geo.so` verified inside the
+image). Packaged container smoke test (`bin/built_smoke.sh`): **PASS** (ADE `0.0184 m`, FDE `0.0535 m`, `eth` dispatch,
+`12x10` grid, `2` CQs). Demo video (`media/auto_e2e_p150_kitscenes_demo.mp4`, linking `kitscenes.com`) re-rendered from
+`dev_eval/v9`. All six anonymous HF + OCI + Docker checks pass (`verdict: OK`).
+
 ## 6. KITScenes evaluation (12 scenes, 626 steps)
 
 The 12 scenes of the VisionPilot check (val in KITScenes v1 and v2, so not in AutoE2E's training split), through
@@ -389,15 +425,13 @@ Device time per step in the evaluation 2.13 s (upload + replay + readback), host
 2. (done) One full step against the golden.
 3. (done) Stateful traced runner, KITScenes evaluation, API, server, package.
 4. (done) Hugging Face (public, 2026-12-05), install verify.
-5. Speed on one chip: three rounds (sections 5.4-5.6): 1.76 -> 0.64 s replay, ~2.7 -> 0.86 s per streaming call;
-   republished. Left (device profile, section 5.6): the cross-attention kernel (32.6 of a frame's 64.6 ms), the t1
-   self-attention kernel (1.76 ms per layer) and its projections, T8's convs (~69 ms per step), the host geometry of
-   the 8 frames (~120 ms of the 130 ms pre-processing, GIL-bound).
-6. QB2 (owner direction 2026-12-05): AutoE2E on one chip, ~0.86 s per streaming step (~1.2 Hz, the 2 Hz design
-   cadence needs 0.5 s); VisionPilot one chip
-   per network. The side-by-side demo runs both models in real time (owner decision
-   2026-12-05; similar rates for both would be preferred). Four servers at once need
-   `ttserve.sh` to allow more than one server (Phase 5 D1).
+5. (done) Speed on one chip: five rounds (sections 5.4-5.9): 1.76 -> **0.47 s** replay, ~2.7 -> **0.49 s (2.04 Hz)**
+   per streaming call, 3.26 -> **0.51 s** reset; republished as `changh95/auto_e2e-p150@854da0f`. Meets AutoE2E's
+   2 Hz (500 ms) real-time design cadence on a single Blackhole p150a.
+6. QB2 (owner direction 2026-12-05): AutoE2E on one chip (**0.49 s / 2.04 Hz**, meeting 2 Hz real time) and unified
+   VisionPilot (`changh95/vision_pilot-p150`) on one chip (**8.96 ms / 111.6 FPS** for all 3 networks together) — leaving
+   2 chips free on a 4-chip QB2 (or 1 chip per individual VisionPilot model if desired). Multi-server orchestration on
+   QB2 needs `ttserve.sh` to allow more than one server (Phase 5 D1).
 
 ## 9. Open
 

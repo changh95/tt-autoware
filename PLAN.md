@@ -368,6 +368,7 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
 - [x] 데모 노드: 지금의 METEOR 데모를 모델 공통 부분(bag 변환, RViz 설정, 차량 모델, 녹화)과 모델별 부분으로 나눈다. METEOR 2의 입력(1152×648, 가속도, 0.5초 간격 자차 이력, 경로)과 출력(6초 경로, 3D 점유 격자)을 더한다. 2026-12-04 완료: `run_meteor_demo.sh --model meteor2 --form gather|npu`. 경로 입력은 보내지 않는다(데모에 목적지가 없다).
 - [x] 비교: METEOR 1(v157), gather, npu를 같은 장면에서 돌려 표 하나로 만든다. 항목은 장치 시간, 왕복 시간, 실시간 처리율, CPU 기준과의 일치도, 기록된 주행 경로 대비 3초 경로 오차(ADE)다. 이 표를 보고 데모에 쓸 형태를 고른다. 2026-12-04 완료(`docs/demo/meteor2.md` 6절). **데모 형태는 Gather.** 장치 시간 88 ms(NPU 115 ms, METEOR 1 122 ms), 데모에서 295프레임 중 293프레임 처리(NPU 262), 3초 ADE 0.410 m(NPU 0.434 m), 다른 카메라 구성(KITScenes 등)도 받는다.
 - [x] HF 업로드: 2026-12-04 `changh95/METEOR-2-p150`으로 공개(리비전 `a540985`). 모델 카드에 Gather 데모 영상을 넣었다(`media/`, 출처와 라이선스는 `media/ATTRIBUTION.md`. 장면 데이터는 CC BY 4.0, 연구·시연 용도). 다른 패키지처럼 `build_info.json`도 올렸다. `install_tt_tooling.sh`로 받아 검증까지 통과했다(이 머신의 classic 이미지 저장소로 빌드한 패키지도 검증하도록 `oci_config` 검사를 고쳤다). `ttserve.sh`로 두 형태를 띄워 스모크 테스트를 통과했고, Gather로 데모를 돌려 295프레임을 모두 처리했다(녹화 없이). 같은 영상을 GitHub 릴리스 `demo-videos`에도 올렸다. 결과는 `docs/demo/meteor2.md` 4절.
+- [x] METEOR 2 megakernel 최종 최적화 및 재배포(2026-12-09): 48채널 `conv3x3`, dilation-2 `c3w`(residual ring 수정), `up2_tile`, 2-conv 융합 `resblock3x3`, `p1x1`/`crop`/`occ_head+post`/`lane_head` 커널까지 완성하고 `default_profile: megakernel`로 승격. 프로파일러 **23.02 ms**, 장치 호출 **26.7 ms**, Python `model()` **33.8 ms (29.6 FPS)** 달성(6개 장면 valday 정확도: 후보 일치 99.3%, 6초 경로 오차 0.044 m, 3D 박스 99.0%/97.7%). 새 데모 영상을 찍어 `changh95/METEOR-2-p150@e697da5`(이미지 `d3bffdd5efcc`)와 GitHub 릴리스 `demo-videos`에 반영 완료(`docs/demo/meteor2.md` 5.9절).
 - 데이터: 지금은 TIER IV 데모 장면(5 Hz, 768×432)을 1152×648로 키워서 넣는다. 나중 데이터는 TIER IV의 10 FPS 데이터나 KITScenes가 될 수 있다(사용자가 TIER IV에 확인한다). KITScenes가 되면 NPU 형태는 쓸 수 없다(카메라 배치가 다르다).
   - 제안(2026-12-04, 사용자 미결): METEOR 2는 TIER IV 데이터(지금 데모 장면, 나중에 10 FPS 데이터)를 유지한다. 이유:
     - v1.0이 TIER IV 자체 주행 데이터로 학습한 Apache-2.0 가중치다.
@@ -446,9 +447,14 @@ Phase 0~9의 백엔드 전환 모듈 5개와는 별개의 작업이다. 세 프�
       - `changh95/auto_e2e-p150@31ffdfe`(이미지 `b6f032f80564`). 처음엔 비공개로 올렸고 `tt-model push --public`으로 공개만 바꿨다(새 커밋 없음).
       - 가중치는 upstream 고정 커밋(`AutowareFoundation/auto_e2e@881e6a8`, CC BY-NC-SA 4.0, 비상업)을 가리키기만 하고 재배포하지 않는다.
       - HF 컬렉션 `autoware`에 넣었고, `install_tt_tooling.sh` 검증을 토큰 없이 통과했다(6개 항목 모두).
-    - QB2 칩 배치(사용자 방향, 2026-12-05): VisionPilot 3개를 칩 3개에 하나씩, AutoE2E를 칩 1개에 올린다.
-      - 패키지를 그대로 쓰므로 새 포팅 작업이 없다(AutoE2E 프레임을 칩 여러 개로 나누는 작업은 하지 않는다).
-      - AutoE2E는 칩 하나로 스트림 한 스텝에 약 0.73초(약 1.4 Hz)다. 설계 주기 2 Hz에는 0.5초가 필요하다. VisionPilot은 모델마다 5~8 ms라 칩 하나씩이면 여유가 크다.
+    - [x] VisionPilot 3-in-1 단일 칩 통합 및 공개(2026-12-09): AutoSteer + AutoSpeed + AutoDrive 3개 모델(28.1 M)을 p150 1장 위 **단일 trace**로 통합하고, `vp_stem` uint8 공유 stem 커널과 zero-copy readback 적용. 장치 replay **5.89 ms**, 전체 스트리밍 호출 **8.96 ms (111.6 FPS)** (개별 3회 합계 10.82 ms 대비 단축, 개별 실행 대비 **0.0 비트 단위 동일**). KITScenes 4,210프레임 검증 통과 후 통합 데모 영상(`kitscenes.com` 링크 포함)과 함께 `changh95/vision_pilot-p150@2c4e3c3`(이미지 `99a4c4665281`) 공개 완료(`docs/demo/visionpilot.md` 4.7절).
+    - [x] AutoE2E 5차 최적화 — 단일 p150 실시간 **2 Hz (0.49초)** 달성 및 재배포(2026-12-10):
+      - 호스트: AVX2+OpenMP `_cm_geo.cpp`(9개 기하 96.2 → 4.5 ms, 5,634건 0 불일치), `PlannerWeights` 선형 폴딩(25.6 → 2.9 ms), L1 상주 `front_u8_to_bgr_bf16_2x` + 1-wave 병렬 `load_camera`로 영구 `HostStaging` 직기록(전처리 54 → 7.4 ms), 2CQ 비동기 H2D(`CQ1`으로 기하 표 9개와 `nav`를 `step_img`/`step_bev`와 겹침), zero-copy `dlpack` D2H, `push_repeat7` 빠른 리셋(0.96 → 0.51초).
+      - 장치: `cm_anchors(with_obs=True)` + `layer_norm` L1 잔차 + `bf16×bf16` 정확 `HiFi2`, 융합 `msda_tsa` v3.1(1-타일 패킹 `bf16` L1 `proj` + fp32 `const_oa`, SFPU 4-way softmax, `DEST[0]` ELWMUL, `FASTLUT` 나눗셈 제거), `msda_cm` 개선(`bf16` `cb_w` + 정확 `HiFi2` 4-way `DEST[0..3]` ELWMUL + L3 핀닝 + `FASTLUT` + SFPU 32열 `msda_cm_sm32` + `POS_F32` + `AE_CM0_PRE=1` + `front_fusion` `skip0`), 120코어 1D `ffn1`(426 → 212 µs).
+      - 최종 속도(p150 1장): 장치 replay **470.2 ms (0.47초)**, 스트림 API 중앙값 **489.8 ms (0.49초 / 2.04 Hz; 전처리 7.4 / 장치 478.5 / 후처리 2.9 ms)**, 리셋 **512.3 ms (0.51초)** — **설계 주기 2 Hz (500 ms 이하) 실시간 달성!**
+      - KITScenes 12개 장면 626스텝(`dev_eval/v9`, RTX 5090 fp32 대비): 제어값 상대 L2 중앙값 **1.16%** / p95 **4.73%**(upstream CUDA bf16 1.40% / 5.08%보다 우수), 1/3/5초 궤적 거리 중앙값 **1.6 mm / 1.3 cm / 4.2 cm**(CUDA bf16 4.0 mm / 3.6 cm / 10.3 cm), 기록 경로 대비 ADE **0.136 / 0.708 / 1.814 m**(fp32 0.137 / 0.708 / 1.815 m).
+      - `changh95/auto_e2e-p150@854da0f`(이미지 `1b0867ec22d4`, `AUTOE2E_NUM_CQS=2`) 재배포 완료. 컨테이너 스모크 테스트 PASS(ADE 0.0184 m / FDE 0.0535 m), `dev_eval/v9` 기반 새 KITScenes 데모 영상 반영, 익명 검증 6/6 통과(`docs/demo/autoe2e.md` 5.9절).
+    - QB2 칩 배치(업데이트, 2026-12-10): AutoE2E가 **칩 1장으로 2.04 Hz 실시간(0.49초)**, VisionPilot 3-in-1(`vision_pilot-p150`)도 **칩 1장으로 111.6 FPS(8.96 ms)**를 달성해 QB2 4칩 중 2장만으로 양쪽 실시간 비교 데모가 가능하다(원하면 개별 VisionPilot 3칩 배치도 가능).
 - [ ] 데모: Autoware RViz 화면 두 개를 좌우로 띄워 같은 입력에서 VisionPilot과 AutoE2E를 비교한다.
   - 재생 방식(사용자 결정, 2026-12-05): 두 모델 모두 실시간으로 돌린다. 두 모델의 속도가 비슷하면 좋겠다(사용자 희망 사항). AutoE2E는 지금 칩 하나로 약 1 Hz(설계 2 Hz)라 실시간 재생에서는 궤적이 약 1초마다 바뀐다.
   - 칩 4개에 서버 4개를 동시에 띄우려면 `ttserve.sh`가 서버 여러 개를 허용해야 한다(Phase 5 D1, QB2 첫날 확인 항목).

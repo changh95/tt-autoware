@@ -1,11 +1,12 @@
 # VisionPilot (AutoSteer, AutoSpeed, AutoDrive) on the p150
 
-Status (2026-12-04): the three networks run on one Blackhole p150 from the published ONNX files, through a Python API
-and the HTTP server of the Autoware collection; all three agree with the fp32 CPU run on 12 KITScenes scenes (4,210
-frames), and the three tt-model packages are built and pass their smoke tests when served from the packaged images.
-Published 2026-12-05 (public, HF collection `autoware`): `changh95/auto_steer-p150`, `changh95/auto_speed-p150`,
-`changh95/auto_drive-p150` (section 4.4). The port lives in its own bundle
-repository (`~/tt-autoware/visionpilot-p150`, local git); this repository holds the KITScenes side
+Status (2026-12-09): all three VisionPilot networks now run together inside **one single captured trace on one
+Blackhole p150** as [`changh95/vision_pilot-p150`](https://huggingface.co/changh95/vision_pilot-p150) (`@2c4e3c3`,
+image `tt-model/vision_pilot-p150:99a4c4665281`; section 4.7): **5.89 ms** traced replay / **8.96 ms** full streaming
+call (**111.6 FPS** for AutoSteer + AutoSpeed + AutoDrive simultaneously, bit-exact `0.0` parity vs running each
+network separately). The three earlier single-network packages remain public on Hugging Face
+(`changh95/auto_steer-p150`, `changh95/auto_speed-p150`, `changh95/auto_drive-p150`, section 4.4–4.6). The port lives
+in its own bundle repository (`~/tt-autoware/visionpilot-p150`, local git); this repository holds the KITScenes side
 (`scripts/autoware/kitscenes_lib.py`) and this report. PLAN.md "새 모델" has the decisions.
 
 ## 1. What is ported
@@ -218,6 +219,25 @@ bar. AutoSpeed: the closest in-path box labelled with its road distance (`select
 and `d96782f8` (local road, two intersection turns), 25 s each; the cards state the limits above. Uploaded as card +
 media commits (no repackaging; built images unchanged): `changh95/auto_steer-p150@64c1894`, `auto_speed-p150@5b6db6d`,
 `auto_drive-p150@3cdbc3e`. `install_tt_tooling.sh` (anonymous, `--force-pull`) verifies all six checks at these revisions (2026-12-07).
+
+### 4.7 Unified 3-in-1 VisionPilot on one p150 (`changh95/vision_pilot-p150`, 2026-12-09)
+
+All three VisionPilot networks (AutoSteer 2.0, AutoSpeed 2.0, AutoDrive; 28.1 M parameters total) are fused into one
+captured trace (`VP_NETWORK=all`, `all/stream` mode) on a single Blackhole p150:
+
+- Shared uint8 wide-row stem kernel (`vp_stem`) unpacks and normalizes the front frame once on-device for AutoSteer and
+  AutoSpeed, while AutoDrive runs on the same trace with stateful frame-pair buffering; all three outputs return in one
+  zero-copy transfer.
+- Speed (batch 1, warm, 1 p150a): **5.89 ms** traced device replay, **8.96 ms** full streaming call (**111.6 FPS**
+  for all 3 models simultaneously, vs 10.82 ms summed across 3 separate calls).
+- Parity on 12 KITScenes val scenes (4,210 frames at 10 Hz vs fp32 onnxruntime):
+  - Unified 3-in-1 vs single-model device outputs: **`0.0` (bit-exact)** across all three networks.
+  - AutoSteer `xp` diff (1024 px width): median `0.201 px` / p99 `4.55 px` / max `19.1 px`.
+  - AutoSpeed recall / precision (same class, IoU ≥ 0.5): `99.72%` / `99.73%`.
+  - AutoDrive distance median / p99: `0.134 m` / `0.952 m`; CIPO presence agreement `99.88%`.
+- Published as [`changh95/vision_pilot-p150@2c4e3c3`](https://huggingface.co/changh95/vision_pilot-p150) (image
+  `tt-model/vision_pilot-p150:99a4c4665281`), with a combined KITScenes demo video linking `kitscenes.com` on the model
+  card and verified anonymously.
 
 ## 5. Upstream notes (for the later PRs)
 

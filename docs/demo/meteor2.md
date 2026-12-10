@@ -1,12 +1,13 @@
 # METEOR 2: CPU reference, p150 port and Autoware demo
 
-Status, 2026-12-06, Machine 1 (republished with host optimizations, section 5.1, then with the device round, section
-5.2: `changh95/METEOR-2-p150@97999e3`). Both forms of METEOR 2 run on the
-p150 and in the Autoware demo
-(`run_meteor_demo.sh --model meteor2 --form gather|npu`); **the demo form is Gather** (section 6). The package is
-public on Hugging Face as [`changh95/METEOR-2-p150`](https://huggingface.co/changh95/METEOR-2-p150), with the Gather
-demo video on its card, and is served with `ttserve.sh` like the other packages (section 5). Plan and decisions:
-PLAN.md, section "새 모델".
+Status, 2026-12-09, Machine 1 (megakernel steps 14–18b published as `changh95/METEOR-2-p150@e697da5`, image
+`tt-model/meteor-2-p150:d3bffdd5efcc`, `default_profile: megakernel`, section 5.9). Both forms of METEOR 2 run on the
+p150 and in the Autoware demo (`run_meteor_demo.sh --model meteor2 --form megakernel|gather|npu`); **the default
+profile and demo form is `megakernel`** (**23.02 ms** device profiler / **26.7 ms** device call / **33.8 ms** `model()`
+= **29.6 FPS**). The package is public on Hugging Face as
+[`changh95/METEOR-2-p150`](https://huggingface.co/changh95/METEOR-2-p150), with the updated megakernel demo video on
+its card and in the GitHub `demo-videos` release, and is served with `ttserve.sh` like the other packages (section 5).
+Plan and decisions: PLAN.md, section "새 모델".
 
 METEOR 2 (`AutowareFoundation/meteor2` v1.0, revision `0f10c8ee`, Apache-2.0, trained by TIER IV) is the successor of
 METEOR 1 (v157, the model of the first demo, published as `changh95/meteor-p150`; [meteor.md](meteor.md)). Same
@@ -482,6 +483,25 @@ Speed over the six scenes: device 74.8 / 40.1 / 110.4 ms, `model()` 91 / 111, 56
 `gather` / `megakernel` / `npu`). The new scenes found a package bug: on `highway_day` some frames have no box
 candidate and `decode_rows` raised (`reshape(0, -1)`), so such a request failed in every profile; fixed (`e11675d`,
 host side only) and republished as `changh95/METEOR-2-p150@b0ec7e6` with the six-scene card.
+
+### 5.9 Megakernel steps 14–18b & `default_profile: megakernel` (2026-12-09)
+
+Completed and verified the remaining megakernel optimizations on main and promoted `megakernel` to `default_profile`:
+
+- Fused kernels added and verified (Python CB simulator + `TT_METAL_WATCHER=3` small/multi-row + full-size 6-scene
+  eval): 48-channel `conv3x3` (`lane.0`, `seg_up`, `gipm_proj.0`), dilation-2 `c3w` with `(dilation + 1)`-block
+  residual ring (`det.2`, `seg_x1`), `up2_tile` nearest 2x upsampling on TILE maps, fused two-conv `resblock3x3`
+  keeping conv1 in L1, `p1x1` direct L1-RM paint projection, TILE-direct `crop` for occupancy, fused `occ_head+post`
+  (L1-sharded), and fused `lane_head` (packed uint8).
+- Speed on 1 Blackhole p150a: **23.02 ms** device profiler, **26.7 ms** (p90 27.7 ms) device call, **33.8 ms** (p90
+  36.2 ms = **29.6 FPS**) Python `model()` call (`gather`: 74.8 / 91 ms; `npu`: 110.4 / 128 ms).
+- Six-scene `meteor-demo-scenes` v1.0 validation-day parity (590 frames): candidate `99.3%`, TL `100%`, 6 s path
+  distance `0.044 m`, lane/occ cells `99.81% / 98.05%`, 3D boxes `99.0% / 97.7%`, 3 s ADE `0.659 / 0.652 m`, 6 s route
+  ADE `1.550 / 1.539 m` (p150 / fp32). All three profiles pass `smoke_test.py` (`megakernel` synthetic sample: 5/5
+  boxes, ADE `0.069 m`, lane `99.44%`).
+- Published as [`changh95/METEOR-2-p150@e697da5`](https://huggingface.co/changh95/METEOR-2-p150) (image
+  `tt-model/meteor-2-p150:d3bffdd5efcc`, `default_profile: megakernel`) with a freshly recorded demo video updated on
+  both the HF card and the `demo-videos` GitHub release (`meteor2_megakernel_tt_p150_tier4_demo_scenes.mp4`).
 
 ## 6. METEOR 1, Gather and NPU side by side; the demo form
 
