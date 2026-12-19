@@ -1,0 +1,126 @@
+# Phase 2 Research: CARLA 1.0 + `tt-raster` on QuietBox2 (Blackhole Chip 2 & Chip 3)
+
+> **Status**: Research complete and archived (2026-12-16). Execution is held until Phase 1 (KITScenes MultiModal Playback on Chip 0 + Chip 1) is signed off.
+> **Verified Chip Allocation**:
+> - **Board 0 (`p300c` #0)**: Chip 0 = VisionPilot 3-in-1 (`:20000`), Chip 1 = AutoE2E Reactive v1.0 (`:20001`) — *already verified running concurrently in Phase 1*
+> - **Board 1 (`p300c` #1)**: Chip 2 & Chip 3 = **CARLA 1.0 + `/home/ttuser/experiments/tt-raster`** (100% On-Box, no external PC)
+
+---
+
+## 0. 핵심 팩트체크 요약 (가장 중요한 발견 5가지)
+
+1. **`CARLA 1.0` (2026-11-17 릴리즈, tag `1.0`)은 UE 5.5가 아니라 Unreal Engine 5.8이다.**
+   - UE 5.5는 구버전 `CARLA 0.10.0`이며, 공식 `CARLA 1.0` (`CARLA_1.0.tar.gz`, `carlasim/carla:1.0`)은 **UE 5.8** + **Ubuntu 24.04 공식 지원** + **네이티브 ROS 2 (`--ros2 --rmw=cyclonedds`)** + **멀티카메라 단일 Sync/Pooled Readback**을 탑재했다.
+   - 단, `DefaultEngine.ini`에서 `-TargetedRHIs=SF_VULKAN_SM5`, `+TargetedRHIs=SF_VULKAN_SM6`로 SM5가 하드 비활성화되어 있어 공식 Linux Shipping 바이너리에는 **`SF_VULKAN_SM6` Deferred 셰이더만 쿠킹**되어 있다 (`-FeatureLevelES31` / `r.ForwardShading=1`은 사전 빌드 바이너리에 없음).
+2. **UE 5.8 + Mesa `lavapipe` 조합은 패치 없이 부팅 즉시 SEGFAULT가 확정된다 (2가지 부트 블로커).**
+   - **블로커 A (`VkPhysicalDeviceType`)**: `tt-raster`의 Mesa 패치(`0002-llvmpipe-tensix-hooks.patch`)는 `llvmpipe`만 패치하고 `lavapipe` (`lvp_device.c`)를 건드리지 않으므로 `VK_PHYSICAL_DEVICE_TYPE_CPU`를 그대로 반환한다. UE 5.8 `VulkanRHI`는 `-AllowCPUDevices`가 없거나 `DISCRETE_GPU`가 아니면 장치를 스킵하고 크래시한다.
+   - **블로커 B (UE 5.8 Bindless MemoryType exact-match 버그)**: CARLA 1.0은 `r.Vulkan.Bindless.MaxResourceDescriptorCount=2097152`로 Vulkan Bindless를 사용한다. 그런데 UE 5.8 `FDeviceMemoryManager::SupportsMemoryType()`이 `propertyFlags == 0x07`(또는 `0x06`) **완전 일치(`==`)**를 검사하는 반면, Mesa `lavapipe`는 단일 메모리 타입 `0x0F` (`DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED`)만 노출한다. 결과적으로 UE 5.8이 런타임에 Bindless를 끄고 null 파이프라인 레이아웃으로 **첫 파이프라인 생성 시 SEGFAULT**를 낸다 → **`lvp_device.c` ~15줄 패치로 해결 가능**.
+3. **`tt-raster` (`f76a123`, 2026-12-13)는 Godot 4.8 PBR을 Vulkan 1.4로 실구동하는 수준까지 성숙했다.**
+   - 네이티브 `.ttinsn` 바이너리 JIT (`< 0.1 ms` 컴파일), 60 MiB L1 소프트웨어 텍스처 캐시(최대 `4096×4096`, Mipmap/Trilinear, `sampler2DArray`, `sampler2DShadow` PCF), In-L1 Visibility Buffer TBDR, `RGBA16F` HDR / `RGB10A2` / `sRGB8`, Reverse-Z 8종 깊이 비교, `dFdx`/`dFdy`, UBO/Read-Only SSBO 로워링, `2,048` 명령어 / `256 KiB cb_prog` / 61-레지스터 SSA 할당기 구현 완료.
+4. **하지만 UE 5.8 CARLA 1.0을 그대로 얹으면 현재 `lp_tensix.c`에서 6개 구조적 거부(Fallback)가 즉시 발생한다.**
+   - ① Nanite/VSM/Lumen/TSR/PostProcess 컴퓨트 셰이더 (CPU `lavapipe` 100%)
+   - ② Deferred G-Buffer MRT (`nr_cbufs > 1`) 미지원
+   - ③ BC1~BC7 압축 텍스처 미지원
+   - ④ 프레임당 텍스처 상한 `TTR_MAX_TEXTURES = 16`
+   - ⑤ `aniso > 1` / `active_occlusion_queries` / `R11G11B10F` RT 거부
+   - ⑥ 비균일 `LOAD_OP_LOAD` 패스 거부
+5. **QuietBox2 호스트 빌드 사전 준비**:
+   - `/home/ttuser/experiments/tt-metal`은 `v0.85.0-dev` (`3973f4fbb0c`)로 클론만 되어 있고 미빌드(`build_Release/` 없음). 호스트에 `clang-20`, `cmake`, `ninja`, `llvm-20-dev`, `glslang-tools`, `flex`, `bison`, `xvfb` 등 빌드 툴체인 설치 필요.
+   - Chip 0(VisionPilot) / Chip 1(AutoE2E)은 이미 Phase 1에서 Board 0으로 정렬 완료 → Board 1 (**Chip 2 & Chip 3**) 전체가 Phase 2 전용으로 확보됨.
+
+---
+
+## 1. `/home/ttuser/experiments/tt-raster` (`f76a123`) 정밀 감사
+
+### 1.1 `lavapipe` + `lp_tensix` 오프로드 기능 vs UE 5.8 / CARLA 1.0 갭 분석
+
+| 영역 | `tt-raster` (`f76a123`) 현재 상태 | UE 5.8 / CARLA 1.0 충돌 지점 & 코드 위치 | 심각도 |
+| --- | --- | --- | :---: |
+| **MRT (`nr_cbufs > 1`)** | **미지원** (`nr_cbufs == 0` 또는 `1`만 허용) | `lp_tensix.c:462-465`, `sp_tensix_shader.c:398`. UE5 Deferred BasePass는 4~6개 MRT 동시 출력 → BasePass 100% CPU 폴백 | **치명적** |
+| **압축 텍스처 (`BC1~BC7`)** | **미지원** (비압축 8-bit, `RGB10A2`, `RGBA16F`, `R11G11B10F`, Shadow Depth만) | `lp_tensix.c:1660-1695`. UE5 쿠킹 텍스처 95%+가 `DXT1/3/5`, `RGTC2`(BC5), `BPTC`(BC6H/BC7) | **치명적** |
+| **컴퓨트 셰이더** | **미지원** (`lavapipe` CPU 스레드 실행) | Nanite, Lumen, VSM, MegaLights, VolumetricCloud, TSR/TAA, Bloom, EyeAdaptation, GPU Skinning | **치명적** |
+| **`VkPhysicalDeviceType` & 메모리 타입** | `lvp_device.c` 미패치 (`CPU`, `memoryTypeCount=1`, `0x0F`) | UE 5.8 Bindless exact-match (`0x07`/`0x06`) 실패 시 첫 파이프라인 생성에서 **SEGFAULT** | **부트 블로커** |
+| **프레임당 텍스처 수** | **`TTR_MAX_TEXTURES = 16`** | `lp_tensix.c:2916`. Town04/Town10 한 패스에 50~200개 고유 텍스처 → 16개 초과 시 CPU 폴백 | **치명적** |
+| **샘플러 상태 / 차원** | `2D`, `2D_ARRAY`(≤12), `2D_SHADOW`(PCF). **`aniso > 1`**, `min != mag`, `CUBE`/`3D`/`txf`/`txd`/`txq` 거부 | `lp_tensix.c:616-625, 1640-1652, 1807`. CARLA `Low`도 `r.MaxAnisotropy=4` 기본 | **높음** |
+| **렌더 타겟 포맷** | `RGBA8/BGRA8`, `SRGB8`, `RGBA16F`, `RGB10A2` (**`R11G11B10F` RT 미지원**) | `lp_tensix.c:392-427`. CARLA `Low`가 `r.SceneColorFormat=3` (`R11G11B10F`) 설정 → `4`(`RGBA16F`) 또는 RT 추가 필요 | **높음** |
+| **비균일 `LOAD_OP_LOAD`** | 균일 `uniform_surface()` 통과 시에만 프레임 오픈 | `lp_tensix.c:2673-2779`. Deferred Lighting, Translucency, Decals, Sky가 Clear 없이 덮어씀 | **높음** |
+| **쿼리 / 스텐실 / Polygon Offset / Depth Clamp** | `active_occlusion_queries`, `stencil`, `offset_tri != 0`, `!depth_clip`, `colormask != 0xF/0x0` 거부 | `lp_tensix.c:2042-2062`. `r.AllowOcclusionQueries=1` 기본, 그림자 패스는 `depthBias` + `depthClamp` | **높음** |
+| **셰이더 ISA 한계** | `2048` 명령어, `256 KiB cb_prog`, 61-reg SSA, 캐시 `shaders[64]`, `< 0.1 ms` 바이너리 JIT | UE5 마스터 머티리얼은 `shaders[64]`/61-reg/2048 명령어 초과 가능 | **중~높음** |
+| **해상도 & Reverse-Z** | 최대 `2048×2048`, Reverse-Z 8종 완벽 지원, `4096×4096` 섀도우 아틀라스 sub-rect 지원 | VP `1024×512`, AE `512×512` & `1024×1024` 모두 충족 | **충족** |
+
+### 1.2 Blackhole Chip 2 & Chip 3 엄격 격리 (`TT_VISIBLE_DEVICES=2,3`)
+
+- **`TT_VISIBLE_DEVICES=2,3`**는 UMD(`tt-umd`) 열거 단계에서 `/dev/tenstorrent/0,1`을 아예 열지 않고 `2,3`을 내부 논리 `0,1`로 리넘버링한다. `tt-raster`의 `ChipLock` (`/tmp/ttraster-device-<id>.lock`)과 `scripts/run.sh`도 `TT_VISIBLE_DEVICES`를 읽는다.
+- **절대 주의**: `TT_VISIBLE_DEVICES`를 비워두면 `ChipLock`이 전체 칩(`0..3`)을 스캔해 Chip 0/1의 VisionPilot/AutoE2E 컨테이너와 충돌한다.
+- **`~/.config/tt-raster/host.env`** 영구 격리 설정:
+  ```bash
+  TT_RASTER_ALLOWED_NODES="2,3"
+  TT_RASTER_NODE="2"
+  TT_RASTER_MC_NODES="2,3"
+  TT_RASTER_POOL="2,3"
+  ```
+- **Dispatch Core**: `multichip.cpp:31-35`는 2칩 시 자동으로 `DispatchCoreType::WORKER`를 선택한다. 1칩 테스트 시에도 `p300c` 보드 내 ETH 링크 간섭 방지를 위해 **`TTR_DISPATCH_CORE=worker`** 명시가 안전하다(칩당 110 코어, 2칩 220 워커 코어).
+- **In-Process Direct Open (`TTR_LP=tensix`)**: CARLA 1.0은 단일 Vulkan 프로세스(또는 Multi-GPU 2프로세스)이므로 `ttr_serverd` Unix 소켓 직렬화 대신 Direct In-Process(`DirectOutput` 단일 패스 언타일 유지)가 더 빠르다.
+- **`tt-metal` 호환성**: 로컬 `v0.85.0-dev` 헤더는 `tt-raster` API와 호환 확인. 단, QuietBox2 KMD `2.9.0` / FW `19.14.0.0`과 불일치 시 `v0.81.1` 태그를 별도 체크아웃(`/home/ttuser/experiments/tt-metal-v081`)해 빌드.
+
+---
+
+## 2. CARLA 1.0 (UE 5.8) 팩트체크
+
+- **배포판**: `CARLA_1.0.tar.gz` (~10–15 GB, 해제 ~30 GB) + `AdditionalMaps_1.0.tar.gz` (~6.8 GB) 또는 `carlasim/carla:1.0`. 1순위 타겟 맵은 **`Town04_Opt`** (VisionPilot 공식 검증 맵, `Town10HD_Opt` 대비 부하 크게 낮음).
+- **`-quality-level=Low` 실제 기본값**: Lumen GI/Reflection과 RayTracing은 꺼져 있으나, **Nanite, VSM, TAA, Bloom(4), SSR(4), Aniso(4), OcclusionQueries, `R11G11B10F`**는 여전히 켜져 있음.
+- **`r.Nanite=0`의 의미**: UE5는 쿠킹 시 모든 Nanite 메시에 전통적 삼각형 **Fallback Mesh**를 함께 저장하므로 `r.Nanite=0`으로 전환하면 컴퓨트 전용 Nanite가 꺼지고 Blackhole Tensix가 래스터화할 수 있는 일반 삼각형 경로로 바뀐다.
+- **카메라 센서**: 모든 `sensor.camera.rgb`에 `enable_postprocess_effects='False'` 지정. 해상도 `1024×512`, `512×512`, `1024×1024` (256B 정렬 → CARLA #9747 회피). `listen_to_gbuffer()` 미지원.
+- **ROS 2 네이티브**: `--ros2 --rmw=cyclonedds --ros-domain-id=0` 내장 (`ros2_ackermann_control` 직접 구독). **주의(#10259)**: CARLA 1.0 내장 CycloneDDS는 SharedMemory 없이 빌드되었으므로 `CYCLONEDDS_URI` XML에 `<SharedMemory>` 태그가 없어야 한다.
+
+---
+
+## 3. `tt-raster` 패치 우선순위 & 현실적 FPS 추정
+
+### 3.1 패치 우선순위 (ROI 순)
+
+| 순위 | 항목 | 요지 | 난이도 |
+| :---: | --- | --- | :---: |
+| **P0-1** | `0003-lavapipe-ue58-compat.patch` | `lvp_device.c`: `TTR_VK_DEVICE_TYPE=discrete` → `DISCRETE_GPU` 보고 + `memoryTypeCount=3` (`0x07`, `0x06`, `0x0F`) 노출 → UE 5.8 Bindless SEGFAULT 해결 | 극소 (~15 LOC) |
+| **P0-2** | 샘플러/상태 거부 완화 | `lp_tensix.c`: `aniso > 1` / `min != mag` 수용, `R11G11B10F` RT 추가, `depth_only` + `Z32F_S8X24` 허용, 소량 `polygon_offset` 허용 | 소 (~80 LOC) |
+| **P1-1** | **BC1~BC7 디코드 + 영속 GDDR6 캐시** | `util_format_unpack_rgba_8unorm_rect()`로 1회 디코드 후 `(base, w, h, mip)` 키로 영속 캐싱 → 텍스처 드로우 0% → 85%+ 오프로드 | 중 (~150 LOC) |
+| **P1-2** | **텍스처 16→256 / 셰이더 캐시 64→512** | `TexDesc`/`MipTable` 확장 + `TTR_OP_TEX` 8-bit 슬롯 + 셰이더 캐시 해시맵화 | 중 (~200 LOC) |
+| **P1-3** | **비균일 `LOAD_OP_LOAD` 프리로드** | 기존 컬러/깊이 타일을 `in_buf_` 프리로드(또는 GDDR6 FBO 상주)하여 Translucency/Sky/Post 패스 연속 체이닝 | 중 (~250 LOC) |
+| **P2-1** | **MRT (`nr_cbufs=2..4`)** *(Path A 전용)* | Pass 2에서 `dx/dy` 즉석 유도로 Dest Slot 5, 6 해방 → GBuffer 0..3 패킹 (`FRAG_RESULT_DATA0..3`) | 대 (~600 LOC) |
+| **P2-2** | **Chip 2 + Chip 3 2칩 분할** | 단일 프로세스 `TTR_LP_CHIPS=2` vs **CARLA 1.0 Native Multi-GPU 2프로세스** (Primary Chip 2 = 물리+VP 1캠, Secondary Chip 3 = AE 6캠) 비교 확정 | 소 (설정) |
+
+### 3.2 현실적 FPS 추정 (`Town04_Opt`, Ryzen 7 9700X `LP_NUM_THREADS=8` + Blackhole Chip 2 & 3)
+
+| 단계 | VisionPilot 단독 (`1024×512`) | VP(`1024×512`) + AE 6캠(`sensor_tick=0.5`) 동시 | 판정 |
+| --- | --- | --- | --- |
+| **Stage 0** (무튜닝 + P0 부트 패치) | 0.4 ~ 1.2 FPS | 0.15 ~ 0.4 FPS | 95%+ CPU 컴퓨트/폴백. 불가 |
+| **Stage 1** (`Engine.ini` CVar + P0 + P1 BCn/256Tex, MRT 전) | 2.5 ~ 4.5 FPS | 1.2 ~ 2.2 FPS | Deferred BasePass CPU 잔류. 동기 디버깅용 |
+| **Stage 2 (Path A)** (Stage 1 + P2-1 MRT + P1-3 + 2칩 분리) | **6 ~ 10 FPS** | **VP 5–8 FPS + AE 1.5–2 Hz** | 클로즈드루프 시연 진입 가능 |
+| **Stage 3 (Path B)** (CARLA 1.0 `r.ForwardShading=1` 소스 재쿠킹 + P0~P1 + 2칩 분리) | **10 ~ 18 FPS** | **VP 10 Hz + AE 2 Hz 실시간** | **CES 1.0× 실시간 목표 달성 가능** |
+
+---
+
+## 4. 단계별 실행 계획 (Phase 2 착수 시 순서)
+
+### Step 1. `tt-metal` + `tt-raster` + Mesa 26.3.0 (`lvp_device.c` 패치 포함) 빌드 및 Chip 2/3 검증
+1. Ubuntu 24.04 빌드 툴체인 설치 (`clang-20`, `lld-20`, `llvm-20-dev`, `cmake`, `ninja-build`, `flex`, `bison`, `glslang-tools`, `libvulkan-dev`, `vulkan-tools`, `xvfb`, X11/XCB dev 패키지).
+2. `~/.config/tt-raster/host.env` 작성 (`2,3` 전용).
+3. `/home/ttuser/experiments/tt-metal` 릴리즈 빌드 (KMD/FW 충돌 시 `v0.81.1` 사용).
+4. `/home/ttuser/experiments/tt-raster` 빌드 + `0003-lavapipe-ue58-compat.patch` 추가 후 `scripts/build_mesa.sh --llvm`.
+5. `TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker`로 `probe_device`, `ttr_multichip --chips 2`, `vk_offscreen`, `vk_tex_test` 통과 및 Chip 0/1 무간섭 확인.
+
+### Step 2. `CARLA 1.0` 확보, 헤드리스 부팅 및 `TTR_LP_DEBUG=1` 폴백 히스토그램 실측
+1. `CARLA_1.0.tar.gz` + `AdditionalMaps_1.0.tar.gz` 설치 (`Town04_Opt`) 및 `carla-1.0` Python 휠 설치.
+2. `VK_ICD_FILENAMES=$HOME/experiments/mesa-install-llvm/share/vulkan/icd.d/lvp_icd.x86_64.json`, `TTR_VK_DEVICE_TYPE=discrete`, `TTR_LP=tensix`, `TTR_LP_CHIPS=2`, `TTR_LP_DEBUG=1`, `TT_VISIBLE_DEVICES=2,3`, `TTR_DISPATCH_CORE=worker`, `LP_NUM_THREADS=8`로 `./CarlaUnreal.sh -RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=Low --ros2 --rmw=cyclonedds` 부팅.
+3. **핵심 가설 2건 검증**:
+   - 가설 1: `lvp_device.c` 패치로 UE 5.8 SM6 Bindless가 크래시 없이 부팅되고 `sensor.camera.rgb` PNG가 정상 리드백되는지.
+   - 가설 2: `CarlaUnreal/Saved/Config/Linux/Engine.ini` (`chmod 444`)의 `r.Nanite=0`, `r.Shadow.Virtual.Enable=0`, `r.AllowOcclusionQueries=0`, `r.MaxAnisotropy=1`, `r.SceneColorFormat=4`가 Shipping 바이너리에 실제 반영되는지 (`grep "tensix:"` 폴백 히스토그램 집계).
+
+### Step 3. `tt-raster` 패치 (P0-2, P1-1 BCn, P1-2 256Tex) + Path A(MRT) vs Path B(Forward `Town04_Opt` 재쿠킹) 분기 확정
+- Step 2 실측 히스토그램을 근거로 Path A(P2-1 MRT + P1-3 `LOAD_OP_LOAD`) vs Path B(`r.ForwardShading=1` `Town04_Opt` 단독 쿠킹) 확정.
+- 단일 프로세스 `TTR_LP_CHIPS=2` vs CARLA 1.0 Native Multi-GPU 2프로세스(Chip 2=VP, Chip 3=AE) 벤치마크 비교.
+
+### Step 4. Closed-Loop 연결 (`CARLA 1.0` Chip 2+3 ↔ `VisionPilot` Chip 0 + `AutoE2E` Chip 1 + Autoware RViz)
+- `Town04_Opt` (`vehicle.lincoln.mkz`, `role_name='hero'`, `ros2_ackermann_control='true'`) 스폰.
+- 좌측 VisionPilot (`/carla/hero/main_cam/image` → `:20000` → `/carla/hero/ackermann_control_cmd`) + 우측 AutoE2E (6서라운드 `sensor_tick=0.5` + `Town04_Opt.xodr` 기반 맵/경로 → `:20001`).
+- 초기 통합은 `fixed_delta_seconds=0.1` 동기 모드로 폐루프 정확성 검증 후 실측 FPS에 맞춰 실시간화.
