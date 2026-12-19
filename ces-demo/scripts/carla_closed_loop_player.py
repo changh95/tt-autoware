@@ -1,0 +1,1298 @@
+#!/usr/bin/env python3
+"""carla_closed_loop_player.py - Phase 2 CARLA 1.0 Closed-Loop ROS 2 Bridge for QuietBox2 CES Demo.
+
+Drop-in replacement for `ces_replay_node.py --role player` inside the Autoware ROS 2 Humble container:
+  - Connects to CARLA 1.0 (running on Blackhole Chip 2 & Chip 3 via tt-raster + Mesa 26.3.0),
+    loads `Town04_Opt` in synchronous mode (`fixed_delta_seconds=0.1`), spawns ego `vehicle.lincoln.mkz`
+    on the highway loop + optional AI Traffic Manager NPCs.
+  - Captures frame-locked RGB images from:
+      * 1x VisionPilot front camera (`1024x512`, `fov=54 deg`, `x=1.5, z=1.6`, 10 Hz)
+      * 6x AutoE2E surround cameras (`front 1024x1024` + 5x `512x512`, `fov=87 deg`, `sensor_tick=0.5` = 2 Hz)
+      * 1x ego collision sensor for automatic collision/off-road recovery.
+  - Rasterizes live OpenDRIVE 1.4 HD map (`[14, 450, 300]`) & planned highway route (`[2, 450, 300]`)
+    via `carla_xodr_rasterizer.py`.
+  - Publishes the EXACT Phase 1 ROS 2 topic/TF/JSON contract consumed by `visionpilot`, `autoe2e`,
+    `compare`, and the Single Native Autoware RViz2 window (`ces_unified.rviz`).
+  - Runs TRUE closed-loop vehicle control (`ClosedLoopController`) subscribing to `/ces/ui/vp_stats`
+    and `/ces/ui/ae_stats` (+ `/ces/ae/trajectory`) and calling `vehicle.apply_control(...)` every tick!
+
+Pure-Python `ClosedLoopController`, camera calibration builders, and history helpers are importable
+and unit-testable without CARLA or ROS 2.
+"""
+from __future__ import annotations
+
+import argparse
+import array
+import base64
+import json
+import math
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import carla_xodr_rasterizer as XODR  # noqa: E402
+import ces_replay_node as RN  # noqa: E402
+import ces_rviz_lib as RL  # noqa: E402
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:  # pragma: no cover
+    np = None
+
+
+# --------------------------------------------------------------------------- Camera Rig Specifications (CARLA LH)
+# VisionPilot 3-in-1 front virtual camera (1024x512, 54 deg HFOV, windshield mount)
+VP_FRONT_CAM_SPEC: Dict[str, Any] = {
+    "width": 1024,
+    "height": 512,
+    "fov_deg": 54.0,
+    "x": 1.5,
+    "y": 0.0,
+    "z": 1.6,
+    "pitch": 0.0,
+    "yaw": 0.0,
+    "roll": 0.0,
+}
+
+# AutoE2E Reactive v1.0 6-camera surround ring (CARLA LH coordinates: +X fwd, +Y right, +Z up, +yaw right)
+# Matches KITScenes surround ring geometry (front 1024x1024 + 5x 512x512, 87 deg HFOV, 60 deg spacing).
+AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
+    "front":       {"width": 1024, "height": 1024, "fov_deg": 87.0, "x":  0.55, "y":  0.00, "z": 1.70, "pitch": 0.0, "yaw":    0.0, "roll": 0.0},
+    "front_left":  {"width":  512, "height":  512, "fov_deg": 87.0, "x":  0.15, "y": -0.20, "z": 1.85, "pitch": 0.0, "yaw":  -60.0, "roll": 0.0},
+    "front_right": {"width":  512, "height":  512, "fov_deg": 87.0, "x":  0.15, "y":  0.20, "z": 1.85, "pitch": 0.0, "yaw":   60.0, "roll": 0.0},
+    "rear_left":   {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.15, "y": -0.20, "z": 1.85, "pitch": 0.0, "yaw": -120.0, "roll": 0.0},
+    "rear":        {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.25, "y":  0.00, "z": 1.85, "pitch": 0.0, "yaw":  180.0, "roll": 0.0},
+    "rear_right":  {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.15, "y":  0.20, "z": 1.85, "pitch": 0.0, "yaw":  120.0, "roll": 0.0},
+}
+
+
+def build_vp_camera_calibration(spec: Mapping[str, Any] = VP_FRONT_CAM_SPEC) -> Dict[str, Any]:
+    """Compute exact VisionPilot front camera intrinsics K and base_link<-camera 4x4 transform."""
+    K = XODR.carla_pinhole_intrinsics(int(spec["width"]), int(spec["height"]), float(spec["fov_deg"]))
+    T_bc = XODR.carla_cam_extrinsics_to_ref(
+        float(spec["x"]), float(spec["y"]), float(spec["z"]),
+        float(spec.get("pitch", 0.0)), float(spec.get("yaw", 0.0)), float(spec.get("roll", 0.0)),
+        ref_height_m=0.0,
+    )
+    return {
+        "width": int(spec["width"]),
+        "height": int(spec["height"]),
+        "hfov_deg": float(spec["fov_deg"]),
+        "K": K,
+        "T_base_cam": T_bc,
+    }
+
+
+def build_carla_autoe2e_calibration(
+    rig: Mapping[str, Mapping[str, Any]] = AE_SURROUND_RIG,
+    *,
+    ref_height_m: float = RL.AE_EGO_HEIGHT_M,
+) -> Dict[str, Any]:
+    """Compute exact AutoE2E 6-camera calibration dict (`intrinsics` 3x3 + `T_ref_from_camera` 4x4 in KITScenes FLU)."""
+    cams: Dict[str, Any] = {}
+    for cname in RL.AE_CAMERAS:
+        sp = rig[cname]
+        cams[cname] = {
+            "intrinsics": XODR.carla_pinhole_intrinsics(int(sp["width"]), int(sp["height"]), float(sp["fov_deg"])),
+            "T_ref_from_camera": XODR.carla_cam_extrinsics_to_ref(
+                float(sp["x"]), float(sp["y"]), float(sp["z"]),
+                float(sp.get("pitch", 0.0)), float(sp.get("yaw", 0.0)), float(sp.get("roll", 0.0)),
+                ref_height_m=ref_height_m,
+            ),
+        }
+    return {"cameras": cams}
+
+
+# --------------------------------------------------------------------------- History & Geometry Helpers (pure Python)
+def build_live_egomotion_history(
+    samples: Sequence[Tuple[float, float, float, float]],
+    *,
+    steps: int = 64,
+) -> List[float]:
+    """Pack up to 64 oldest-first `(speed_mps, accel_mps2, yaw_rate_rad_s, curvature_1_m)` samples into
+    256 floats, clamping early frames to the oldest available sample and zeroing the latest accel
+    per KITScenes training policy."""
+    if not samples:
+        return [0.0] * (steps * 4)
+    n = len(samples)
+    out: List[float] = []
+    for k in range(steps):
+        idx = max(0, n - steps + k)
+        v, a, yr, curv = samples[idx]
+        if k == steps - 1:
+            a = 0.0
+        out.extend([float(v), float(a), float(yr), float(curv)])
+    return out
+
+
+def transform_world_xy_to_base(
+    world_xy: Sequence[Sequence[float]],
+    ego_pose_xyy: Tuple[float, float, float],
+) -> List[Tuple[float, float]]:
+    """Transform world FLU `(x, y)` points into current ego `base_link` FLU `(x, y)`."""
+    x0, y0, yaw0 = float(ego_pose_xyy[0]), float(ego_pose_xyy[1]), float(ego_pose_xyy[2])
+    c, s = math.cos(-yaw0), math.sin(-yaw0)
+    out: List[Tuple[float, float]] = []
+    for p in world_xy:
+        dx = float(p[0]) - x0
+        dy = float(p[1]) - y0
+        out.append((c * dx - s * dy, s * dx + c * dy))
+    return out
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return lo if val < lo else (hi if val > hi else val)
+
+
+# --------------------------------------------------------------------------- Closed-Loop Controller (pure Python)
+@dataclass
+class ControlCommand:
+    """Normalized CARLA VehicleControl output (+ diagnostic telemetry)."""
+    throttle: float
+    steer: float  # CARLA convention: [-1, +1], +steer = RIGHT, -steer = LEFT
+    brake: float
+    hand_brake: bool = False
+    reverse: bool = False
+    target_speed_mps: float = 0.0
+    mode: str = "visionpilot"
+    reason: str = "ok"
+    autopilot: bool = False
+
+
+class ClosedLoopController:
+    """Thread-safe closed-loop lateral + longitudinal controller for CARLA 1.0.
+
+    Supports three driver modes:
+      - `visionpilot`: Spatial curvature + CTE + Pure-Pursuit steering on VisionPilot's fused
+        AutoSteer/AutoDrive outputs, plus CIPO-aware ACC longitudinal PID (smooth braking < 35 m,
+        full stop < 10 m).
+      - `autoe2e`: SE(2)-carried Pure-Pursuit lookahead on AutoE2E's live 6.4 s trajectory with
+        yaw-rate damping & optional map-corridor safety clamp, plus velocity/accel PID tracking.
+      - `autopilot`: Delegates driving to CARLA Traffic Manager autopilot while logging telemetry.
+
+    Coordinate sign convention:
+      - Perception/planning inputs (`vp_curv`, `cte_m`, `centerline_xy`, `traj_xy`, `yaw_rate_rad_s`,
+        `lane_cte_flu`) are in right-handed Autoware/KITScenes **FLU** (`+X` forward, `+Y` left,
+        `+curv` = left turn, `+cte` = lane center to the left).
+      - Output `ControlCommand.steer` is in **CARLA** convention (`-1` full LEFT, `+1` full RIGHT).
+    """
+
+    def __init__(
+        self,
+        *,
+        driver: str = "visionpilot",
+        target_speed_mps: float = 14.0,
+        max_speed_mps: float = 22.0,
+        dt_s: float = 0.1,
+        wheelbase_m: float = RL.VP_WHEELBASE_M,
+        max_steer_rad: float = 0.61,  # ~35 deg max road-wheel angle (Lincoln MKZ)
+        k_curv: Optional[float] = None,
+        k_cte: float = 0.16,
+        k_yaw_damp: float = 0.12,
+        max_steer_rate: float = 0.25,
+        cipo_slow_dist_m: float = 35.0,
+        cipo_stop_dist_m: float = 10.0,
+        max_offroad_m: float = 5.5,
+        corridor_clamp_m: float = 1.8,
+        stale_timeout_s: float = 1.5,
+    ):
+        if driver not in ("visionpilot", "autoe2e", "autopilot"):
+            raise ValueError(f"driver must be visionpilot|autoe2e|autopilot, got {driver!r}")
+        self.driver = driver
+        self.target_speed_mps = float(target_speed_mps)
+        self.max_speed_mps = float(max_speed_mps)
+        self.dt_s = max(0.01, float(dt_s))
+        self.wheelbase_m = float(wheelbase_m)
+        self.max_steer_rad = max(0.15, float(max_steer_rad))
+        # Bicycle-model small-angle steering gain: steer_norm = -(wheelbase / max_steer_rad) * curv_flu
+        self.k_curv = float(k_curv) if k_curv is not None else (self.wheelbase_m / self.max_steer_rad)
+        self.k_cte = float(k_cte)
+        self.k_yaw_damp = float(k_yaw_damp)
+        self.max_steer_rate = float(max_steer_rate)
+        self.cipo_slow_dist_m = float(cipo_slow_dist_m)
+        self.cipo_stop_dist_m = float(cipo_stop_dist_m)
+        self.max_offroad_m = float(max_offroad_m)
+        self.corridor_clamp_m = float(corridor_clamp_m)
+        self.stale_timeout_s = float(stale_timeout_s)
+
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._vp_stats: Optional[Dict[str, Any]] = None
+            self._vp_ts: float = -1e9
+            self._ae_stats: Optional[Dict[str, Any]] = None
+            self._ae_ts: float = -1e9
+            self._ae_traj6: Optional[List[List[float]]] = None
+            self._ae_traj6_pose: Optional[Tuple[float, float, float]] = None
+            self._prev_steer: float = 0.0
+            self._speed_err_int: float = 0.0
+            self._prev_speed_err: float = 0.0
+            self._collision_latched: bool = False
+            self._collision_impulse: float = 0.0
+            self._stuck_ticks: int = 0
+
+    def update_vp_stats(self, stats: Mapping[str, Any], now_s: Optional[float] = None) -> None:
+        ts = time.monotonic() if now_s is None else float(now_s)
+        with self._lock:
+            self._vp_stats = dict(stats)
+            self._vp_ts = ts
+
+    def update_ae_stats(self, stats: Mapping[str, Any], now_s: Optional[float] = None) -> None:
+        ts = time.monotonic() if now_s is None else float(now_s)
+        with self._lock:
+            self._ae_stats = dict(stats)
+            self._ae_ts = ts
+
+    def update_ae_trajectory(
+        self,
+        traj_6col: Sequence[Sequence[float]],
+        pose_xyy: Optional[Tuple[float, float, float]] = None,
+        now_s: Optional[float] = None,
+    ) -> None:
+        """Optionally ingest full 6-col `[x, y, yaw, speed, accel, curv]` AutoE2E trajectory in ego frame."""
+        ts = time.monotonic() if now_s is None else float(now_s)
+        with self._lock:
+            self._ae_traj6 = [[float(v) for v in row[:6]] for row in traj_6col]
+            self._ae_traj6_pose = tuple(float(v) for v in pose_xyy) if pose_xyy is not None else None
+            self._ae_ts = max(self._ae_ts, ts)
+
+    def notify_collision(self, impulse_ns: float) -> None:
+        if float(impulse_ns) >= 50.0:
+            with self._lock:
+                self._collision_latched = True
+                self._collision_impulse = max(self._collision_impulse, float(impulse_ns))
+
+    def _rate_limit_steer(self, target_steer: float, max_abs: float = 1.0) -> float:
+        tgt = _clamp(target_steer, -max_abs, max_abs)
+        delta = _clamp(tgt - self._prev_steer, -self.max_steer_rate, self.max_steer_rate)
+        self._prev_steer = _clamp(self._prev_steer + delta, -max_abs, max_abs)
+        return self._prev_steer
+
+    def _speed_pid(
+        self,
+        v_target: float,
+        v_curr: float,
+        accel_ff: float = 0.0,
+    ) -> Tuple[float, float]:
+        err = v_target - v_curr
+        self._speed_err_int = _clamp(self._speed_err_int + err * self.dt_s, -1.5, 1.5)
+        d_err = (err - self._prev_speed_err) / self.dt_s
+        self._prev_speed_err = err
+        u = 0.35 * err + 0.06 * self._speed_err_int + 0.04 * d_err + 0.12 * accel_ff
+        if u >= 0.0:
+            return (_clamp(u, 0.0, 0.78), 0.0)
+        if err > -0.25 and accel_ff > -0.5:
+            # Gentle coasting deadband
+            return (0.0, 0.0)
+        return (0.0, _clamp(-u * 0.55, 0.0, 1.0))
+
+    def _compute_visionpilot(
+        self,
+        speed_mps: float,
+        vp: Optional[Dict[str, Any]],
+        stale: bool,
+    ) -> ControlCommand:
+        if vp is None or stale:
+            steer = self._rate_limit_steer(self._prev_steer * 0.7)
+            v_tgt = min(self.target_speed_mps * 0.5, 6.0)
+            thr, brk = self._speed_pid(v_tgt, speed_mps)
+            return ControlCommand(thr, steer, brk, target_speed_mps=v_tgt,
+                                  mode="visionpilot", reason="waiting_vp_stats")
+
+        curv_vp = float(vp.get("vp_curv") or 0.0)
+        inliers = int(vp.get("inliers") or 0)
+        cline = vp.get("centerline_xy") or []
+
+        # Extract CTE: prefer explicit `cte_m`, else `centerline_xy[0][1]` (ces_replay_node line 931 convention)
+        if vp.get("cte_m") is not None:
+            cte_flu = float(vp["cte_m"])
+        elif cline and abs(float(cline[0][0])) < 0.6:
+            cte_flu = float(cline[0][1])
+        else:
+            cte_flu = 0.0
+
+        # Pure-Pursuit curvature on RANSAC centerline when valid inliers exist
+        curv_eff = curv_vp
+        if inliers >= 12 and len(cline) >= 4:
+            ld = _clamp(0.8 * speed_mps + 5.0, 6.0, 18.0)
+            target_pt = None
+            for pt in cline:
+                px, py = float(pt[0]), float(pt[1])
+                if px >= 1.5 and math.hypot(px, py) >= ld:
+                    target_pt = (px, py)
+                    break
+            if target_pt is None:
+                fwd_pts = [(float(p[0]), float(p[1])) for p in cline if float(p[0]) >= 1.5]
+                if fwd_pts:
+                    target_pt = fwd_pts[-1]
+            if target_pt is not None:
+                tx, ty = target_pt
+                d2 = tx * tx + ty * ty
+                if d2 > 1.0:
+                    curv_pp = (2.0 * ty) / d2
+                    curv_eff = 0.5 * curv_vp + 0.5 * curv_pp
+
+        # FLU -> CARLA steer: +curv_flu (left turn) -> -steer; +cte_flu (lane left) -> -steer
+        steer_raw = -(self.k_curv * curv_eff + self.k_cte * cte_flu)
+        steer = self._rate_limit_steer(steer_raw, max_abs=0.90)
+
+        # CIPO-aware longitudinal ACC
+        v_tgt = self.target_speed_mps
+        # Curve speed limit (comfort lateral accel <= 3.0 m/s^2)
+        if abs(curv_eff) > 0.008:
+            v_curve = math.sqrt(3.0 / abs(curv_eff))
+            v_tgt = min(v_tgt, max(5.0, v_curve))
+
+        cipo_d = vp.get("cipo_dist_m")
+        reason = "vp_cruise"
+        if cipo_d is not None:
+            d = float(cipo_d)
+            if d < self.cipo_stop_dist_m:
+                self._speed_err_int = 0.0
+                brk = _clamp(0.75 + 0.025 * (self.cipo_stop_dist_m - d), 0.75, 1.0)
+                return ControlCommand(0.0, steer, brk, target_speed_mps=0.0,
+                                      mode="visionpilot", reason=f"cipo_stop_{d:.1f}m")
+            if d < self.cipo_slow_dist_m:
+                span = max(1.0, self.cipo_slow_dist_m - self.cipo_stop_dist_m)
+                frac = _clamp((d - self.cipo_stop_dist_m) / span, 0.0, 1.0)
+                v_tgt = min(v_tgt, self.target_speed_mps * frac)
+                reason = f"cipo_acc_{d:.1f}m"
+
+        thr, brk = self._speed_pid(v_tgt, speed_mps)
+        return ControlCommand(thr, steer, brk, target_speed_mps=v_tgt, mode="visionpilot", reason=reason)
+
+    def _compute_autoe2e(
+        self,
+        speed_mps: float,
+        ego_pose_xyy: Tuple[float, float, float],
+        yaw_rate_rad_s: float,
+        lane_cte_flu: Optional[float],
+        ae: Optional[Dict[str, Any]],
+        traj6: Optional[List[List[float]]],
+        traj6_pose: Optional[Tuple[float, float, float]],
+        stale: bool,
+    ) -> ControlCommand:
+        if (ae is None and traj6 is None) or stale:
+            steer = self._rate_limit_steer(self._prev_steer * 0.7)
+            v_tgt = min(self.target_speed_mps * 0.5, 6.0)
+            thr, brk = self._speed_pid(v_tgt, speed_mps)
+            return ControlCommand(thr, steer, brk, target_speed_mps=v_tgt,
+                                  mode="autoe2e", reason="waiting_ae_stats")
+
+        # Assemble 6-column trajectory in plan-time ego frame
+        if traj6 is not None and len(traj6) >= 2:
+            raw_traj = traj6
+            plan_pose = traj6_pose or (tuple(ae["pose_xyy"]) if (ae and ae.get("pose_xyy")) else None)
+            has_vel_cols = True
+        elif ae and ae.get("trajectory"):
+            raw_traj = [[float(v) for v in row[:6]] for row in ae["trajectory"]]
+            plan_pose = tuple(ae["pose_xyy"]) if ae.get("pose_xyy") else None
+            has_vel_cols = len(raw_traj[0]) >= 5
+        elif ae and ae.get("traj_xy"):
+            raw_traj = [[float(p[0]), float(p[1]), 0.0, 0.0, 0.0, 0.0] for p in ae["traj_xy"]]
+            plan_pose = tuple(ae["pose_xyy"]) if ae.get("pose_xyy") else None
+            has_vel_cols = False
+        else:
+            steer = self._rate_limit_steer(self._prev_steer * 0.7)
+            thr, brk = self._speed_pid(min(self.target_speed_mps * 0.5, 6.0), speed_mps)
+            return ControlCommand(thr, steer, brk, target_speed_mps=6.0, mode="autoe2e", reason="empty_ae_traj")
+
+        # Carry 2 Hz plan forward into current 10 Hz ego pose via SE(2)
+        if plan_pose is not None and len(plan_pose) >= 3:
+            traj = RN.transform_traj_se2(raw_traj, (plan_pose[0], plan_pose[1], plan_pose[2]), ego_pose_xyy)
+        else:
+            traj = raw_traj
+
+        # Pure-Pursuit lookahead on carried trajectory
+        ld = _clamp(0.75 * speed_mps + 5.0, 6.0, 22.0)
+        target_pt: Optional[Tuple[float, float]] = None
+        for row in traj:
+            tx, ty = float(row[0]), float(row[1])
+            if tx >= 1.0 and math.hypot(tx, ty) >= ld:
+                target_pt = (tx, ty)
+                break
+        if target_pt is None:
+            fwd = [(float(r[0]), float(r[1])) for r in traj if float(r[0]) >= 1.0]
+            if fwd:
+                target_pt = fwd[-1]
+
+        reason = "ae_pure_pursuit"
+        if target_pt is not None:
+            tx, ty = target_pt
+            d2 = tx * tx + ty * ty
+            kappa_pp = (2.0 * ty) / max(1.0, d2)
+            delta_flu = math.atan(self.wheelbase_m * kappa_pp)
+            # FLU -> CARLA steer (-delta_flu / max_steer) + yaw-rate damping (+k * yaw_rate_flu opposes spin)
+            steer_raw = -(delta_flu / self.max_steer_rad) + self.k_yaw_damp * float(yaw_rate_rad_s)
+        else:
+            ae_curv = float((ae or {}).get("ae_curv") or 0.0)
+            steer_raw = -(self.k_curv * ae_curv)
+            reason = "ae_curv_fallback"
+
+        # Optional HD-map corridor safety clamp (prevents barrier clips during 2 Hz latency)
+        if lane_cte_flu is not None and abs(lane_cte_flu) > self.corridor_clamp_m:
+            excess = lane_cte_flu - math.copysign(self.corridor_clamp_m, lane_cte_flu)
+            # +lane_cte_flu means lane center is to the LEFT -> steer LEFT (-steer)
+            steer_raw -= _clamp(0.20 * excess, -0.35, 0.35)
+            reason = "ae_corridor_clamp"
+
+        steer = self._rate_limit_steer(steer_raw, max_abs=0.85)
+
+        # Target speed & accel from AutoE2E 6.4 s trajectory
+        if has_vel_cols:
+            sub = traj[: min(12, len(traj))]
+            v_plan = sum(max(0.0, float(r[3])) for r in sub) / max(1, len(sub))
+            a_plan = sum(float(r[4]) for r in traj[: min(5, len(traj))]) / max(1, min(5, len(traj)))
+        else:
+            # Estimate planned velocity from finite-difference spacing along raw_traj (dt=0.1 s)
+            n_sp = min(15, len(raw_traj) - 1)
+            if n_sp >= 1:
+                ds_sum = sum(
+                    math.hypot(raw_traj[k + 1][0] - raw_traj[k][0], raw_traj[k + 1][1] - raw_traj[k][1])
+                    for k in range(n_sp)
+                )
+                v_plan = ds_sum / (n_sp * 0.1)
+                if n_sp >= 6:
+                    v0 = math.hypot(raw_traj[2][0] - raw_traj[0][0], raw_traj[2][1] - raw_traj[0][1]) / 0.2
+                    v1 = math.hypot(raw_traj[6][0] - raw_traj[4][0], raw_traj[6][1] - raw_traj[4][1]) / 0.2
+                    a_plan = _clamp((v1 - v0) / 0.4, -4.0, 3.0)
+                else:
+                    a_plan = 0.0
+            else:
+                v_plan, a_plan = self.target_speed_mps, 0.0
+
+        v_tgt = _clamp(v_plan, 0.0, self.max_speed_mps)
+        if v_tgt < 0.6 and speed_mps < 0.8:
+            return ControlCommand(0.0, steer, 0.65, target_speed_mps=0.0, mode="autoe2e", reason="ae_stop")
+        thr, brk = self._speed_pid(v_tgt, speed_mps, accel_ff=a_plan)
+        return ControlCommand(thr, steer, brk, target_speed_mps=v_tgt, mode="autoe2e", reason=reason)
+
+    def compute_control(
+        self,
+        speed_mps: float,
+        ego_pose_xyy: Tuple[float, float, float],
+        *,
+        yaw_rate_rad_s: float = 0.0,
+        lane_cte_flu: Optional[float] = None,
+        now_s: Optional[float] = None,
+    ) -> ControlCommand:
+        """Compute one tick of CARLA VehicleControl (`throttle`, `steer`, `brake`)."""
+        ts = time.monotonic() if now_s is None else float(now_s)
+        if self.driver == "autopilot":
+            return ControlCommand(0.0, 0.0, 0.0, target_speed_mps=self.target_speed_mps,
+                                  mode="autopilot", reason="carla_tm_autopilot", autopilot=True)
+        with self._lock:
+            vp = dict(self._vp_stats) if self._vp_stats is not None else None
+            vp_stale = (ts - self._vp_ts) > self.stale_timeout_s
+            ae = dict(self._ae_stats) if self._ae_stats is not None else None
+            ae_stale = (ts - self._ae_ts) > max(self.stale_timeout_s, 2.5)
+            traj6 = [list(r) for r in self._ae_traj6] if self._ae_traj6 is not None else None
+            traj6_pose = self._ae_traj6_pose
+
+        if self.driver == "visionpilot":
+            return self._compute_visionpilot(float(speed_mps), vp, vp_stale)
+        return self._compute_autoe2e(
+            float(speed_mps), ego_pose_xyy, float(yaw_rate_rad_s), lane_cte_flu,
+            ae, traj6, traj6_pose, ae_stale,
+        )
+
+    def check_recovery(
+        self,
+        episode_ticks: int,
+        speed_mps: float,
+        *,
+        lateral_dist_m: Optional[float] = None,
+        cipo_dist_m: Optional[float] = None,
+    ) -> Optional[str]:
+        """Return recovery reason (`collision`, `offroad`, `stuck`) if ego needs highway respawn."""
+        if episode_ticks < 8:
+            with self._lock:
+                self._collision_latched = False
+                self._stuck_ticks = 0
+            return None
+        with self._lock:
+            if self._collision_latched:
+                return f"collision_{self._collision_impulse:.0f}Ns"
+        if lateral_dist_m is not None and float(lateral_dist_m) > self.max_offroad_m:
+            return f"offroad_{float(lateral_dist_m):.2f}m"
+        # Stuck detector (disabled when cleanly stopped behind a close lead vehicle)
+        if float(speed_mps) < 0.35 and (cipo_dist_m is None or float(cipo_dist_m) > 15.0):
+            self._stuck_ticks += 1
+            if self._stuck_ticks >= int(round(10.0 / self.dt_s)):
+                return "stuck_timeout"
+        else:
+            self._stuck_ticks = 0
+        return None
+
+
+# --------------------------------------------------------------------------- Atomic RAM Ring Buffer
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _atomic_save_npz(path: Path, map_context: Any, route_mask: Any) -> None:
+    tmp = path.with_name(path.stem + ".tmp.npz")
+    np.savez(tmp, map_context=map_context, route_mask=route_mask)
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------- CARLA + ROS 2 Live Runtime
+def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[Any]:
+    """Rank CARLA spawn points preferring multi-lane highway segments with long unobstructed road ahead."""
+    scored: List[Tuple[float, int, Any]] = []
+    for idx, sp in enumerate(spawn_points):
+        wp = carla_map.get_waypoint(sp.location, project_to_road=True)
+        if wp is None or wp.is_junction:
+            continue
+        # Score by number of adjacent same-direction driving lanes + straight/long road continuity
+        same_lanes = 1
+        l_wp = wp.get_left_lane()
+        while l_wp is not None and l_wp.lane_type == wp.lane_type and (l_wp.lane_id * wp.lane_id > 0):
+            same_lanes += 1
+            l_wp = l_wp.get_left_lane()
+        r_wp = wp.get_right_lane()
+        while r_wp is not None and r_wp.lane_type == wp.lane_type and (r_wp.lane_id * wp.lane_id > 0):
+            same_lanes += 1
+            r_wp = r_wp.get_right_lane()
+        # Trace 80 m ahead to prefer smooth non-junction highway stretches
+        cur = wp
+        clear_m = 0.0
+        for _ in range(20):
+            nxts = cur.next(4.0)
+            if not nxts:
+                break
+            cur = nxts[0]
+            if cur.is_junction:
+                break
+            clear_m += 4.0
+        score = same_lanes * 25.0 + clear_m
+        scored.append((score, idx, sp))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [sp for _, _, sp in scored] if scored else list(spawn_points)
+
+
+def _trace_carla_route_flu(
+    carla_map: Any,
+    ego_loc: Any,
+    ego_yaw_deg: float,
+    *,
+    ahead_m: float = 120.0,
+    behind_m: float = 12.0,
+    step_m: float = 2.0,
+) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+    """Trace CARLA waypoint lane centerline ahead/behind ego -> `(route_world_flu, ahead_world_flu)`."""
+    wp0 = carla_map.get_waypoint(ego_loc, project_to_road=True)
+    if wp0 is None:
+        return [], []
+    # Trace behind
+    back_pts: List[Tuple[float, float]] = []
+    cur = wp0
+    for _ in range(int(behind_m / step_m)):
+        prevs = cur.previous(step_m)
+        if not prevs:
+            break
+        cur = prevs[0]
+        back_pts.append((float(cur.transform.location.x), -float(cur.transform.location.y)))
+    back_pts.reverse()
+
+    # Trace ahead (prefer straightest continuation at forks/junctions)
+    ahead_pts: List[Tuple[float, float]] = [
+        (float(wp0.transform.location.x), -float(wp0.transform.location.y))
+    ]
+    cur = wp0
+    for _ in range(int(ahead_m / step_m)):
+        nxts = cur.next(step_m)
+        if not nxts:
+            break
+        if len(nxts) == 1:
+            cur = nxts[0]
+        else:
+            cur_yaw = math.radians(cur.transform.rotation.yaw)
+            cur = min(
+                nxts,
+                key=lambda w: abs(XODR.wrap_pi(math.radians(w.transform.rotation.yaw) - cur_yaw)),
+            )
+        ahead_pts.append((float(cur.transform.location.x), -float(cur.transform.location.y)))
+    return back_pts + ahead_pts, ahead_pts
+
+
+def _carla_bgra_to_jpeg(image: Any, quality: int = 88) -> bytes:
+    """Encode CARLA raw BGRA `carla.Image` buffer -> JPEG bytes via OpenCV."""
+    import cv2  # noqa: PLC0415
+
+    arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
+    bgr = arr[:, :, :3]
+    ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    if not ok:
+        raise RuntimeError("cv2.imencode(.jpg) failed on CARLA image")
+    return enc.tobytes()
+
+
+def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires CARLA 1.0 + ROS 2 Humble
+    import carla  # noqa: PLC0415
+    import rclpy  # noqa: PLC0415
+    from autoware_planning_msgs.msg import Trajectory  # noqa: PLC0415
+    from geometry_msgs.msg import Pose, PoseStamped, TransformStamped  # noqa: PLC0415
+    from nav_msgs.msg import Path as PathMsg  # noqa: PLC0415
+    from rclpy.executors import MultiThreadedExecutor  # noqa: PLC0415
+    from rclpy.node import Node  # noqa: PLC0415
+    from rclpy.qos import HistoryPolicy, DurabilityPolicy, QoSProfile, ReliabilityPolicy  # noqa: PLC0415
+    from sensor_msgs.msg import CompressedImage  # noqa: PLC0415
+    from std_msgs.msg import ColorRGBA, Header, String  # noqa: PLC0415
+    from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster  # noqa: PLC0415
+    from visualization_msgs.msg import Marker, MarkerArray  # noqa: PLC0415
+
+    def _hdr(stamp, frame_id: str) -> Header:
+        h = Header()
+        h.stamp = stamp
+        h.frame_id = frame_id
+        return h
+
+    def _pose(x: float, y: float, z: float, yaw: float) -> Pose:
+        p = Pose()
+        p.position.x, p.position.y, p.position.z = float(x), float(y), float(z)
+        qx, qy, qz, qw = RL.yaw_quat(yaw)
+        p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = qx, qy, qz, qw
+        return p
+
+    def _col(r: float, g: float, b: float, a: float = 1.0) -> ColorRGBA:
+        c = ColorRGBA()
+        c.r, c.g, c.b, c.a = float(r), float(g), float(b), float(a)
+        return c
+
+    qos_rel = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE,
+                         durability=DurabilityPolicy.VOLATILE, history=HistoryPolicy.KEEP_LAST)
+    qos_ui = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT,
+                        durability=DurabilityPolicy.VOLATILE, history=HistoryPolicy.KEEP_LAST)
+
+    controller = ClosedLoopController(
+        driver=args.driver,
+        target_speed_mps=args.target_speed,
+        dt_s=args.delta,
+        max_offroad_m=args.max_offroad_m,
+    )
+
+    rclpy.init(args=sys.argv)
+
+    class CarlaBridgeNode(Node):
+        def __init__(self):
+            super().__init__("carla_closed_loop_player")
+            self.tf_br = TransformBroadcaster(self)
+            self.tf_static_br = StaticTransformBroadcaster(self)
+            self.pub_ego = self.create_publisher(MarkerArray, "/ces/ego_marker", qos_rel)
+            self.pub_logged = self.create_publisher(PathMsg, "/ces/logged_path", qos_rel)
+            self.pub_vp_img = self.create_publisher(CompressedImage, "/ces/vp/input/front/compressed", qos_rel)
+            self.pub_vp_meta = self.create_publisher(String, "/ces/vp/input/frame_meta", qos_rel)
+            self.pub_ae_step = self.create_publisher(String, "/ces/ae/input/step", qos_rel)
+            self.create_subscription(String, "/ces/ui/vp_stats", self._on_vp_stats, qos_ui)
+            self.create_subscription(String, "/ces/ui/ae_stats", self._on_ae_stats, qos_ui)
+            self.create_subscription(Trajectory, "/ces/ae/trajectory", self._on_ae_traj, qos_rel)
+            self.latest_ego_pose: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+            self.latest_cipo_dist: Optional[float] = None
+
+        def _on_vp_stats(self, msg: String) -> None:
+            try:
+                d = json.loads(msg.data)
+            except Exception:  # noqa: BLE001
+                return
+            self.latest_cipo_dist = d.get("cipo_dist_m")
+            controller.update_vp_stats(d)
+
+        def _on_ae_stats(self, msg: String) -> None:
+            try:
+                d = json.loads(msg.data)
+            except Exception:  # noqa: BLE001
+                return
+            controller.update_ae_stats(d)
+
+        def _on_ae_traj(self, msg: Trajectory) -> None:
+            if not msg.points:
+                return
+            x0, y0, yaw0 = self.latest_ego_pose
+            c, s = math.cos(-yaw0), math.sin(-yaw0)
+            rows: List[List[float]] = []
+            for pt in msg.points:
+                dx = float(pt.pose.position.x) - x0
+                dy = float(pt.pose.position.y) - y0
+                lx = c * dx - s * dy
+                ly = s * dx + c * dy
+                qz, qw = float(pt.pose.orientation.z), float(pt.pose.orientation.w)
+                wyaw = 2.0 * math.atan2(qz, qw)
+                rows.append([
+                    lx, ly, XODR.wrap_pi(wyaw - yaw0),
+                    float(pt.longitudinal_velocity_mps),
+                    float(pt.acceleration_mps2),
+                    0.0,
+                ])
+            controller.update_ae_trajectory(rows, pose_xyy=self.latest_ego_pose)
+
+        def publish_static(self, vp_T_bc: Sequence[Sequence[float]]) -> None:
+            stamp = self.get_clock().now().to_msg()
+            R = [[vp_T_bc[r][c] for c in range(3)] for r in range(3)]
+            qx, qy, qz, qw = RL.mat_to_quat(R)
+            t1 = TransformStamped()
+            t1.header = _hdr(stamp, "base_link")
+            t1.child_frame_id = "camera_front_vp"
+            t1.transform.translation.x = float(vp_T_bc[0][3])
+            t1.transform.translation.y = float(vp_T_bc[1][3])
+            t1.transform.translation.z = float(vp_T_bc[2][3])
+            t1.transform.rotation.x, t1.transform.rotation.y = qx, qy
+            t1.transform.rotation.z, t1.transform.rotation.w = qz, qw
+
+            t2 = TransformStamped()
+            t2.header = _hdr(stamp, "base_link")
+            t2.child_frame_id = "ego_autoe2e"
+            t2.transform.translation.z = RL.AE_EGO_HEIGHT_M
+            t2.transform.rotation.w = 1.0
+            self.tf_static_br.sendTransform([t1, t2])
+
+        def publish_ego_mesh(self) -> None:
+            stamp = self.get_clock().now().to_msg()
+            eg = MarkerArray()
+            car = Marker(header=_hdr(stamp, "base_link"), ns="ego", id=0,
+                         type=Marker.MESH_RESOURCE, action=Marker.ADD)
+            car.pose = _pose(RN.EGO_LEXUS_X_OFFSET, 0.0, 0.0, 0.0)
+            qx, qy, qz, qw = RL.mat_to_quat(RL.matmul3(
+                RL.quat_to_mat(0.0, 0.0, 1.0, 0.0),
+                RL.quat_to_mat(math.sin(math.pi / 4.0), 0.0, 0.0, math.cos(math.pi / 4.0)),
+            ))
+            car.pose.orientation.x, car.pose.orientation.y = qx, qy
+            car.pose.orientation.z, car.pose.orientation.w = qz, qw
+            car.scale.x = car.scale.y = car.scale.z = 1.0
+            car.mesh_resource = args.ego_mesh
+            car.mesh_use_embedded_materials = True
+            car.color = _col(0.0, 0.0, 0.0, 0.0)
+            car.frame_locked = True
+            eg.markers.append(car)
+            self.pub_ego.publish(eg)
+
+        def publish_tf_and_route(self, x: float, y: float, yaw: float, logged_xy: Sequence[Tuple[float, float]]) -> Any:
+            stamp = self.get_clock().now().to_msg()
+            t = TransformStamped()
+            t.header = _hdr(stamp, "map")
+            t.child_frame_id = "base_link"
+            t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = float(x), float(y), 0.0
+            qx, qy, qz, qw = RL.yaw_quat(yaw)
+            t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = qx, qy, qz, qw
+            self.tf_br.sendTransform(t)
+
+            pm = PathMsg(header=_hdr(stamp, "base_link"))
+            pts_gt = [(0.0, 0.0)] + [(float(px), float(py)) for px, py in logged_xy]
+            hs_gt = RL.heading_along(pts_gt)
+            for (gx, gy), gh in zip(pts_gt, hs_gt):
+                pm.poses.append(PoseStamped(header=_hdr(stamp, "base_link"), pose=_pose(gx, gy, 0.05, gh)))
+            self.pub_logged.publish(pm)
+            return stamp
+
+    node = CarlaBridgeNode()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    stop_evt = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop_evt.set())
+    signal.signal(signal.SIGINT, lambda *_: stop_evt.set())
+    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread.start()
+
+    ram_dir = Path(args.ram_dir)
+    ram_dir.mkdir(parents=True, exist_ok=True)
+    log_f = open(Path(args.log_dir) / "carla_closed_loop.jsonl", "a", buffering=1) if args.log_dir else None
+
+    vp_calib = build_vp_camera_calibration()
+    ae_calib = build_carla_autoe2e_calibration()
+    node.publish_static(vp_calib["T_base_cam"])
+    node.publish_ego_mesh()
+
+    spawned_actors: List[Any] = []
+    orig_settings = None
+    world = None
+    tm = None
+
+    try:
+        node.get_logger().info(f"Connecting to CARLA 1.0 at {args.carla_host}:{args.carla_port} (map={args.map}, driver={args.driver})")
+        client = carla.Client(args.carla_host, int(args.carla_port))
+        client.set_timeout(float(args.carla_timeout))
+        world = client.get_world()
+        cur_map_name = world.get_map().name
+        if not args.no_reload and args.map.lower() not in cur_map_name.lower():
+            node.get_logger().info(f"Loading CARLA map {args.map} (was {cur_map_name})")
+            world = client.load_world(args.map)
+        carla_map = world.get_map()
+        scene_name = args.map
+
+        # Build OpenDRIVE rasterizer
+        xodr_path = Path(args.xodr) if args.xodr else None
+        if xodr_path is None:
+            for cand in (
+                Path(f"/ces_carla_maps/{args.map}.xodr"),
+                Path(f"/home/ttuser/experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive/{args.map}.xodr"),
+            ):
+                if cand.is_file():
+                    xodr_path = cand
+                    break
+        if xodr_path is not None and xodr_path.is_file():
+            node.get_logger().info(f"Loading OpenDRIVE map from {xodr_path}")
+            rasterizer = XODR.OpenDriveRasterizer.from_xodr(xodr_path)
+        else:
+            node.get_logger().info("Loading OpenDRIVE map from live carla.Map.to_opendrive()")
+            rasterizer = XODR.OpenDriveRasterizer.from_carla_map(carla_map)
+        node.get_logger().info(f"OpenDRIVE rasterizer ready: {rasterizer.stats}")
+
+        # Configure synchronous mode
+        orig_settings = world.get_settings()
+        settings = world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = float(args.delta)
+        world.apply_settings(settings)
+
+        tm = client.get_trafficmanager(int(args.tm_port))
+        tm.set_synchronous_mode(True)
+        tm.set_global_distance_to_leading_vehicle(3.0)
+
+        # Rank highway spawn points & spawn ego vehicle
+        all_spawns = carla_map.get_spawn_points()
+        hw_spawns = _select_highway_spawns(carla_map, all_spawns)
+        if not hw_spawns:
+            raise RuntimeError("No spawn points returned by CARLA map")
+        spawn_cursor = int(args.spawn_index) % len(hw_spawns) if args.spawn_index >= 0 else 0
+
+        bp_lib = world.get_blueprint_library()
+        ego_bp = None
+        for cand_bp in ("vehicle.lincoln.mkz", "vehicle.lincoln.mkz_2020", "vehicle.tesla.model3"):
+            matches = bp_lib.filter(cand_bp)
+            if matches:
+                ego_bp = matches[0]
+                break
+        if ego_bp is None:
+            ego_bp = bp_lib.filter("vehicle.*")[0]
+        if ego_bp.has_attribute("role_name"):
+            ego_bp.set_attribute("role_name", "hero")
+
+        ego = None
+        for attempt in range(len(hw_spawns)):
+            sp = hw_spawns[(spawn_cursor + attempt) % len(hw_spawns)]
+            ego = world.try_spawn_actor(ego_bp, sp)
+            if ego is not None:
+                spawn_cursor = (spawn_cursor + attempt) % len(hw_spawns)
+                break
+        if ego is None:
+            raise RuntimeError("Failed to spawn ego vehicle at any highway spawn point")
+        spawned_actors.append(ego)
+        if args.driver == "autopilot":
+            ego.set_autopilot(True, int(args.tm_port))
+        node.get_logger().info(f"Spawned ego {ego.type_id} at highway spawn #{spawn_cursor}")
+
+        # Spawn optional AI traffic vehicles on other spawn points
+        npc_bps = [b for b in bp_lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
+        npc_count = 0
+        for sp_idx, sp in enumerate(hw_spawns):
+            if npc_count >= int(args.traffic):
+                break
+            if sp_idx == spawn_cursor:
+                continue
+            bp_n = npc_bps[npc_count % len(npc_bps)]
+            if bp_n.has_attribute("role_name"):
+                bp_n.set_attribute("role_name", "autopilot")
+            npc = world.try_spawn_actor(bp_n, sp)
+            if npc is not None:
+                npc.set_autopilot(True, int(args.tm_port))
+                spawned_actors.append(npc)
+                npc_count += 1
+        node.get_logger().info(f"Spawned {npc_count} Traffic Manager NPC vehicles")
+
+        # Attach cameras & collision sensor
+        ae_stride = max(1, int(round(1.0 / max(1e-3, float(args.delta) * float(args.ae_hz)))))
+        ae_tick_s = ae_stride * float(args.delta)
+        pp_val = "True" if args.postprocess else "False"
+
+        def _spawn_rgb(spec: Mapping[str, Any], sensor_tick: float) -> Tuple[Any, queue.Queue]:
+            bp = bp_lib.find("sensor.camera.rgb")
+            bp.set_attribute("image_size_x", str(int(spec["width"])))
+            bp.set_attribute("image_size_y", str(int(spec["height"])))
+            bp.set_attribute("fov", str(float(spec["fov_deg"])))
+            bp.set_attribute("sensor_tick", f"{sensor_tick:.4f}")
+            if bp.has_attribute("enable_postprocess_effects"):
+                bp.set_attribute("enable_postprocess_effects", pp_val)
+            tf = carla.Transform(
+                carla.Location(x=float(spec["x"]), y=float(spec["y"]), z=float(spec["z"])),
+                carla.Rotation(pitch=float(spec["pitch"]), yaw=float(spec["yaw"]), roll=float(spec["roll"])),
+            )
+            cam = world.spawn_actor(bp, tf, attach_to=ego)
+            q: queue.Queue = queue.Queue(maxsize=8)
+
+            def _cb(img: Any) -> None:
+                try:
+                    q.put_nowait(img)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    q.put_nowait(img)
+
+            cam.listen(_cb)
+            spawned_actors.append(cam)
+            return cam, q
+
+        _, q_vp = _spawn_rgb(VP_FRONT_CAM_SPEC, sensor_tick=0.0)
+        q_ae: Dict[str, queue.Queue] = {}
+        for cname in RL.AE_CAMERAS:
+            _, q_ae[cname] = _spawn_rgb(AE_SURROUND_RIG[cname], sensor_tick=ae_tick_s)
+
+        col_bp = bp_lib.find("sensor.other.collision")
+        col_sensor = world.spawn_actor(col_bp, carla.Transform(), attach_to=ego)
+
+        def _on_col(event: Any) -> None:
+            imp = event.normal_impulse
+            mag = math.sqrt(imp.x * imp.x + imp.y * imp.y + imp.z * imp.z)
+            controller.notify_collision(mag)
+
+        col_sensor.listen(_on_col)
+        spawned_actors.append(col_sensor)
+
+        def _wait_frame(q: queue.Queue, target_frame: int, timeout_s: float = 10.0) -> Any:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline and not stop_evt.is_set():
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    img = q.get(timeout=min(0.5, rem))
+                except queue.Empty:
+                    continue
+                if img.frame == target_frame:
+                    return img
+                if img.frame > target_frame:
+                    return img
+            raise TimeoutError(f"Timed out waiting for CARLA sensor frame {target_frame}")
+
+        # Main synchronous closed-loop simulation loop
+        episode = 1
+        ep_tick = 0
+        total_tick = 0
+        ae_step_idx = 0
+        ring_slots = 64
+        ego_hist_ring: Deque[Tuple[float, float, float, float]] = deque(maxlen=64)
+        pose_ring: Deque[Tuple[float, float, float]] = deque(maxlen=64)
+        prev_speed = 0.0
+        latest_surround_paths: Dict[str, str] = {}
+        label = f"CARLA Closed-Loop [{args.driver}]"
+        stream_id = f"carla_{scene_name}_ep{episode}"
+
+        node.get_logger().info(
+            f"Entering synchronous closed-loop tick loop (delta={args.delta}s, ae_stride={ae_stride}, driver={args.driver})"
+        )
+
+        while not stop_evt.is_set() and rclpy.ok():
+            if int(args.max_ticks) > 0 and total_tick >= int(args.max_ticks):
+                break
+            t_tick0 = time.monotonic()
+            world_frame = world.tick()
+
+            # Read ego kinematics (CARLA LH -> Autoware FLU)
+            tf_c = ego.get_transform()
+            vel_c = ego.get_velocity()
+            ang_c = ego.get_angular_velocity()
+            x_flu, y_flu, z_flu, yaw_flu, _, _ = XODR.carla_pose_to_flu(
+                tf_c.location.x, tf_c.location.y, tf_c.location.z, tf_c.rotation.yaw,
+            )
+            speed_mps = math.hypot(float(vel_c.x), float(vel_c.y))
+            yaw_rate_flu = -math.radians(float(ang_c.z))  # CARLA +deg/s yaw is CW -> negate for FLU CCW
+            accel_mps2 = (speed_mps - prev_speed) / float(args.delta) if ep_tick > 0 else 0.0
+            prev_speed = speed_mps
+            driven_curv = _clamp((yaw_rate_flu / speed_mps) if speed_mps > 0.8 else 0.0, -0.15, 0.15)
+
+            ego_pose_xyy = (x_flu, y_flu, yaw_flu)
+            node.latest_ego_pose = ego_pose_xyy
+            ego_hist_ring.append((speed_mps, accel_mps2, yaw_rate_flu, driven_curv))
+            pose_ring.append(ego_pose_xyy)
+            ego_hist_256 = build_live_egomotion_history(list(ego_hist_ring), steps=64)
+            past_xy = transform_world_xy_to_base(list(pose_ring), ego_pose_xyy)
+
+            # Query nearest OpenDRIVE driving lane (for corridor clamp & off-road recovery)
+            lane_info = rasterizer.nearest_driving_lane(x_flu, y_flu, yaw_flu)
+            lat_dist_m = lane_info["distance_m"] if lane_info is not None else None
+            lane_cte_flu = lane_info["signed_cte_flu"] if lane_info is not None else None
+
+            # Trace CARLA highway route ahead for route_mask & /ces/logged_path
+            route_world_flu, ahead_world_flu = _trace_carla_route_flu(carla_map, tf_c.location, tf_c.rotation.yaw)
+            logged_xy = transform_world_xy_to_base(ahead_world_flu[1:51], ego_pose_xyy)
+
+            # Capture VisionPilot front image (every tick)
+            vp_img = _wait_frame(q_vp, world_frame)
+            vp_jpg = _carla_bgra_to_jpeg(vp_img, quality=88)
+            slot = total_tick % ring_slots
+            vp_path = ram_dir / f"vp_front_{slot:03d}.jpg"
+            _atomic_write_bytes(vp_path, vp_jpg)
+
+            # Capture 6 surround images & rasterize OpenDRIVE HD map on AutoE2E ticks (2 Hz)
+            is_ae_tick = (ep_tick % ae_stride == 0)
+            step_npz_path: Optional[Path] = None
+            if is_ae_tick:
+                cur_sur_paths: Dict[str, str] = {}
+                for cname in RL.AE_CAMERAS:
+                    s_img = _wait_frame(q_ae[cname], world_frame)
+                    s_jpg = _carla_bgra_to_jpeg(s_img, quality=85)
+                    sp_file = ram_dir / f"ae_{cname}_{slot:03d}.jpg"
+                    _atomic_write_bytes(sp_file, s_jpg)
+                    cur_sur_paths[cname] = str(sp_file)
+                latest_surround_paths = cur_sur_paths
+                mc, rm = rasterizer.rasterize(x_flu, y_flu, yaw_flu, route_world_xy=route_world_flu)
+                step_npz_path = ram_dir / f"ae_step_{slot:03d}.npz"
+                _atomic_save_npz(step_npz_path, mc, rm)
+            else:
+                # Drain any queued surround frames on intermediate ticks
+                for cname in RL.AE_CAMERAS:
+                    while not q_ae[cname].empty():
+                        try:
+                            q_ae[cname].get_nowait()
+                        except queue.Empty:
+                            break
+
+            # Publish TF + Ego Mesh (periodically) + Logged Route Path
+            stamp = node.publish_tf_and_route(x_flu, y_flu, yaw_flu, logged_xy)
+            if total_tick % 20 == 0:
+                node.publish_ego_mesh()
+
+            T_wb = RN.pose_to_T(x_flu, y_flu, yaw_flu, z=0.0)
+            T_we = RN.pose_to_T(x_flu, y_flu, yaw_flu, z=RL.AE_EGO_HEIGHT_M)
+            t_sec = round(ep_tick * float(args.delta), 3)
+            reset_flag = (ep_tick == 0)
+
+            # Publish VisionPilot front compressed image + frame_meta
+            cimg = CompressedImage(header=_hdr(stamp, "camera_front_vp"), format="jpeg")
+            cimg.data = array.array("B", vp_jpg)
+            node.pub_vp_img.publish(cimg)
+            node.pub_vp_meta.publish(String(data=json.dumps({
+                "scene": scene_name,
+                "label": label,
+                "stream_id": stream_id,
+                "frame": ep_tick,
+                "t_sec": t_sec,
+                "reset": reset_flag,
+                "speed_mps": round(speed_mps, 4),
+                "pose_xyy": [round(x_flu, 4), round(y_flu, 4), round(yaw_flu, 5)],
+                "driven_curv": round(driven_curv, 6),
+                "egomotion_history": ego_hist_256,
+                "past_xy": [[round(px, 3), round(py, 3)] for px, py in past_xy],
+                "front_path": str(vp_path),
+                "surround_paths": dict(latest_surround_paths),
+                "T_world_base": T_wb,
+                "K": vp_calib["K"],
+                "T_base_cam": vp_calib["T_base_cam"],
+                "hfov_deg": vp_calib["hfov_deg"],
+                "logged_xy": [[round(px, 3), round(py, 3)] for px, py in logged_xy],
+            })))
+
+            # Publish AutoE2E 2 Hz step trigger
+            if is_ae_tick and step_npz_path is not None:
+                node.pub_ae_step.publish(String(data=json.dumps({
+                    "scene": scene_name,
+                    "label": label,
+                    "stream_id": stream_id,
+                    "step": ae_step_idx,
+                    "frame": ep_tick,
+                    "t_sec": t_sec,
+                    "speed_mps": round(speed_mps, 4),
+                    "pose_xyy": [round(x_flu, 4), round(y_flu, 4), round(yaw_flu, 5)],
+                    "reset": reset_flag,
+                    "synthetic": False,
+                    "T_world_base": T_wb,
+                    "T_world_ego": T_we,
+                    "K_front": vp_calib["K"],
+                    "T_base_cam_front": vp_calib["T_base_cam"],
+                    "calibration": ae_calib,
+                    "egomotion_history": ego_hist_256,
+                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in past_xy],
+                    "step_npz_path": str(step_npz_path),
+                    "front_path": str(vp_path),
+                    "surround_paths": dict(latest_surround_paths),
+                    "vp_front_b64": "",
+                    "images_b64": {},
+                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in logged_xy],
+                })))
+                ae_step_idx += 1
+
+            # Compute and apply closed-loop control
+            cmd = controller.compute_control(
+                speed_mps, ego_pose_xyy,
+                yaw_rate_rad_s=yaw_rate_flu,
+                lane_cte_flu=lane_cte_flu,
+            )
+            if not cmd.autopilot:
+                ego.apply_control(carla.VehicleControl(
+                    throttle=float(cmd.throttle),
+                    steer=float(cmd.steer),
+                    brake=float(cmd.brake),
+                    hand_brake=bool(cmd.hand_brake),
+                    reverse=bool(cmd.reverse),
+                ))
+
+            if log_f is not None:
+                log_f.write(json.dumps({
+                    "ep": episode, "tick": ep_tick, "t_sec": t_sec,
+                    "speed_mps": round(speed_mps, 3),
+                    "pose_xyy": [round(x_flu, 3), round(y_flu, 3), round(yaw_flu, 4)],
+                    "lat_dist_m": None if lat_dist_m is None else round(lat_dist_m, 3),
+                    "cmd": {"throttle": round(cmd.throttle, 3), "steer": round(cmd.steer, 4),
+                            "brake": round(cmd.brake, 3), "v_tgt": round(cmd.target_speed_mps, 2),
+                            "reason": cmd.reason},
+                    "tick_ms": round((time.monotonic() - t_tick0) * 1e3, 1),
+                }) + "\n")
+
+            # Check collision / off-road / stuck recovery
+            rec_reason = controller.check_recovery(
+                ep_tick, speed_mps, lateral_dist_m=lat_dist_m, cipo_dist_m=node.latest_cipo_dist,
+            )
+            if rec_reason is not None:
+                node.get_logger().warn(f"Auto-recovery triggered ({rec_reason}) -> teleporting to next highway spawn")
+                spawn_cursor = (spawn_cursor + 1) % len(hw_spawns)
+                next_sp = hw_spawns[spawn_cursor]
+                ego.set_transform(next_sp)
+                ego.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+                ego.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+                controller.reset()
+                ego_hist_ring.clear()
+                pose_ring.clear()
+                prev_speed = 0.0
+                episode += 1
+                ep_tick = 0
+                stream_id = f"carla_{scene_name}_ep{episode}"
+            else:
+                ep_tick += 1
+            total_tick += 1
+
+            # Pace to real-time if CARLA renders faster than delta
+            rem_t = float(args.delta) - (time.monotonic() - t_tick0)
+            if rem_t > 0.002:
+                time.sleep(rem_t)
+
+    finally:
+        node.get_logger().info("Shutting down CARLA closed-loop player cleanly...")
+        if log_f is not None:
+            log_f.close()
+        for act in reversed(spawned_actors):
+            try:
+                if hasattr(act, "stop"):
+                    act.stop()
+                act.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        if tm is not None:
+            try:
+                tm.set_synchronous_mode(False)
+            except Exception:  # noqa: BLE001
+                pass
+        if world is not None and orig_settings is not None:
+            try:
+                world.apply_settings(orig_settings)
+            except Exception:  # noqa: BLE001
+                pass
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.try_shutdown()
+    return 0
+
+
+# --------------------------------------------------------------------------- CLI
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="CARLA 1.0 Closed-Loop ROS 2 Bridge for QuietBox2 CES Demo (Phase 2)")
+    ap.add_argument("--carla-host", default="host.docker.internal", help="CARLA 1.0 server host")
+    ap.add_argument("--carla-port", type=int, default=2000, help="CARLA 1.0 RPC port")
+    ap.add_argument("--tm-port", type=int, default=8000, help="CARLA Traffic Manager port")
+    ap.add_argument("--carla-timeout", type=float, default=30.0, help="CARLA client RPC timeout (s)")
+    ap.add_argument("--map", default="Town04_Opt", help="CARLA map name (default: Town04_Opt)")
+    ap.add_argument("--no-reload", action="store_true", help="Do not call load_world if map is already loaded")
+    ap.add_argument("--xodr", default="", help="Optional OpenDRIVE .xodr path (auto-detected if empty)")
+    ap.add_argument("--delta", type=float, default=0.1, help="Synchronous fixed_delta_seconds (default: 0.1 = 10 Hz)")
+    ap.add_argument("--ae-hz", type=float, default=2.0, help="AutoE2E step cadence in Hz (default: 2.0)")
+    ap.add_argument("--driver", choices=("visionpilot", "autoe2e", "autopilot"), default="visionpilot",
+                    help="Active closed-loop vehicle driver")
+    ap.add_argument("--target-speed", type=float, default=14.0, help="Cruise target speed in m/s (default: 14.0)")
+    ap.add_argument("--traffic", type=int, default=12, help="Number of CARLA Traffic Manager NPC vehicles")
+    ap.add_argument("--spawn-index", type=int, default=-1, help="Explicit highway spawn index (-1 = auto)")
+    ap.add_argument("--postprocess", action="store_true", help="Enable UE5 camera postprocess effects")
+    ap.add_argument("--ram-dir", default="/tmp/ces_carla_ram", help="Ring-buffer directory for live JPEGs/NPZ")
+    ap.add_argument("--ego-mesh", default=RN.DEFAULT_EGO_MESH, help="Ego vehicle mesh resource for RViz2")
+    ap.add_argument("--log-dir", default="", help="Directory for carla_closed_loop.jsonl telemetry")
+    ap.add_argument("--max-ticks", type=int, default=0, help="Stop after N ticks (0 = nonstop)")
+    ap.add_argument("--max-offroad-m", type=float, default=5.5, help="Lateral centerline distance recovery limit (m)")
+    ap.add_argument("--dry-run", action="store_true", help="Validate args & OpenDRIVE rasterizer without CARLA/ROS")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if "--ros-args" in raw_argv:
+        raw_argv = raw_argv[:raw_argv.index("--ros-args")]
+    args = parse_args(raw_argv)
+
+    if args.delta <= 0.0 or args.ae_hz <= 0.0:
+        raise ValueError(f"--delta ({args.delta}) and --ae-hz ({args.ae_hz}) must be positive")
+    if args.traffic < 0:
+        raise ValueError(f"--traffic must be >= 0, got {args.traffic}")
+
+    if args.dry_run:
+        vp_calib = build_vp_camera_calibration()
+        ae_calib = build_carla_autoe2e_calibration()
+        xodr_info: Optional[Dict[str, Any]] = None
+        if args.xodr:
+            xp = Path(args.xodr)
+            if not xp.is_file():
+                raise FileNotFoundError(f"--xodr file not found: {xp}")
+            if np is not None:
+                rast = XODR.OpenDriveRasterizer.from_xodr(xp)
+                poses = rast.sample_driving_poses(1)
+                if poses:
+                    t0 = time.monotonic()
+                    mc, rm = rast.rasterize(*poses[0])
+                    rast_ms = round((time.monotonic() - t0) * 1e3, 2)
+                    xodr_info = {
+                        **rast.stats,
+                        "sample_raster_ms": rast_ms,
+                        "map_context_shape": list(mc.shape),
+                        "route_mask_shape": list(rm.shape),
+                    }
+                else:
+                    xodr_info = dict(rast.stats)
+            else:
+                xodr_info = {"source": str(xp), "note": "numpy not installed on bare host; XML path verified"}
+
+        summary = {
+            "mode": "dry-run",
+            "carla_host": args.carla_host,
+            "carla_port": args.carla_port,
+            "map": args.map,
+            "no_reload": args.no_reload,
+            "delta_s": args.delta,
+            "ae_hz": args.ae_hz,
+            "ae_stride": max(1, int(round(1.0 / (args.delta * args.ae_hz)))),
+            "driver": args.driver,
+            "target_speed_mps": args.target_speed,
+            "traffic": args.traffic,
+            "postprocess": args.postprocess,
+            "ram_dir": args.ram_dir,
+            "vp_camera": {"width": vp_calib["width"], "height": vp_calib["height"], "hfov_deg": vp_calib["hfov_deg"]},
+            "ae_cameras": list(ae_calib["cameras"].keys()),
+            "xodr": xodr_info,
+        }
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    return _run_carla_ros(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

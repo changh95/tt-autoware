@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""test_phase2_carla.py - Chip-free, CARLA-server-free unit tests for Phase 2 (CARLA 1.0 Closed-Loop + OpenDRIVE).
+
+Covers:
+  1. CARLA LH <-> Autoware/KITScenes FLU pose, point, intrinsics, and 6-camera extrinsics conversions
+  2. OpenDRIVE 1.4 geometry primitives (<line>, <arc>, <spiral>, <poly3>, <paramPoly3>, <laneOffset>, <roadMark>)
+     and `OpenDriveRasterizer.from_carla_map()` (both `to_opendrive()` and `get_topology()` fallback)
+  3. Real `Town04_Opt.xodr` parsing & rasterization (`[14, 450, 300]`, `[2, 450, 300]`, latency < 20 ms,
+     non-zero road/lane/divider/route channels, `ch 10 == 1.0`, and optional `carla.Map` cross-validation)
+  4. `ClosedLoopController` for `visionpilot` (lane centering, curvature sign, CIPO ACC braking/stop),
+     `autoe2e` (SE(2) Pure-Pursuit, speed tracking, corridor clamp), `autopilot`, and auto-recovery
+  5. `bash -n run_ces_phase2.sh`, `run_ces_phase2.sh --dry-run`, and `carla_closed_loop_player.py --dry-run`
+
+Usage:
+  ~/ttaw-phase0/venv/carla10/bin/python -B ces-demo/tests/test_phase2_carla.py
+  python3 -B ces-demo/tests/test_phase2_carla.py
+"""
+from __future__ import annotations
+
+import json
+import math
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+CES_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = CES_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import carla_closed_loop_player as CLP  # noqa: E402
+import carla_xodr_rasterizer as XODR  # noqa: E402
+import ces_rviz_lib as RL  # noqa: E402
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:  # pragma: no cover
+    np = None
+
+try:
+    import carla  # type: ignore
+except ImportError:  # pragma: no cover
+    carla = None
+
+TOWN04_XODR = Path(
+    "/home/ttuser/experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive/Town04_Opt.xodr"
+)
+
+
+class TestCarlaCoordinateAndCameraConventions(unittest.TestCase):
+    def test_pose_and_point_conversions_roundtrip(self) -> None:
+        # CARLA +Y is RIGHT -> FLU -Y is RIGHT; CARLA +yaw turns RIGHT -> FLU -yaw turns RIGHT
+        xf, yf, zf, yaw_f, pitch_f, roll_f = XODR.carla_pose_to_flu(10.0, 20.0, 1.5, 90.0, 5.0, -3.0)
+        self.assertAlmostEqual(xf, 10.0, places=6)
+        self.assertAlmostEqual(yf, -20.0, places=6)
+        self.assertAlmostEqual(zf, 1.5, places=6)
+        self.assertAlmostEqual(yaw_f, -math.pi / 2.0, places=6)
+        self.assertAlmostEqual(pitch_f, -math.radians(5.0), places=6)
+        self.assertAlmostEqual(roll_f, math.radians(-3.0), places=6)
+
+        # Roundtrip across multiple quadrants
+        for xc, yc, zc, yaw, pitch, roll in (
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            (123.4, -56.7, 2.1, -45.0, 8.0, 4.0),
+            (-12.0, 88.5, 0.3, 135.0, -6.0, -9.0),
+            (5.0, -5.0, 1.0, -179.0, 0.0, 0.0),
+        ):
+            flu = XODR.carla_pose_to_flu(xc, yc, zc, yaw, pitch, roll)
+            back = XODR.flu_pose_to_carla(*flu)
+            self.assertAlmostEqual(back[0], xc, places=6)
+            self.assertAlmostEqual(back[1], yc, places=6)
+            self.assertAlmostEqual(back[2], zc, places=6)
+            self.assertAlmostEqual(back[3], yaw, places=5)
+            self.assertAlmostEqual(back[4], pitch, places=5)
+            self.assertAlmostEqual(back[5], roll, places=5)
+
+    def test_camera_intrinsics_and_extrinsics_orthonormality(self) -> None:
+        vp = CLP.build_vp_camera_calibration()
+        K_vp = vp["K"]
+        self.assertAlmostEqual(K_vp[0][0], K_vp[1][1], places=6)
+        self.assertAlmostEqual(K_vp[0][2], 512.0, places=6)
+        self.assertAlmostEqual(K_vp[1][2], 256.0, places=6)
+        # Roundtrip ground projection using VisionPilot camera calibration
+        for tx, ty in ((15.0, 0.0), (28.0, 3.0), (45.0, -2.5)):
+            uvs, mask = RL.project_points_pinhole(K_vp, vp["T_base_cam"], [(tx, ty, 0.0)])
+            self.assertTrue(mask[0])
+            self.assertTrue(0.0 <= uvs[0][0] <= 1024.0)
+            self.assertTrue(0.0 <= uvs[0][1] <= 512.0)
+            rec = RL.pixel_to_ground(uvs[0][0], uvs[0][1], K_vp, vp["T_base_cam"], ground_z=0.0)
+            self.assertIsNotNone(rec)
+            self.assertAlmostEqual(rec[0], tx, places=5)
+            self.assertAlmostEqual(rec[1], ty, places=5)
+
+        # AutoE2E 6-camera rig: verify all 6 cameras are proper right-handed rotations (det=+1, R^T R=I)
+        # and point in exact KITScenes FLU azimuths!
+        ae = CLP.build_carla_autoe2e_calibration()
+        self.assertEqual(set(ae["cameras"].keys()), set(RL.AE_CAMERAS))
+        expected_optical_xy = {
+            "front": (1.0, 0.0),
+            "front_left": (0.5, math.sqrt(3.0) * 0.5),
+            "front_right": (0.5, -math.sqrt(3.0) * 0.5),
+            "rear_left": (-0.5, math.sqrt(3.0) * 0.5),
+            "rear": (-1.0, 0.0),
+            "rear_right": (-0.5, -math.sqrt(3.0) * 0.5),
+        }
+        for cname, (ex, ey) in expected_optical_xy.items():
+            T = ae["cameras"][cname]["T_ref_from_camera"]
+            R = [[T[r][c] for c in range(3)] for r in range(3)]
+            # R^T R == I
+            for i in range(3):
+                for j in range(3):
+                    dot = sum(R[k][i] * R[k][j] for k in range(3))
+                    self.assertAlmostEqual(dot, 1.0 if i == j else 0.0, places=6, msg=f"{cname} R^T R[{i},{j}]")
+            # det(R) == +1
+            det = (
+                R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1])
+                - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0])
+                + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0])
+            )
+            self.assertAlmostEqual(det, 1.0, places=6, msg=f"{cname} det(R)")
+            # Optical axis (col 2) direction in FLU
+            self.assertAlmostEqual(R[0][2], ex, places=5, msg=f"{cname} opt_x")
+            self.assertAlmostEqual(R[1][2], ey, places=5, msg=f"{cname} opt_y")
+            self.assertAlmostEqual(R[2][2], 0.0, places=5, msg=f"{cname} opt_z")
+            # Image down axis (col 1) points -Z_flu
+            self.assertAlmostEqual(R[2][1], -1.0, places=5, msg=f"{cname} down_z")
+
+        # Left cameras have positive FLU y; right cameras have negative FLU y
+        self.assertGreater(ae["cameras"]["front_left"]["T_ref_from_camera"][1][3], 0.0)
+        self.assertLess(ae["cameras"]["front_right"]["T_ref_from_camera"][1][3], 0.0)
+
+    @unittest.skipIf(carla is None, "carla wheel not installed in this Python interpreter")
+    def test_camera_basis_matches_carla_transform(self) -> None:
+        for pitch, yaw, roll in ((0.0, 0.0, 0.0), (-5.0, -60.0, 0.0), (8.0, 120.0, -7.0)):
+            tf = carla.Transform(carla.Location(0, 0, 0), carla.Rotation(pitch=pitch, yaw=yaw, roll=roll))
+            fwd_c = tf.get_forward_vector()
+            right_c = tf.get_right_vector()
+            up_c = tf.get_up_vector()
+            T = XODR.carla_cam_extrinsics_to_ref(0.0, 0.0, 0.0, pitch, yaw, roll)
+            # Column 2 = S @ fwd_c; Column 0 = S @ right_c; Column 1 = -S @ up_c
+            self.assertAlmostEqual(T[0][2], fwd_c.x, places=5)
+            self.assertAlmostEqual(T[1][2], -fwd_c.y, places=5)
+            self.assertAlmostEqual(T[2][2], fwd_c.z, places=5)
+            self.assertAlmostEqual(T[0][0], right_c.x, places=5)
+            self.assertAlmostEqual(T[1][0], -right_c.y, places=5)
+            self.assertAlmostEqual(T[2][0], right_c.z, places=5)
+            self.assertAlmostEqual(T[0][1], -up_c.x, places=5)
+            self.assertAlmostEqual(T[1][1], up_c.y, places=5)
+            self.assertAlmostEqual(T[2][1], -up_c.z, places=5)
+
+
+@unittest.skipIf(np is None, "numpy not installed in this Python interpreter")
+class TestOpenDriveSyntheticPrimitives(unittest.TestCase):
+    SYNTH_XODR = """<?xml version="1.0" encoding="utf-8"?>
+<OpenDRIVE>
+  <header revMajor="1" revMinor="4"/>
+  <road id="10" junction="-1" length="100.0" name="StraightAndSpiral">
+    <planView>
+      <geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="40.0"><line/></geometry>
+      <geometry s="40.0" x="40.0" y="0.0" hdg="0.0" length="20.0"><spiral curvStart="0.0" curvEnd="0.02"/></geometry>
+      <geometry s="60.0" x="59.95" y="1.33" hdg="0.2" length="20.0"><poly3 a="0.0" b="0.0" c="0.002" d="0.0"/></geometry>
+      <geometry s="80.0" x="79.5" y="6.0" hdg="0.28" length="20.0">
+        <paramPoly3 aU="0.0" bU="20.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.5" dV="0.0" pRange="normalized"/>
+      </geometry>
+    </planView>
+    <lanes>
+      <laneOffset s="0.0" a="0.0" b="0.0" c="0.0" d="0.0"/>
+      <laneSection s="0.0">
+        <left>
+          <lane id="2" type="sidewalk"><width sOffset="0.0" a="2.0" b="0" c="0" d="0"/></lane>
+          <lane id="1" type="driving">
+            <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+            <roadMark sOffset="0.0" type="solid" color="white"/>
+          </lane>
+        </left>
+        <center>
+          <lane id="0" type="none"><roadMark sOffset="0.0" type="broken" color="yellow"/></lane>
+        </center>
+        <right>
+          <lane id="-1" type="driving">
+            <width sOffset="0.0" a="3.5" b="0" c="0" d="0"/>
+            <roadMark sOffset="0.0" type="solid" color="white"/>
+          </lane>
+          <lane id="-2" type="shoulder">
+            <width sOffset="0.0" a="1.0" b="0" c="0" d="0"/>
+            <roadMark sOffset="0.0" type="curb" color=""/>
+          </lane>
+        </right>
+      </laneSection>
+    </lanes>
+  </road>
+</OpenDRIVE>"""
+
+    def test_all_primitives_and_flu_raster_orientation(self) -> None:
+        rast = XODR.OpenDriveRasterizer.from_xodr_string(self.SYNTH_XODR)
+        self.assertEqual(rast.stats["roads"], 1)
+        self.assertEqual(rast.stats["driving_lanes"], 2)
+        for kind in ("line", "spiral", "poly3", "paramPoly3"):
+            self.assertIn(kind, rast.stats["geom_types"])
+
+        # Ego on right driving lane (-1) at x=10, y=-1.75 heading East (yaw=0)
+        route = [(float(x), -1.75) for x in range(4, 50, 2)]
+        mc, rm = rast.rasterize(10.0, -1.75, 0.0, route_world_xy=route)
+        self.assertEqual(mc.shape, (14, 450, 300))
+        self.assertEqual(mc.dtype, np.float32)
+        self.assertEqual(rm.shape, (2, 450, 300))
+        self.assertEqual(rm.dtype, np.float32)
+        self.assertTrue(np.all(mc[10] == 1.0))
+
+        # Check ego lane pixel at 10m ahead (x_ego=+10 -> row = 299.5 - 25 = 274, y_ego=0 -> col = 150)
+        r_ahead = int(round(RL.AE_EGO_ROW - 10.0 / RL.AE_RASTER_RES_M))
+        c_ego = int(round(RL.AE_EGO_COL))
+        self.assertGreater(float(mc[0, r_ahead, c_ego]), 0.5)   # drivable road
+        self.assertGreater(float(mc[8, r_ahead, c_ego]), 0.90)  # same-direction carriageway (cos(0)=1)
+        self.assertGreater(float(rm[0, r_ahead, c_ego]), 0.5)   # planned route ahead!
+
+        # Check oncoming lane (+1) is 3.5m to the LEFT (y_ego=+3.5 -> col = 149.5 - 8.75 = 141)
+        c_oncoming = int(round(RL.AE_EGO_COL - 3.5 / RL.AE_RASTER_RES_M))
+        self.assertGreater(float(mc[0, r_ahead, c_oncoming]), 0.5)  # drivable
+        self.assertLess(float(mc[8, r_ahead, c_oncoming]), 0.15)    # opposite direction (cos(pi)=-1 -> 0)!
+
+        # Verify CARLA LH pose wrapper matches FLU call
+        route_carla = [(x, -y) for x, y in route]
+        mc2, rm2 = rast.rasterize_from_carla_pose(10.0, 1.75, 0.0, route_carla_xy=route_carla)
+        self.assertTrue(np.allclose(mc, mc2, atol=1e-5))
+        self.assertTrue(np.allclose(rm, rm2, atol=1e-5))
+
+    def test_from_carla_map_opendrive_and_topology_fallback(self) -> None:
+        # 1) Mock carla_map with to_opendrive()
+        mock_xodr_map = SimpleNamespace(name="MockTown", to_opendrive=lambda: self.SYNTH_XODR)
+        r1 = XODR.OpenDriveRasterizer.from_carla_map(mock_xodr_map)
+        self.assertGreater(r1.stats["strips"], 0)
+
+        # 2) Mock carla_map with ONLY get_topology()
+        def _mk_wp(x: float, y: float, nxt_list=None):
+            wp = SimpleNamespace(
+                transform=SimpleNamespace(
+                    location=SimpleNamespace(x=x, y=y, z=0.0),
+                    rotation=SimpleNamespace(pitch=0.0, yaw=0.0, roll=0.0),
+                ),
+                lane_width=3.5,
+                road_id=1,
+                lane_id=-1,
+                next=lambda dist: nxt_list or [],
+            )
+            return wp
+
+        wp_end = _mk_wp(20.0, 0.0, [])
+        wp_mid = _mk_wp(10.0, 0.0, [wp_end])
+        wp_start = _mk_wp(0.0, 0.0, [wp_mid])
+        mock_topo_map = SimpleNamespace(get_topology=lambda: [(wp_start, wp_end)])
+        r2 = XODR.OpenDriveRasterizer.from_carla_map(mock_topo_map)
+        mc, _ = r2.rasterize(5.0, 0.0, 0.0)
+        self.assertEqual(mc.shape, (14, 450, 300))
+        self.assertGreater(int((mc[0] > 0.5).sum()), 20)
+
+
+@unittest.skipIf(np is None or not TOWN04_XODR.is_file(), "requires numpy and real Town04_Opt.xodr")
+class TestTown04RealOpenDriveRasterizer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.rast = XODR.OpenDriveRasterizer.from_xodr(TOWN04_XODR)
+
+    def test_town04_parse_stats_and_raster_contract(self) -> None:
+        self.assertEqual(self.rast.stats["roads"], 276)
+        self.assertEqual(self.rast.stats["driving_lanes"], 463)
+        self.assertGreater(self.rast.stats["strips"], 500)
+        self.assertLess(self.rast.stats["parse_ms"], 3000.0)
+
+        poses = self.rast.sample_driving_poses(16)
+        self.assertGreaterEqual(len(poses), 10)
+
+        # Warm 1 frame, then measure latency across 16 poses
+        self.rast.rasterize(*poses[0])
+        times_ms = []
+        for x, y, yaw in poses:
+            route = [(x + k * 2.0 * math.cos(yaw), y + k * 2.0 * math.sin(yaw)) for k in range(-3, 45)]
+            t0 = time.monotonic()
+            mc, rm = self.rast.rasterize(x, y, yaw, route_world_xy=route)
+            times_ms.append((time.monotonic() - t0) * 1e3)
+
+            self.assertEqual(mc.shape, (14, 450, 300))
+            self.assertEqual(mc.dtype, np.float32)
+            self.assertEqual(rm.shape, (2, 450, 300))
+            self.assertEqual(rm.dtype, np.float32)
+            self.assertTrue(np.isfinite(mc).all())
+            self.assertTrue(np.isfinite(rm).all())
+            self.assertTrue(np.all(mc[10] == 1.0))  # map_valid == 1.0
+            self.assertGreater(int((mc[0] > 0.5).sum()), 500)   # drivable road
+            self.assertGreater(int((mc[1] > 0.5).sum()), 200)   # lane boundaries
+            self.assertGreater(int((mc[2] > 0.5).sum()), 200)   # centerlines/dividers
+            self.assertGreater(int((mc[8] > 0.85).sum()), 200)  # same-direction carriageway
+            self.assertGreater(int((rm[0] > 0.5).sum()), 200)   # route corridor
+
+        mean_ms = sum(times_ms) / len(times_ms)
+        self.assertLess(mean_ms, 20.0, f"Town04_Opt rasterizer too slow: mean={mean_ms:.2f} ms")
+
+        # Verify seamless compatibility with AutoE2E request builder & RViz point cloud decoders
+        dummy_imgs = {c: b"\xff\xd8TEST" for c in RL.AE_CAMERAS}
+        req = RL.build_autoe2e_request(
+            dummy_imgs,
+            CLP.build_carla_autoe2e_calibration(),
+            stream_id="town04_test",
+            reset=True,
+            T_world_from_ego=[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 2.05], [0, 0, 0, 1]],
+            egomotion_history=[0.0] * 256,
+            map_context=mc,
+            route_mask=rm,
+        )
+        self.assertEqual(req["inputs"]["format"], "npz")
+        self.assertGreater(len(RL.raster_to_map_cloud(mc, stride=4)), 100)
+        self.assertGreater(len(RL.route_mask_to_cloud(rm, stride=4)), 50)
+
+    @unittest.skipIf(carla is None, "carla wheel not installed in this Python interpreter")
+    def test_town04_geometry_matches_carla_map(self) -> None:
+        cmap = carla.Map("Town04_Opt", TOWN04_XODR.read_text(encoding="utf-8"))
+        wps = cmap.generate_waypoints(50.0)[:40]
+        self.assertGreaterEqual(len(wps), 20)
+        for wp in wps:
+            loc = wp.transform.location
+            xf, yf, _, yaw_f, _, _ = XODR.carla_pose_to_flu(loc.x, loc.y, loc.z, wp.transform.rotation.yaw)
+            nd = self.rast.nearest_driving_lane(xf, yf, yaw_f)
+            self.assertIsNotNone(nd)
+            self.assertLess(nd["distance_m"], 0.05, f"mismatch at ({xf:.1f},{yf:.1f}): {nd}")
+
+
+class TestClosedLoopController(unittest.TestCase):
+    def test_visionpilot_steering_signs_and_lane_centering(self) -> None:
+        # Left curve (vp_curv > 0 in FLU) -> CARLA steer must be NEGATIVE (turn left)
+        ctl = CLP.ClosedLoopController(driver="visionpilot", target_speed_mps=14.0, max_steer_rate=1.0)
+        ctl.update_vp_stats({"vp_curv": 0.025, "cte_m": 0.0, "inliers": 20, "cipo_dist_m": None}, now_s=10.0)
+        cmd_left = ctl.compute_control(12.0, (0.0, 0.0, 0.0), now_s=10.05)
+        self.assertLess(cmd_left.steer, -0.05)
+
+        # Right curve (vp_curv < 0 in FLU) -> CARLA steer must be POSITIVE (turn right)
+        ctl.reset()
+        ctl.update_vp_stats({"vp_curv": -0.025, "cte_m": 0.0, "inliers": 20, "cipo_dist_m": None}, now_s=10.0)
+        cmd_right = ctl.compute_control(12.0, (0.0, 0.0, 0.0), now_s=10.05)
+        self.assertGreater(cmd_right.steer, 0.05)
+
+        # Lane centerline +1.2 m to LEFT (via centerline_xy[0][1] = +1.2, matching ces_replay_node!) -> steer LEFT (< 0)
+        ctl.reset()
+        ctl.update_vp_stats({
+            "vp_curv": 0.0,
+            "inliers": 10,
+            "centerline_xy": [[0.0, 1.2], [5.0, 1.2], [10.0, 1.2]],
+            "cipo_dist_m": None,
+        }, now_s=10.0)
+        cmd_cte_l = ctl.compute_control(12.0, (0.0, 0.0, 0.0), now_s=10.05)
+        self.assertLess(cmd_cte_l.steer, -0.1)
+
+        # Lane centerline -1.2 m to RIGHT -> steer RIGHT (> 0)
+        ctl.reset()
+        ctl.update_vp_stats({
+            "vp_curv": 0.0,
+            "inliers": 10,
+            "centerline_xy": [[0.0, -1.2], [5.0, -1.2], [10.0, -1.2]],
+            "cipo_dist_m": None,
+        }, now_s=10.0)
+        cmd_cte_r = ctl.compute_control(12.0, (0.0, 0.0, 0.0), now_s=10.05)
+        self.assertGreater(cmd_cte_r.steer, 0.1)
+
+    def test_visionpilot_cipo_acc_braking_and_stop(self) -> None:
+        ctl = CLP.ClosedLoopController(driver="visionpilot", target_speed_mps=14.0)
+        # 1) Clear road at 5 m/s -> accelerate toward 14 m/s
+        ctl.update_vp_stats({"vp_curv": 0.0, "cte_m": 0.0, "inliers": 25, "cipo_dist_m": None}, now_s=1.0)
+        c_free = ctl.compute_control(5.0, (0.0, 0.0, 0.0), now_s=1.05)
+        self.assertGreater(c_free.throttle, 0.2)
+        self.assertEqual(c_free.brake, 0.0)
+        self.assertAlmostEqual(c_free.target_speed_mps, 14.0, places=3)
+
+        # 2) Lead vehicle at 20 m while ego moving 14 m/s -> smoothly reduce target speed & brake
+        ctl.update_vp_stats({"vp_curv": 0.0, "cte_m": 0.0, "inliers": 25, "cipo_dist_m": 20.0}, now_s=2.0)
+        c_acc = ctl.compute_control(14.0, (0.0, 0.0, 0.0), now_s=2.05)
+        self.assertLess(c_acc.target_speed_mps, 10.0)
+        self.assertEqual(c_acc.throttle, 0.0)
+        self.assertGreater(c_acc.brake, 0.1)
+
+        # 3) Lead vehicle < 10 m -> full stop!
+        ctl.update_vp_stats({"vp_curv": 0.0, "cte_m": 0.0, "inliers": 25, "cipo_dist_m": 7.5}, now_s=3.0)
+        c_stop = ctl.compute_control(8.0, (0.0, 0.0, 0.0), now_s=3.05)
+        self.assertEqual(c_stop.throttle, 0.0)
+        self.assertGreaterEqual(c_stop.brake, 0.75)
+        self.assertEqual(c_stop.target_speed_mps, 0.0)
+
+    def test_autoe2e_pure_pursuit_se2_and_corridor_safety(self) -> None:
+        ctl = CLP.ClosedLoopController(driver="autoe2e", target_speed_mps=14.0, max_steer_rate=1.0)
+        # Left-curving 6.4s trajectory at ~12 m/s (x = 1.2*k, y = +0.015*x^2)
+        traj_left = [[1.2 * k, 0.015 * (1.2 * k) ** 2] for k in range(1, 65)]
+        ctl.update_ae_stats({"pose_xyy": [0.0, 0.0, 0.0], "ae_curv": 0.03, "traj_xy": traj_left}, now_s=10.0)
+        c_l = ctl.compute_control(10.0, (0.0, 0.0, 0.0), now_s=10.1)
+        self.assertLess(c_l.steer, -0.05)  # left turn -> negative CARLA steer
+        self.assertGreater(c_l.throttle, 0.0)  # accelerating from 10 -> ~12 m/s
+        self.assertGreaterEqual(c_l.steer, -0.85)
+
+        # Advance ego 2 m forward (SE(2) carry-forward) -> still steers smoothly left
+        c_l2 = ctl.compute_control(12.0, (2.0, 0.06, 0.06), now_s=10.3)
+        self.assertLess(c_l2.steer, -0.02)
+
+        # Right-curving trajectory -> positive CARLA steer
+        ctl.reset()
+        traj_right = [[1.2 * k, -0.015 * (1.2 * k) ** 2] for k in range(1, 65)]
+        ctl.update_ae_stats({"pose_xyy": [0.0, 0.0, 0.0], "ae_curv": -0.03, "traj_xy": traj_right}, now_s=10.0)
+        c_r = ctl.compute_control(12.0, (0.0, 0.0, 0.0), now_s=10.1)
+        self.assertGreater(c_r.steer, 0.05)
+
+        # Corridor safety clamp: straight trajectory, but ego drifted 3.0 m right of lane center (lane_cte_flu = +3.0)
+        ctl.reset()
+        traj_straight = [[1.0 * k, 0.0] for k in range(1, 65)]
+        ctl.update_ae_stats({"pose_xyy": [0.0, 0.0, 0.0], "ae_curv": 0.0, "traj_xy": traj_straight}, now_s=10.0)
+        c_clamp = ctl.compute_control(10.0, (0.0, 0.0, 0.0), lane_cte_flu=3.0, now_s=10.1)
+        self.assertLess(c_clamp.steer, -0.1)  # pulls LEFT back toward lane center!
+        self.assertEqual(c_clamp.reason, "ae_corridor_clamp")
+
+    def test_autopilot_recovery_and_history_helpers(self) -> None:
+        ctl_ap = CLP.ClosedLoopController(driver="autopilot")
+        cmd = ctl_ap.compute_control(10.0, (0.0, 0.0, 0.0))
+        self.assertTrue(cmd.autopilot)
+
+        ctl = CLP.ClosedLoopController(driver="visionpilot", dt_s=0.1, max_offroad_m=5.5)
+        # Grace period ignores collision
+        ctl.notify_collision(500.0)
+        self.assertIsNone(ctl.check_recovery(episode_ticks=3, speed_mps=0.0))
+        # After grace period, collision triggers recovery
+        ctl.notify_collision(500.0)
+        self.assertIn("collision", ctl.check_recovery(episode_ticks=10, speed_mps=5.0) or "")
+        ctl.reset()
+        # Off-road triggers recovery
+        self.assertIn("offroad", ctl.check_recovery(episode_ticks=20, speed_mps=10.0, lateral_dist_m=6.2) or "")
+        # Stopped behind close CIPO does NOT trigger stuck recovery
+        for k in range(120):
+            self.assertIsNone(ctl.check_recovery(episode_ticks=20 + k, speed_mps=0.0, lateral_dist_m=0.5, cipo_dist_m=6.0))
+        # Stopped on clear road DOES trigger stuck recovery after 10 s (100 ticks)
+        reason = None
+        for k in range(105):
+            reason = ctl.check_recovery(episode_ticks=20 + k, speed_mps=0.0, lateral_dist_m=0.5, cipo_dist_m=None)
+            if reason is not None:
+                break
+        self.assertEqual(reason, "stuck_timeout")
+
+        # Live egomotion history: 256 floats with last accel (idx 253) strictly 0.0
+        hist = CLP.build_live_egomotion_history([(10.0, 1.5, 0.02, 0.002)] * 10, steps=64)
+        self.assertEqual(len(hist), 256)
+        self.assertEqual(hist[253], 0.0)
+        self.assertAlmostEqual(hist[252], 10.0)
+
+
+class TestPhase2ScriptsAndDryRun(unittest.TestCase):
+    def test_bash_syntax_phase2(self) -> None:
+        sh = SCRIPTS_DIR / "run_ces_phase2.sh"
+        r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, f"{sh}: {r.stderr}")
+
+    def test_run_ces_phase2_dry_run(self) -> None:
+        sh = str(SCRIPTS_DIR / "run_ces_phase2.sh")
+        r1 = subprocess.run(
+            ["bash", sh, "--booth", "--driver", "visionpilot", "--map", "Town04_Opt",
+             "--traffic", "12", "--size", "2560x1440", "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        for token in (
+            "TT_VISIBLE_DEVICES=2,3",
+            "TTR_DISPATCH_CORE=worker",
+            "TTR_VK_DEVICE_TYPE=discrete",
+            "TTR_LP=tensix",
+            "TTR_LP_CHIPS=2",
+            "TTR_ALLOW_ZPREPASS=1",
+            "-ansimalloc -ResX=64 -ResY=64 -windowed",
+            "--add-host=host.docker.internal:host-gateway",
+            "ces_unified.rviz",
+            "carla-1.0-cp310-cp310-linux_x86_64.whl",
+            "http://tt-ces-vision-pilot:20000",
+            "http://tt-ces-auto-e2e:20001",
+            "driver=visionpilot",
+        ):
+            self.assertIn(token, r1.stdout, f"missing {token!r} in dry-run output")
+
+        r2 = subprocess.run(
+            ["bash", sh, "--record", "--driver", "autoe2e", "--carla-external", "--postprocess", "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("driver=autoe2e", r2.stdout)
+        self.assertIn("external (host.docker.internal:2000)", r2.stdout)
+        self.assertIn("postprocess=1", r2.stdout)
+
+        # Invalid option combinations must fail cleanly
+        for bad_args in (
+            ["--x11", "--record", "--dry-run"],
+            ["--driver", "invalid_mode", "--dry-run"],
+            ["--name", "bad-prefix", "--dry-run"],
+        ):
+            rb = subprocess.run(["bash", sh, *bad_args], capture_output=True, text=True, check=False)
+            self.assertNotEqual(rb.returncode, 0, f"expected failure for {bad_args}")
+
+    def test_carla_closed_loop_player_dry_run(self) -> None:
+        cmd = [
+            sys.executable, "-B", str(SCRIPTS_DIR / "carla_closed_loop_player.py"),
+            "--dry-run", "--driver", "visionpilot", "--map", "Town04_Opt", "--traffic", "12",
+        ]
+        if TOWN04_XODR.is_file():
+            cmd.extend(["--xodr", str(TOWN04_XODR)])
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(r.stdout)
+        self.assertEqual(info["driver"], "visionpilot")
+        self.assertEqual(info["map"], "Town04_Opt")
+        self.assertEqual(info["ae_stride"], 5)
+        self.assertEqual(len(info["ae_cameras"]), 6)
+        if TOWN04_XODR.is_file() and np is not None:
+            self.assertEqual(info["xodr"]["roads"], 276)
+            self.assertEqual(info["xodr"]["map_context_shape"], [14, 450, 300])
+            self.assertEqual(info["xodr"]["route_mask_shape"], [2, 450, 300])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
