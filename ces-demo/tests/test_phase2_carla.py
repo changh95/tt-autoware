@@ -463,6 +463,8 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
         )
         self.assertEqual(r1.returncode, 0, r1.stderr)
         for token in (
+            "TT_METAL_RUNTIME_ROOT=",
+            "TTRASTER_LIB=",
             "TT_VISIBLE_DEVICES=2,3",
             "TTR_DISPATCH_CORE=worker",
             "TTR_VK_DEVICE_TYPE=discrete",
@@ -480,13 +482,16 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
             self.assertIn(token, r1.stdout, f"missing {token!r} in dry-run output")
 
         r2 = subprocess.run(
-            ["bash", sh, "--record", "--driver", "autoe2e", "--carla-external", "--postprocess", "--dry-run"],
+            ["bash", sh, "--record", "--driver", "autoe2e", "--carla-external",
+             "--postprocess", "--unload-foliage", "--quality-level", "Medium", "--dry-run"],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("driver=autoe2e", r2.stdout)
         self.assertIn("external (host.docker.internal:2000)", r2.stdout)
         self.assertIn("postprocess=1", r2.stdout)
+        self.assertIn("unload_foliage=1", r2.stdout)
+        self.assertIn("quality=Medium", r2.stdout)
 
         # Invalid option combinations must fail cleanly
         for bad_args in (

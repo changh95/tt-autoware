@@ -17,7 +17,9 @@
 #   --map NAME                    CARLA 1.0 map name (default: Town04_Opt)
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
 #   --traffic N                   Number of CARLA Traffic Manager NPC vehicles (default: 12)
-#   --postprocess                 Enable UE5 camera postprocess effects (default: off for max tt-raster FPS)
+#   --postprocess                 Enable UE5 camera postprocess effects (photorealistic sky + AutoExposure)
+#   --unload-foliage              Unload Foliage/Particles/Decals layers for max FPS (6.6+ FPS 1-cam / ~3 FPS 7-cam)
+#   --quality-level TIER          CARLA quality tier: Low (default, max FPS) | Medium (+ 512px CSM sun shadows)
 #   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.1 = 10 Hz)
 #   --target-speed MPS            Cruise target speed in m/s (default: 14.0)
 #   --size WxH                    Total RViz2 window geometry (default from ces_demo.ini: 2560x1440)
@@ -47,11 +49,20 @@ RVIZ_LIB="$SCRIPT_DIR/ces_rviz_lib.py"
 CONFIG_FILE="${CES_DEMO_CONFIG:-$CES_ROOT/config/ces_demo.ini}"
 
 CES_HOME="${CES_HOME:-${TTAW_HOME:-$HOME/ttaw-phase0}/ces-demo}"
-CARLA_DIR="${CARLA_DIR:-/home/ttuser/experiments/carla-1.0/server}"
+_FWD_CARLA_DIR="/home/ttuser/experiments/carla-1.0-src/carla/Build/Package/Carla-1.0-Linux-Shipping"
+if [ -z "${CARLA_DIR:-}" ]; then
+  if [ -x "$_FWD_CARLA_DIR/CarlaUnreal.sh" ]; then
+    CARLA_DIR="$_FWD_CARLA_DIR"
+  else
+    CARLA_DIR="/home/ttuser/experiments/carla-1.0/server"
+  fi
+fi
 MESA_ICD="${MESA_ICD:-/home/ttuser/experiments/mesa-install-llvm/share/vulkan/icd.d/lvp_icd.x86_64.json}"
+TT_METAL_HOME="${TT_METAL_HOME:-/home/ttuser/experiments/tt-metal}"
+TTRASTER_LIB="${TTRASTER_LIB:-/home/ttuser/experiments/tt-raster/build/core/libttraster.so}"
 
-X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; CARLA_EXT=0; NO_RELOAD=0
-DRIVER="visionpilot"; MAP_NAME="Town04_Opt"; TRAFFIC="12"; DELTA="0.1"; TARGET_SPEED="14.0"
+X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
+DRIVER="visionpilot"; MAP_NAME="Town04_Opt"; TRAFFIC="12"; DELTA="0.1"; TARGET_SPEED="14.0"; QUALITY_LEVEL="Low"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"
 
@@ -69,6 +80,8 @@ while [ $# -gt 0 ]; do
     --no-reload)      NO_RELOAD=1; shift ;;
     --traffic)        TRAFFIC="${2:?}"; shift 2 ;;
     --postprocess)    POSTPROCESS=1; shift ;;
+    --unload-foliage) UNLOAD_FOLIAGE=1; shift ;;
+    --quality-level)  QUALITY_LEVEL="${2:?}"; shift 2 ;;
     --delta)          DELTA="${2:?}"; shift 2 ;;
     --target-speed)   TARGET_SPEED="${2:?}"; shift 2 ;;
     --size)           SIZE="${2:?}"; shift 2 ;;
@@ -115,15 +128,22 @@ W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
 [[ "$CARLA_PORT" =~ ^[0-9]+$ ]] || die "--carla-port must be an integer"
 [[ "$MAX_DUR" =~ ^[0-9]+$ ]] || die "--max-duration must be an integer >= 0"
 case "$GL_MODE" in auto|dri|software) ;; *) die "--gl must be auto, dri, or software" ;; esac
+case "$QUALITY_LEVEL" in Low|Medium|High|Epic) ;; *) die "--quality-level must be Low, Medium, High, or Epic" ;; esac
 [ "$X11" = 1 ] && [ "$RECORD" = 1 ] && die "--x11 and --record are mutually exclusive"
 
 CARLA_WHL="$CARLA_DIR/PythonAPI/carla/dist/carla-1.0-cp310-cp310-linux_x86_64.whl"
-CARLA_MAPS_DIR="$CARLA_DIR/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive"
+if [ -d "$CARLA_DIR/CarlaUnreal/Content/Carla/Maps/OpenDrive" ]; then
+  CARLA_MAPS_DIR="$CARLA_DIR/CarlaUnreal/Content/Carla/Maps/OpenDrive"
+elif [ -d "$CARLA_DIR/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive" ]; then
+  CARLA_MAPS_DIR="$CARLA_DIR/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive"
+else
+  CARLA_MAPS_DIR="/home/ttuser/experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive"
+fi
 XODR_HOST_PATH="$CARLA_MAPS_DIR/${MAP_NAME}.xodr"
 RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
 
-CARLA_ENV_STR="TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=1 LP_NUM_THREADS=${CFG_LLVMPIPE_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
-CARLA_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=Low -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_PORT}"
+CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=1 LP_NUM_THREADS=${CFG_LLVMPIPE_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_PORT}"
 
 if [ "$DRY" = 1 ]; then
   echo "=== CES Phase 2 (CARLA 1.0 Closed-Loop + tt-raster) DRY-RUN ==="
@@ -132,7 +152,7 @@ if [ "$DRY" = 1 ]; then
   echo "  container:      $NAME  (network=$DOCKER_NET, --add-host=host.docker.internal:host-gateway, gl=$GL_MODE)"
   echo "  display:        ${W}x${H} @ ${FPS} fps  (Single Native RViz2: $RUN_DIR/ces_unified.rviz)"
   echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  max_duration=${MAX_DUR}s"
-  echo "  closed-loop:    driver=$DRIVER  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS"
+  echo "  closed-loop:    driver=$DRIVER  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_foliage=$UNLOAD_FOLIAGE  quality=$QUALITY_LEVEL"
   echo "  CHIP 0 (VP):    $VP_URL  (host health: $VP_HOST_URL/health, chip=$VP_CHIP)"
   echo "  CHIP 1 (AE):    $AE_URL  (host health: $AE_HOST_URL/health, chip=$AE_CHIP)"
   if [ "$CARLA_EXT" = 1 ]; then
@@ -243,6 +263,9 @@ if [ "$CARLA_EXT" = 0 ]; then
   log "launching CARLA 1.0 on Blackhole Chip 2 & Chip 3 (tt-raster + Mesa 26.3.0, port=$CARLA_PORT)"
   CARLA_CMD=(
     env
+    "TT_METAL_HOME=${TT_METAL_HOME}"
+    "TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME}"
+    "TTRASTER_LIB=${TTRASTER_LIB}"
     TT_VISIBLE_DEVICES=2,3
     TTR_DISPATCH_CORE=worker
     TTR_VK_DEVICE_TYPE=discrete
@@ -253,7 +276,7 @@ if [ "$CARLA_EXT" = 0 ]; then
     "VK_ICD_FILENAMES=${MESA_ICD}"
     "$CARLA_DIR/CarlaUnreal.sh"
     -RenderOffScreen -vulkan -nosound -AllowCPUDevices
-    -quality-level=Low -ansimalloc -ResX=64 -ResY=64 -windowed
+    "-quality-level=${QUALITY_LEVEL}" -ansimalloc -ResX=64 -ResY=64 -windowed
     "-carla-rpc-port=${CARLA_PORT}"
   )
   if { [ "$X11" = 0 ] || [ -z "${DISPLAY:-}" ]; } && command -v xvfb-run >/dev/null 2>&1; then
@@ -275,6 +298,7 @@ if [ "$CARLA_EXT" = 0 ]; then
     sleep 1
   done
   [ "$CARLA_READY" = 1 ] || die "CARLA 1.0 RPC port ${CARLA_PORT} not ready after 180s (see $RUN_DIR/carla_server.log)" 5
+  sleep 4
   log "CARLA 1.0 RPC port ${CARLA_PORT} is ready"
 else
   log "using external CARLA 1.0 server at ${CARLA_HOST}:${CARLA_PORT} (--carla-external)"
@@ -434,6 +458,7 @@ PLAYER_ARGS=(
 )
 [ "$NO_RELOAD" = 1 ] && PLAYER_ARGS+=(--no-reload)
 [ "$POSTPROCESS" = 1 ] && PLAYER_ARGS+=(--postprocess)
+[ "$UNLOAD_FOLIAGE" = 1 ] && PLAYER_ARGS+=(--unload-foliage)
 [ -n "$EGO_ARGS" ] && PLAYER_ARGS+=($EGO_ARGS)
 if [ -f "$XODR_HOST_PATH" ]; then
   PLAYER_ARGS+=(--xodr "/ces_carla_maps/${MAP_NAME}.xodr")

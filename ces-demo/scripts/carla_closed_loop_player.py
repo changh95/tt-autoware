@@ -839,6 +839,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         if xodr_path is None:
             for cand in (
                 Path(f"/ces_carla_maps/{args.map}.xodr"),
+                Path(f"/home/ttuser/experiments/carla-1.0-src/carla/Build/Package/Carla-1.0-Linux-Shipping/CarlaUnreal/Content/Carla/Maps/OpenDrive/{args.map}.xodr"),
                 Path(f"/home/ttuser/experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive/{args.map}.xodr"),
             ):
                 if cand.is_file():
@@ -858,6 +859,14 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         settings.synchronous_mode = True
         settings.fixed_delta_seconds = float(args.delta)
         world.apply_settings(settings)
+        world.set_weather(carla.WeatherParameters.ClearNoon)
+        if getattr(args, "unload_foliage", False):
+            for layer in (carla.MapLayer.Foliage, carla.MapLayer.Particles, carla.MapLayer.Decals):
+                try:
+                    world.unload_map_layer(layer)
+                except Exception:  # noqa: BLE001
+                    pass
+            world.tick()
 
         tm = client.get_trafficmanager(int(args.tm_port))
         tm.set_synchronous_mode(True)
@@ -1224,6 +1233,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--traffic", type=int, default=12, help="Number of CARLA Traffic Manager NPC vehicles")
     ap.add_argument("--spawn-index", type=int, default=-1, help="Explicit highway spawn index (-1 = auto)")
     ap.add_argument("--postprocess", action="store_true", help="Enable UE5 camera postprocess effects")
+    ap.add_argument("--unload-foliage", action="store_true", help="Unload Foliage/Particles/Decals layers for max FPS")
     ap.add_argument("--ram-dir", default="/tmp/ces_carla_ram", help="Ring-buffer directory for live JPEGs/NPZ")
     ap.add_argument("--ego-mesh", default=RN.DEFAULT_EGO_MESH, help="Ego vehicle mesh resource for RViz2")
     ap.add_argument("--log-dir", default="", help="Directory for carla_closed_loop.jsonl telemetry")
