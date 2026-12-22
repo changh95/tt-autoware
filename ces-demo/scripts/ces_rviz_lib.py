@@ -992,6 +992,7 @@ def vp_summary_text(
     rtt_ms: float,
     dropped: int = 0,
     status: str = "LIVE",
+    closed_loop: bool = False,
 ) -> str:
     t = resp.get("timing_ms") or {}
     dev_ms = float(t.get("device", t.get("model_call", float("nan"))))
@@ -1008,12 +1009,18 @@ def vp_summary_text(
     curv_txt = f"{curv:+.4f} 1/m" if curv is not None else "n/a"
     sw_deg = float(fused.get("steer_wheel_deg") or 0.0)
     inl = int(path_fit.get("inliers", 0))
+    src_line = (
+        f"[{status}] CARLA 1.0 {scene}  |  tick {frame}  |  10 Hz live 54 deg RGB cam (Closed-Loop)"
+        if closed_loop
+        else f"[{status}] KITScenes {scene}  |  frame {frame}  |  10 Hz front 54 deg virtual cam"
+    )
+    ref_lbl = "lane centerline" if closed_loop else "logged GT"
     return "\n".join([
-        f"[{status}] KITScenes {scene}  |  frame {frame}  |  10 Hz front 54 deg virtual cam",
+        src_line,
         f"TT Blackhole: device {dev_ms:.1f} ms  |  API {call_ms:.1f} ms ({fps:.1f} FPS cap)  |  RTT {rtt_ms:.1f} ms  |  skip {dropped}",
         f"AutoSteer RANSAC: {inl} inliers  |  CTE {cte_txt}  |  fused curv {curv_txt}  |  steer {sw_deg:+.1f} deg",
         f"AutoSpeed + AutoDrive: L1={counts['l1']} L2={counts['l2']} L3={counts['l3']}  |  CIPO {cipo_txt}  |  AD {ad_txt}",
-        "green: 2m path corridor  |  red: L1 CIPO  |  orange: L2 cut-in  |  blue: L3  |  yellow: logged GT",
+        f"green: 2m path corridor  |  red: L1 CIPO  |  orange: L2 cut-in  |  blue: L3  |  yellow: {ref_lbl}",
     ])
 
 
@@ -1030,6 +1037,7 @@ def ae_summary_text(
     metrics: Optional[Mapping[str, Mapping[str, float]]] = None,
     dropped: int = 0,
     status: str = "LIVE",
+    closed_loop: bool = False,
 ) -> str:
     t = resp.get("timing_ms") or {}
     dev_ms = float(t.get("device", t.get("model_call", float("nan"))))
@@ -1041,19 +1049,23 @@ def ae_summary_text(
     a0 = float(traj[0][4]) if traj else 0.0
     k0 = float(traj[0][5]) if traj else 0.0
     nav_str = f"map={'ON' if meta.get('map_valid') else 'OFF'} route={'ON' if meta.get('route_valid') else 'OFF'}"
+    ref_tag = "lane ref" if closed_loop else "logged GT"
     if metrics and "5s" in metrics:
         m5 = metrics["5s"]
-        gt_str = f"vs logged GT (5s): ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m"
+        gt_str = f"vs {ref_tag} (5s): ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m"
     elif metrics and "3s" in metrics:
         m3 = metrics["3s"]
-        gt_str = f"vs logged GT (3s): ADE {m3['ade_m']:.2f} m / FDE {m3['fde_m']:.2f} m"
+        gt_str = f"vs {ref_tag} (3s): ADE {m3['ade_m']:.2f} m / FDE {m3['fde_m']:.2f} m"
     else:
-        gt_str = "vs logged GT: collecting horizon"
+        gt_str = f"vs {ref_tag}: collecting horizon"
+    src_hdr = f"CARLA 1.0 {scene}" if closed_loop else f"KITScenes {scene}"
+    ref_leg = "lane centerline" if closed_loop else "logged GT"
+    map_leg = "OpenDRIVE map" if closed_loop else "HD map"
     return "\n".join([
-        f"[{status}] KITScenes {scene}  |  step {step}  |  2 Hz stateful BEV (history {meta.get('history_steps', 0)}/7)  |  {nav_str}",
+        f"[{status}] {src_hdr}  |  step {step}  |  2 Hz stateful BEV (history {meta.get('history_steps', 0)}/7)  |  {nav_str}",
         f"TT Blackhole: device {dev_ms:.0f} ms  |  API {call_ms:.0f} ms ({hz:.2f} Hz)  |  RTT {rtt_ms:.0f} ms  |  skip {dropped}",
         f"Plan (6.4 s @ 10 Hz): reach {dist_64:.1f} m  |  accel {a0:+.2f} m/s^2  |  curv {k0:+.4f} 1/m  |  {gt_str}",
-        "cyan solid: 0-5 s plan  |  cyan faint: 5-6.4 s plan  |  yellow: logged GT  |  gold: route  |  HD map",
+        f"cyan solid: 0-5 s plan  |  cyan faint: 5-6.4 s plan  |  yellow: {ref_leg}  |  gold: route  |  {map_leg}",
     ])
 
 
@@ -2081,6 +2093,7 @@ def render_vp_hf_panel(
     t_sec: float = 0.0,
     chip: int = 0,
     out_wh: Tuple[int, int] = (1280, 720),
+    closed_loop: bool = False,
 ) -> Any:
     """Render Left-Top VisionPilot 2D sensor + projection panel matching the HuggingFace
     `changh95/vision_pilot-p150` demo video aesthetic (clean boxes, 15s curvature plot, steering dial).
@@ -2193,7 +2206,8 @@ def render_vp_hf_panel(
     # 3-line legend directly below curvature plot
     ly = py0 + ph + 16
     _blend_rect(out, px0, py0 + ph + 2, px0 + 220, ly + 42, (12, 16, 22), 0.55)
-    cv2.putText(out, "driven (logged poses)", (px0 + 6, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (235, 240, 245), 1, cv2.LINE_AA)
+    driven_leg = "ego actual (closed-loop)" if closed_loop else "driven (logged poses)"
+    cv2.putText(out, driven_leg, (px0 + 6, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (235, 240, 245), 1, cv2.LINE_AA)
     cv2.putText(out, "AutoSteer path", (px0 + 6, ly + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (140, 235, 155), 1, cv2.LINE_AA)
     cv2.putText(out, "VisionPilot fused (Steer+Drive)", (px0 + 6, ly + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (65, 245, 90), 1, cv2.LINE_AA)
 
@@ -2219,7 +2233,8 @@ def render_vp_hf_panel(
 
     ry = cy + rad + 18
     _blend_rect(out, out_w - 208, ry - 14, out_w - 14, ry + 40, (12, 16, 22), 0.62)
-    cv2.putText(out, f"driven    {driven_deg:+4.0f} deg", (out_w - 200, ry),
+    drv_lbl = "ego      " if closed_loop else "driven   "
+    cv2.putText(out, f"{drv_lbl} {driven_deg:+4.0f} deg", (out_w - 200, ry),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.46, (235, 240, 245), 1, cv2.LINE_AA)
     cv2.putText(out, f"AutoDrive {ad_deg:+4.0f} deg", (out_w - 200, ry + 17),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.46, (175, 225, 250), 1, cv2.LINE_AA)
@@ -2237,7 +2252,11 @@ def render_vp_hf_panel(
     l1_d = (cipo.get("best_l1") or {}).get("distance_m")
     l1_s = f"closest in-path object {l1_d:.0f} m" if l1_d is not None else "no in-path object"
     line1 = f"{cipo_s}{fp_s}  |  red: in-path (L1) {cnt['l1']}   orange: cut-in (L2) {cnt['l2']}   blue: other {cnt['l3']}   |  {l1_s}"
-    line2 = "KITScenes Multimodal (KIT-MRT), CC BY-NC 4.0, kitscenes.com  |  virtual 54 deg front camera, 10 Hz"
+    line2 = (
+        "CARLA 1.0 Closed-Loop Simulator (Blackhole Chip 2 & 3 + tt-raster)  |  live 54 deg RGB camera, 10 Hz"
+        if closed_loop
+        else "KITScenes Multimodal (KIT-MRT), CC BY-NC 4.0, kitscenes.com  |  virtual 54 deg front camera, 10 Hz"
+    )
     cv2.putText(out, line1, (14, out_h - 33), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 244, 250), 1, cv2.LINE_AA)
     cv2.putText(out, line2, (14, out_h - 11), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (190, 200, 214), 1, cv2.LINE_AA)
     return out
@@ -2262,6 +2281,7 @@ def render_ae_hf_panel(
     plan_t_sec: float = 0.0,
     chip: int = 1,
     out_wh: Tuple[int, int] = (1280, 1396),
+    closed_loop: bool = False,
 ) -> Any:
     """Render the Right-half AutoE2E multi-panel dashboard matching the HuggingFace
     `changh95/auto_e2e-p150` demo video aesthetic:
@@ -2350,8 +2370,12 @@ def render_ae_hf_panel(
     bar_h = 30
     cv2.rectangle(canvas, (fx0, bar_y), (fx0 + fw, bar_y + bar_h), (22, 26, 35), -1)
     m5 = (metrics or {}).get("5s")
-    gt_s = f"5s vs logged: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if m5 else "5s vs logged: --"
-    stat_line = f"ego {speed_kmh:4.1f} km/h  |  green: p150 (5s/6.4s)   white dashed: logged  |  {gt_s}"
+    if closed_loop:
+        gt_s = f"5s vs lane: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if m5 else "5s vs lane: --"
+        stat_line = f"ego {speed_kmh:4.1f} km/h  |  green: p150 (5s/6.4s)   white dashed: lane ref  |  {gt_s}"
+    else:
+        gt_s = f"5s vs logged: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if m5 else "5s vs logged: --"
+        stat_line = f"ego {speed_kmh:4.1f} km/h  |  green: p150 (5s/6.4s)   white dashed: logged  |  {gt_s}"
     cv2.putText(canvas, stat_line, (fx0 + 10, bar_y + 20),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 228, 238), 1, cv2.LINE_AA)
 
@@ -2360,7 +2384,12 @@ def render_ae_hf_panel(
     s_h = (main_y0 + main_h) - s_y0
     cv2.rectangle(canvas, (fx0, s_y0), (fx0 + fw, s_y0 + s_h), (20, 24, 32), -1)
     cv2.rectangle(canvas, (fx0, s_y0), (fx0 + fw, s_y0 + s_h), (46, 56, 72), 1)
-    cv2.putText(canvas, "6 Surround Camera Inputs (512x512 + 1024x1024 front -> BEVFormer V2 T8, 8-frame history @ 2 Hz)",
+    sur_hdr = (
+        "6 Live CARLA Surround Cameras (True-AR -> BEVFormer V2 T8, 8-frame history @ 2 Hz)"
+        if closed_loop
+        else "6 Surround Camera Inputs (512x512 + 1024x1024 front -> BEVFormer V2 T8, 8-frame history @ 2 Hz)"
+    )
+    cv2.putText(canvas, sur_hdr,
                 (fx0 + 10, s_y0 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (195, 206, 220), 1, cv2.LINE_AA)
     grid_y0 = s_y0 + 28
     grid_h = s_h - 34
@@ -2474,16 +2503,16 @@ def render_ae_hf_panel(
     cv2.rectangle(bev, (ex - 6, ey - 13), (ex + 6, ey + 13), (20, 24, 30), 1)
 
     # Top-right compact legend box inside BEV (HF style)
-    lg_w, lg_h = 158, 108
+    lg_w, lg_h = 172, 108
     lg_x0, lg_y0 = bev_w - lg_w - 8, 8
     _blend_rect(bev, lg_x0, lg_y0, lg_x0 + lg_w, lg_y0 + lg_h, (12, 16, 22), 0.80)
     cv2.rectangle(bev, (lg_x0, lg_y0), (lg_x0 + lg_w, lg_y0 + lg_h), (72, 84, 102), 1)
     legend_rows = [
         ("p150 plan (5 s)", (65, 245, 75)),
-        ("logged future", (240, 244, 250)),
+        ("lane centerline" if closed_loop else "logged future", (240, 244, 250)),
         ("ego history (6.4 s)", (35, 165, 255)),
         ("route corridor", (230, 175, 45)),
-        ("Lanelet2 HD map", (175, 190, 210)),
+        ("OpenDRIVE HD map" if closed_loop else "Lanelet2 HD map", (175, 190, 210)),
     ]
     for li, (ltxt, lcol) in enumerate(legend_rows):
         ly_i = lg_y0 + 18 + li * 20
@@ -2558,10 +2587,14 @@ def render_ae_hf_panel(
 
     # ---- 6) Footer Attribution --------------------------------------------
     fy_ft = H - ftr_h
-    cv2.putText(canvas, "Model inputs: 6 surround cameras + 14-ch Lanelet2 map + 2-ch route corridor + 6.4 s ego-motion history -> Blackhole Chip 1",
-                (12, fy_ft + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (175, 186, 200), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "KITScenes Multimodal (KIT-MRT), CC BY-NC 4.0, kitscenes.com  |  val scenes (Frankfurt ba826f49 & d96782f8)",
-                (12, fy_ft + 34), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (140, 152, 168), 1, cv2.LINE_AA)
+    if closed_loop:
+        ft1 = f"Model inputs: 6 live CARLA cameras + 14-ch OpenDRIVE map + 2-ch route + 6.4 s closed-loop history -> Blackhole Chip {chip}"
+        ft2 = "CARLA 1.0 Closed-Loop Simulator on Tenstorrent Blackhole Chip 2 & 3 (Forward Shading + tt-raster)"
+    else:
+        ft1 = f"Model inputs: 6 surround cameras + 14-ch Lanelet2 map + 2-ch route corridor + 6.4 s ego-motion history -> Blackhole Chip {chip}"
+        ft2 = "KITScenes Multimodal (KIT-MRT), CC BY-NC 4.0, kitscenes.com  |  val scenes (Frankfurt ba826f49 & d96782f8)"
+    cv2.putText(canvas, ft1, (12, fy_ft + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (175, 186, 200), 1, cv2.LINE_AA)
+    cv2.putText(canvas, ft2, (12, fy_ft + 34), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (140, 152, 168), 1, cv2.LINE_AA)
     return canvas
 
 
@@ -2618,6 +2651,7 @@ def render_comparison_banner(
     comp: Mapping[str, Any],
     *,
     out_wh: Tuple[int, int] = (2540, 132),
+    closed_loop: Optional[bool] = None,
 ) -> Any:
     """Render full-width dark CES comparison scorecard comparing VisionPilot (Chip 0) vs AutoE2E (Chip 1)."""
     import cv2  # noqa: PLC0415
@@ -2626,6 +2660,8 @@ def render_comparison_banner(
     img = np.full((H, W, 3), (12, 16, 24), dtype=np.uint8)
     vp = vp or {}
     ae = ae or {}
+    is_cl = bool(vp.get("closed_loop") or ae.get("closed_loop")) if closed_loop is None else bool(closed_loop)
+    is_dual = bool(ae.get("dual_ego") or vp.get("dual_ego"))
     pad = 8
     n_cards = 4
     cw = (W - pad * (n_cards + 1)) // n_cards
@@ -2665,8 +2701,9 @@ def render_comparison_banner(
     cv2.putText(img, f"{spd_s}   |   Drops: VP {vp_drop} / AE {ae_drop}", (x0 + 12, y0 + 102),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (195, 210, 226), 1, cv2.LINE_AA)
 
-    # ---- Card 2: Spatial Path Accuracy vs Human Drive (Shared 5-30m) ----
-    x0, y0, w, _ = _card(1, "2. PATH ACCURACY vs HUMAN DRIVE (SHARED 5-30 m)", (235, 200, 65))
+    # ---- Card 2: Spatial Path Accuracy (Shared 5-30m) ----
+    c2_title = "2. PATH ACCURACY vs LANE CENTER (5-30 m)" if is_cl else "2. PATH ACCURACY vs HUMAN DRIVE (SHARED 5-30 m)"
+    x0, y0, w, _ = _card(1, c2_title, (235, 200, 65))
     vp_err = comp.get("vp_vs_gt_m")
     ae_err = comp.get("ae_vs_gt_m")
     vp_avg = comp.get("vp_vs_gt_avg")
@@ -2682,11 +2719,14 @@ def render_comparison_banner(
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 215, 75), 1, cv2.LINE_AA)
     _hbar(x0 + 340, y0 + 62, w - 354, 13, (ae_err or 0.0) / 2.5, (230, 195, 65))
     m5 = (ae.get("metrics") or {}).get("5s")
-    m5_s = f"AE 5s Full Horizon: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if m5 else "AE 5s Full Horizon: --"
+    m5_s = f"AE 5s vs Lane: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if (m5 and is_cl) else (
+        f"AE 5s Full Horizon: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if m5 else "AE 5s Full Horizon: --"
+    )
     cv2.putText(img, m5_s, (x0 + 12, y0 + 102), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (195, 210, 226), 1, cv2.LINE_AA)
 
-    # ---- Card 3: Steering Accuracy vs Human & Inter-Model Agreement ----
-    x0, y0, w, _ = _card(2, "3. STEERING vs HUMAN & INTER-MODEL AGREEMENT", (60, 185, 250))
+    # ---- Card 3: Steering Accuracy & Closed-Loop / Inter-Model Agreement ----
+    c3_title = "3. STEERING TRACKING & CLOSED-LOOP MODE" if is_cl else "3. STEERING vs HUMAN & INTER-MODEL AGREEMENT"
+    x0, y0, w, _ = _card(2, c3_title, (60, 185, 250))
     vp_st = comp.get("vp_steer_err_deg")
     ae_st = comp.get("ae_steer_err_deg")
     vp_st_a = comp.get("vp_steer_err_avg")
@@ -2699,18 +2739,26 @@ def render_comparison_banner(
                 cv2.FONT_HERSHEY_SIMPLEX, 0.49, (110, 245, 130), 1, cv2.LINE_AA)
     cv2.putText(img, f"AE Steer |err|: {a_s}", (x0 + 12, y0 + 74),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.49, (240, 215, 75), 1, cv2.LINE_AA)
-    ag_s = f"VP <-> AE Path Delta: {agree:.2f} m (avg {agree_a:.2f} m)" if (agree is not None and agree_a is not None) else "VP <-> AE Path Delta: --"
-    cv2.putText(img, ag_s, (x0 + 12, y0 + 102), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (220, 230, 242), 1, cv2.LINE_AA)
-    if agree is not None:
-        if agree < 0.50:
-            b_txt, b_bg, b_fg = "ALIGNED", (20, 62, 32), (110, 245, 130)
-        elif agree < 1.10:
-            b_txt, b_bg, b_fg = "MODERATE", (60, 52, 18), (245, 220, 90)
-        else:
-            b_txt, b_bg, b_fg = "DIVERGING", (24, 46, 85), (75, 175, 255)
-        cv2.rectangle(img, (x0 + w - 116, y0 + 84), (x0 + w - 10, y0 + 108), b_bg, -1)
-        cv2.rectangle(img, (x0 + w - 116, y0 + 84), (x0 + w - 10, y0 + 108), b_fg, 1)
-        cv2.putText(img, b_txt, (x0 + w - 106, y0 + 101), cv2.FONT_HERSHEY_SIMPLEX, 0.44, b_fg, 1, cv2.LINE_AA)
+    if is_dual and agree is None:
+        cv2.putText(img, "Dual-Ego: 2 Independent Cars in CARLA", (x0 + 12, y0 + 102),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.46, (220, 230, 242), 1, cv2.LINE_AA)
+        b_txt, b_bg, b_fg = "CLOSED-LOOP", (20, 58, 72), (95, 235, 255)
+        cv2.rectangle(img, (x0 + w - 134, y0 + 84), (x0 + w - 10, y0 + 108), b_bg, -1)
+        cv2.rectangle(img, (x0 + w - 134, y0 + 84), (x0 + w - 10, y0 + 108), b_fg, 1)
+        cv2.putText(img, b_txt, (x0 + w - 125, y0 + 101), cv2.FONT_HERSHEY_SIMPLEX, 0.42, b_fg, 1, cv2.LINE_AA)
+    else:
+        ag_s = f"VP <-> AE Path Delta: {agree:.2f} m (avg {agree_a:.2f} m)" if (agree is not None and agree_a is not None) else "VP <-> AE Path Delta: --"
+        cv2.putText(img, ag_s, (x0 + 12, y0 + 102), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (220, 230, 242), 1, cv2.LINE_AA)
+        if agree is not None:
+            if agree < 0.50:
+                b_txt, b_bg, b_fg = "ALIGNED", (20, 62, 32), (110, 245, 130)
+            elif agree < 1.10:
+                b_txt, b_bg, b_fg = "MODERATE", (60, 52, 18), (245, 220, 90)
+            else:
+                b_txt, b_bg, b_fg = "DIVERGING", (24, 46, 85), (75, 175, 255)
+            cv2.rectangle(img, (x0 + w - 116, y0 + 84), (x0 + w - 10, y0 + 108), b_bg, -1)
+            cv2.rectangle(img, (x0 + w - 116, y0 + 84), (x0 + w - 10, y0 + 108), b_fg, 1)
+            cv2.putText(img, b_txt, (x0 + w - 106, y0 + 101), cv2.FONT_HERSHEY_SIMPLEX, 0.44, b_fg, 1, cv2.LINE_AA)
 
     # ---- Card 4: Architecture & Capability Contrast ----
     x0, y0, w, _ = _card(3, "4. MODEL PARADIGM & LIVE CAPABILITIES", (205, 130, 230))
@@ -2727,8 +2775,16 @@ def render_comparison_banner(
     sc_lbl = str(vp.get("label") or "")
     t_s = float(vp.get("t_sec") or 0.0)
     spd_k = float(vp.get("speed_mps") or 0.0) * 3.6
-    cv2.putText(img, f"Scene: {sc_name} ({sc_lbl})   |   t = {t_s:4.1f} s   |   Ego {spd_k:4.1f} km/h",
-                (x0 + 12, y0 + 102), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (195, 210, 226), 1, cv2.LINE_AA)
+    if is_cl:
+        ae_spd_k = float(ae.get("speed_mps") or 0.0) * 3.6
+        c4_bot = (
+            f"CARLA {sc_name} (4-Chip Sim)  |  t={t_s:4.1f}s  |  VP {spd_k:.0f} / AE {ae_spd_k:.0f} km/h"
+            if is_dual
+            else f"CARLA {sc_name} (Closed-Loop)  |  t={t_s:4.1f}s  |  Ego {spd_k:4.1f} km/h"
+        )
+    else:
+        c4_bot = f"Scene: {sc_name} ({sc_lbl})   |   t = {t_s:4.1f} s   |   Ego {spd_k:4.1f} km/h"
+    cv2.putText(img, c4_bot, (x0 + 12, y0 + 102), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (195, 210, 226), 1, cv2.LINE_AA)
     return img
 
 

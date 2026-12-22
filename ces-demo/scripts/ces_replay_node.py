@@ -912,6 +912,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                 del self.curv_hist[:-150]
 
             bgr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            is_cl_vp = bool(meta.get("closed_loop") or str(meta.get("stream_id", "")).startswith("carla_"))
             if bgr is not None:
                 if not args.unified:
                     ann = RL.annotate_vp_front(bgr, K, T_bc, resp, path_fit, cipo, fused, img_wps)
@@ -924,6 +925,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                     t_sec=float(meta.get("t_sec", float(meta["frame"]) * 0.1)),
                     chip=args.vp_chip,
                     out_wh=(1270, 624),
+                    closed_loop=is_cl_vp,
                 )
                 self.pub_ui_top.publish(_img_msg(_hdr(stamp, "camera_front_vp"), vp_hf))
             tm_vp = resp.get("timing_ms") or {}
@@ -932,6 +934,8 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
             self.pub_ui_hdr.publish(String(data=json.dumps({
                 "scene": meta["scene"],
                 "label": meta["label"],
+                "closed_loop": is_cl_vp,
+                "dual_ego": bool(meta.get("dual_ego", False)),
                 "t_sec": float(meta.get("t_sec", float(meta["frame"]) * 0.1)),
                 "speed_mps": float(meta.get("speed_mps", 0.0)),
                 "pose_xyy": meta.get("pose_xyy"),
@@ -949,9 +953,10 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                 "logged_xy": [[round(float(x), 3), round(float(y), 3)] for x, y in (meta.get("logged_xy") or [])],
             })))
             self.pub_title.publish(_overlay(RL.vp_title_text(args.vp_chip), 10, 10, 1180, 32, 13.0, (1.0, 1.0, 1.0, 1.0)))
+            ref_3d_lbl = "lane centerline" if is_cl_vp else "logged GT"
             self.pub_text.publish(_overlay(
                 f"VisionPilot 3D State  |  RANSAC {path_fit.get('inliers', 0)} inliers  |  CTE {fused.get('cte_m', 0.0):+.2f} m  |  steer {fused.get('steering_wheel_deg', 0.0):+.1f} deg\n"
-                f"green: 2m corridor   red: L1 CIPO   orange: L2 cut-in   blue: L3 vehicles   yellow: logged GT",
+                f"green: 2m corridor   red: L1 CIPO   orange: L2 cut-in   blue: L3 vehicles   yellow: {ref_3d_lbl}",
                 10, 10, 1180, 56, 10.0, (0.88, 0.95, 0.90, 1.0),
             ))
             if self.log_f:
@@ -1072,6 +1077,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                         else:
                             resp_cur = resp_raw
 
+                    is_cl_ae = bool(meta.get("closed_loop") or str(meta.get("stream_id", "")).startswith("carla_"))
                     stamp = self.get_clock().now().to_msg()
                     ae_hf = RL.render_ae_hf_panel(
                         front_bgr, meta["K"], meta["T_base_cam"], sur_bgr, mc_cur, rm_cur, resp_cur,
@@ -1085,6 +1091,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                         plan_t_sec=plan_t,
                         chip=args.ae_chip,
                         out_wh=(1272, 1170),
+                        closed_loop=is_cl_ae,
                     )
                     self.pub_ui_right.publish(_img_msg(_hdr(stamp, "camera_front_vp"), ae_hf))
                 except Exception:  # noqa: BLE001
@@ -1278,9 +1285,12 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
             dev_ae = float((resp.get("timing_ms") or {}).get("device", 0.0))
             ae_curv = sum(float(r[5]) for r in traj[:15]) / max(1, min(15, len(traj))) if traj else 0.0
             reach_m = math.hypot(float(traj[-1][0]), float(traj[-1][1])) if traj else 0.0
+            is_cl_step = bool(step.get("closed_loop") or str(step.get("stream_id", "")).startswith("carla_"))
             self.pub_ui_hdr.publish(String(data=json.dumps({
                 "scene": step["scene"],
+                "closed_loop": is_cl_step,
                 "t_sec": plan_t_sec,
+                "speed_mps": float(step.get("speed_mps") or 0.0),
                 "pose_xyy": step.get("pose_xyy"),
                 "device_ms": dev_ae,
                 "fps": (1000.0 / dev_ae) if dev_ae > 1.0 else 0.0,
@@ -1303,7 +1313,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
             self.pub_title.publish(_overlay(RL.ae_title_text(args.ae_chip), 10, 10, 1180, 32, 13.0, (1.0, 1.0, 1.0, 1.0)))
             self.pub_text.publish(_overlay(
                 RL.ae_summary_text(resp, scene=f"{step['scene']} ({step['label']})", step=int(step["step"]),
-                                   rtt_ms=rtt_ms, metrics=metrics, dropped=dropped),
+                                   rtt_ms=rtt_ms, metrics=metrics, dropped=dropped, closed_loop=is_cl_step),
                 10, 44, 1180, 100, 10.0, (0.86, 0.94, 0.98, 1.0),
             ))
             if self.log_f:

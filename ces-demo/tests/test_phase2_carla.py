@@ -494,6 +494,30 @@ class TestClosedLoopController(unittest.TestCase):
         T_fc = cal_rig["cameras"]["front"]["T_ref_from_camera"]
         self.assertAlmostEqual(T_fc[1][2], math.sin(-CLP.KITSCENES_RIG_YAW_OFFSET_RAD), places=4)
 
+        # Verify Phase 2 closed_loop HUD summary text switches cleanly from KITScenes/logged -> CARLA/lane ref
+        dummy_resp = {"timing_ms": {"device": 8.0, "total": 9.0}, "autodrive": {"ready": True, "flag_prob": 0.9}}
+        vp_cl = RL.vp_summary_text(
+            dummy_resp, {"cte_m": 0.05, "curvature_per_m": 0.0, "steer_wheel_deg": 0.0},
+            {"counts": {"l1": 0, "l2": 0, "l3": 1}}, {"inliers": 20},
+            scene="Town04_Opt", frame=10, rtt_ms=9.5, closed_loop=True,
+        )
+        self.assertIn("CARLA 1.0 Town04_Opt", vp_cl)
+        self.assertIn("lane centerline", vp_cl)
+        self.assertNotIn("KITScenes", vp_cl)
+        self.assertNotIn("logged GT", vp_cl)
+
+        ae_cl = RL.ae_summary_text(
+            {"timing_ms": {"device": 490.0, "total": 510.0}, "meta": {"map_valid": True, "route_valid": True, "history_steps": 7},
+             "trajectory": [[1.0, 0.0, 0.0, 12.0, 0.0, 0.0]] * 64},
+            scene="Town04_Opt", step=5, rtt_ms=515.0,
+            metrics={"5s": {"ade_m": 1.2, "fde_m": 2.4}}, closed_loop=True,
+        )
+        self.assertIn("CARLA 1.0 Town04_Opt", ae_cl)
+        self.assertIn("vs lane ref", ae_cl)
+        self.assertIn("OpenDRIVE map", ae_cl)
+        self.assertNotIn("KITScenes", ae_cl)
+        self.assertNotIn("logged GT", ae_cl)
+
         # Runtime auto-toggle driver switch resets speed PID cleanly
         c70.set_driver("autoe2e")
         self.assertEqual(c70.driver, "autoe2e")

@@ -1910,6 +1910,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             vp_meta_payload: Dict[str, Any] = {
                 "scene": scene_name,
                 "label": label,
+                "closed_loop": True,
+                "dual_ego": is_dual_ego,
                 "stream_id": stream_id,
                 "frame": ep_tick,
                 "t_sec": t_sec,
@@ -1931,6 +1933,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 vp_meta_payload["ae_view"] = {
                     "scene": scene_name,
                     "label": ae_label,
+                    "closed_loop": True,
+                    "dual_ego": True,
                     "stream_id": ae_stream_id,
                     "frame": ae_ep_tick,
                     "t_sec": ae_t_sec,
@@ -1952,6 +1956,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 node.pub_ae_step.publish(String(data=json.dumps({
                     "scene": scene_name,
                     "label": ae_label,
+                    "closed_loop": True,
                     "dual_ego": is_dual_ego,
                     "stream_id": ae_stream_id,
                     "step": ae_step_idx,
