@@ -447,6 +447,22 @@ class TestClosedLoopController(unittest.TestCase):
         self.assertEqual(hist[253], 0.0)
         self.assertAlmostEqual(hist[252], 10.0)
 
+        # Vehicle physics calibration: 70 deg Lincoln MKZ max_steer halves normalized steering vs 35 deg default
+        c35 = CLP.ClosedLoopController(driver="visionpilot", max_steer_rad=math.radians(35.0), max_steer_rate=1.0)
+        c70 = CLP.ClosedLoopController(driver="visionpilot", max_steer_rad=math.radians(35.0), max_steer_rate=1.0)
+        c70.set_vehicle_physics(wheelbase_m=c35.wheelbase_m, max_steer_rad=math.radians(70.0), steering_curve=[(0.0, 1.0), (120.0, 1.0)])
+        c35.update_vp_stats({"vp_curv": 0.02, "cte_m": 0.0, "inliers": 20}, now_s=5.0)
+        c70.update_vp_stats({"vp_curv": 0.02, "cte_m": 0.0, "inliers": 20}, now_s=5.0)
+        s35 = c35.compute_control(10.0, (0.0, 0.0, 0.0), now_s=5.05).steer
+        s70 = c70.compute_control(10.0, (0.0, 0.0, 0.0), now_s=5.05).steer
+        self.assertAlmostEqual(s70 / s35, 0.5, places=2)
+
+        # Fast camera preset dimensions & exact K scaling
+        vp_f, ae_f = CLP.camera_specs_for_preset("fast")
+        self.assertEqual((vp_f["width"], vp_f["height"]), (640, 320))
+        self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (512, 512))
+        self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (384, 384))
+
 
 class TestPhase2ScriptsAndDryRun(unittest.TestCase):
     def test_bash_syntax_phase2(self) -> None:

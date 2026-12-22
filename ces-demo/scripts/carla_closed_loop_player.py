@@ -52,7 +52,7 @@ except ImportError:  # pragma: no cover
 
 
 # --------------------------------------------------------------------------- Camera Rig Specifications (CARLA LH)
-# VisionPilot 3-in-1 front virtual camera (1024x512, 54 deg HFOV, windshield mount)
+# VisionPilot 3-in-1 front virtual camera (54 deg HFOV, windshield mount)
 VP_FRONT_CAM_SPEC: Dict[str, Any] = {
     "width": 1024,
     "height": 512,
@@ -65,6 +65,10 @@ VP_FRONT_CAM_SPEC: Dict[str, Any] = {
     "roll": 0.0,
 }
 
+# Fast real-time preset (640x320 VP = 2.56x fewer pixels; 512x512 + 5x 384x384 AE = 2.3x fewer pixels)
+# Both models resize cleanly with exact intrinsics K computed from actual image dimensions.
+VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 640, "height": 320}
+
 # AutoE2E Reactive v1.0 6-camera surround ring (CARLA LH coordinates: +X fwd, +Y right, +Z up, +yaw right)
 # Matches KITScenes surround ring geometry (front 1024x1024 + 5x 512x512, 87 deg HFOV, 60 deg spacing).
 AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
@@ -75,6 +79,18 @@ AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
     "rear":        {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.25, "y":  0.00, "z": 1.85, "pitch": 0.0, "yaw":  180.0, "roll": 0.0},
     "rear_right":  {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.15, "y":  0.20, "z": 1.85, "pitch": 0.0, "yaw":  120.0, "roll": 0.0},
 }
+
+AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
+    k: ({**v, "width": 512, "height": 512} if k == "front" else {**v, "width": 384, "height": 384})
+    for k, v in AE_SURROUND_RIG.items()
+}
+
+
+def camera_specs_for_preset(preset: str = "fast") -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    """Return `(vp_spec, ae_rig)` for `'fast'` (real-time CES booth) or `'full'` (native 1024px)."""
+    if preset == "full":
+        return dict(VP_FRONT_CAM_SPEC), {k: dict(v) for k, v in AE_SURROUND_RIG.items()}
+    return dict(VP_FRONT_CAM_SPEC_FAST), {k: dict(v) for k, v in AE_SURROUND_RIG_FAST.items()}
 
 
 def build_vp_camera_calibration(spec: Mapping[str, Any] = VP_FRONT_CAM_SPEC) -> Dict[str, Any]:
@@ -215,8 +231,10 @@ class ClosedLoopController:
         self.dt_s = max(0.01, float(dt_s))
         self.wheelbase_m = float(wheelbase_m)
         self.max_steer_rad = max(0.15, float(max_steer_rad))
+        self._explicit_k_curv = k_curv is not None
         # Bicycle-model small-angle steering gain: steer_norm = -(wheelbase / max_steer_rad) * curv_flu
         self.k_curv = float(k_curv) if k_curv is not None else (self.wheelbase_m / self.max_steer_rad)
+        self.steering_curve: List[Tuple[float, float]] = [(0.0, 1.0)]
         self.k_cte = float(k_cte)
         self.k_yaw_damp = float(k_yaw_damp)
         self.max_steer_rate = float(max_steer_rate)
@@ -228,6 +246,47 @@ class ClosedLoopController:
 
         self._lock = threading.Lock()
         self.reset()
+
+    def set_vehicle_physics(
+        self,
+        *,
+        wheelbase_m: Optional[float] = None,
+        max_steer_rad: Optional[float] = None,
+        steering_curve: Optional[Sequence[Tuple[float, float]]] = None,
+    ) -> None:
+        """Calibrate steering kinematics from live CARLA `VehiclePhysicsControl` (prevents 2x over-steer on 70-deg MKZ)."""
+        with self._lock:
+            if wheelbase_m is not None and float(wheelbase_m) > 1.0:
+                self.wheelbase_m = float(wheelbase_m)
+            if max_steer_rad is not None and float(max_steer_rad) > 0.15:
+                self.max_steer_rad = float(max_steer_rad)
+            if not self._explicit_k_curv:
+                self.k_curv = self.wheelbase_m / self.max_steer_rad
+            if steering_curve:
+                pts = sorted((float(k), float(v)) for k, v in steering_curve)
+                if pts:
+                    self.steering_curve = pts
+
+    def _effective_max_steer_rad(self, speed_mps: float) -> float:
+        """Evaluate CARLA speed-dependent max wheel angle (`max_steer_rad * steering_curve(v_kmh)`)."""
+        curve = self.steering_curve
+        if not curve:
+            return self.max_steer_rad
+        v_kmh = max(0.0, float(speed_mps) * 3.6)
+        if v_kmh <= curve[0][0]:
+            scale = curve[0][1]
+        elif v_kmh >= curve[-1][0]:
+            scale = curve[-1][1]
+        else:
+            scale = curve[-1][1]
+            for i in range(len(curve) - 1):
+                x0, y0 = curve[i]
+                x1, y1 = curve[i + 1]
+                if x0 <= v_kmh <= x1:
+                    t = (v_kmh - x0) / max(1e-6, x1 - x0)
+                    scale = y0 + t * (y1 - y0)
+                    break
+        return max(0.15, self.max_steer_rad * max(0.2, scale))
 
     def reset(self) -> None:
         with self._lock:
@@ -302,6 +361,7 @@ class ClosedLoopController:
     def _compute_visionpilot(
         self,
         speed_mps: float,
+        yaw_rate_rad_s: float,
         vp: Optional[Dict[str, Any]],
         stale: bool,
     ) -> ControlCommand:
@@ -327,7 +387,7 @@ class ClosedLoopController:
         # Pure-Pursuit curvature on RANSAC centerline when valid inliers exist
         curv_eff = curv_vp
         if inliers >= 12 and len(cline) >= 4:
-            ld = _clamp(0.8 * speed_mps + 5.0, 6.0, 18.0)
+            ld = _clamp(0.85 * speed_mps + 6.0, 7.0, 20.0)
             target_pt = None
             for pt in cline:
                 px, py = float(pt[0]), float(pt[1])
@@ -345,8 +405,15 @@ class ClosedLoopController:
                     curv_pp = (2.0 * ty) / d2
                     curv_eff = 0.5 * curv_vp + 0.5 * curv_pp
 
+        # Exact bicycle kinematics normalized by CARLA speed-dependent max wheel angle + yaw-rate damping
+        eff_max_steer = self._effective_max_steer_rad(speed_mps)
+        if self._explicit_k_curv:
+            steer_curv = self.k_curv * curv_eff
+        else:
+            steer_curv = math.atan(self.wheelbase_m * curv_eff) / eff_max_steer
         # FLU -> CARLA steer: +curv_flu (left turn) -> -steer; +cte_flu (lane left) -> -steer
-        steer_raw = -(self.k_curv * curv_eff + self.k_cte * cte_flu)
+        cte_gain = self.k_cte * (0.61 / eff_max_steer)
+        steer_raw = -(steer_curv + cte_gain * cte_flu) + self.k_yaw_damp * float(yaw_rate_rad_s)
         steer = self._rate_limit_steer(steer_raw, max_abs=0.90)
 
         # CIPO-aware longitudinal ACC
@@ -430,16 +497,17 @@ class ClosedLoopController:
                 target_pt = fwd[-1]
 
         reason = "ae_pure_pursuit"
+        eff_max_steer = self._effective_max_steer_rad(speed_mps)
         if target_pt is not None:
             tx, ty = target_pt
             d2 = tx * tx + ty * ty
             kappa_pp = (2.0 * ty) / max(1.0, d2)
             delta_flu = math.atan(self.wheelbase_m * kappa_pp)
-            # FLU -> CARLA steer (-delta_flu / max_steer) + yaw-rate damping (+k * yaw_rate_flu opposes spin)
-            steer_raw = -(delta_flu / self.max_steer_rad) + self.k_yaw_damp * float(yaw_rate_rad_s)
+            # FLU -> CARLA steer (-delta_flu / eff_max_steer) + yaw-rate damping (+k * yaw_rate_flu opposes spin)
+            steer_raw = -(delta_flu / eff_max_steer) + self.k_yaw_damp * float(yaw_rate_rad_s)
         else:
             ae_curv = float((ae or {}).get("ae_curv") or 0.0)
-            steer_raw = -(self.k_curv * ae_curv)
+            steer_raw = -(math.atan(self.wheelbase_m * ae_curv) / eff_max_steer)
             reason = "ae_curv_fallback"
 
         # Optional HD-map corridor safety clamp (prevents barrier clips during 2 Hz latency)
@@ -503,7 +571,7 @@ class ClosedLoopController:
             traj6_pose = self._ae_traj6_pose
 
         if self.driver == "visionpilot":
-            return self._compute_visionpilot(float(speed_mps), vp, vp_stale)
+            return self._compute_visionpilot(float(speed_mps), float(yaw_rate_rad_s), vp, vp_stale)
         return self._compute_autoe2e(
             float(speed_mps), ego_pose_xyy, float(yaw_rate_rad_s), lane_cte_flu,
             ae, traj6, traj6_pose, ae_stale,
@@ -553,26 +621,29 @@ def _atomic_save_npz(path: Path, map_context: Any, route_mask: Any) -> None:
 
 # --------------------------------------------------------------------------- CARLA + ROS 2 Live Runtime
 def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[Any]:
-    """Rank CARLA spawn points preferring multi-lane highway segments with long unobstructed road ahead."""
+    """Rank CARLA spawn points preferring middle lanes of multi-lane highway stretches with gentle initial curvature."""
     scored: List[Tuple[float, int, Any]] = []
     for idx, sp in enumerate(spawn_points):
         wp = carla_map.get_waypoint(sp.location, project_to_road=True)
         if wp is None or wp.is_junction:
             continue
-        # Score by number of adjacent same-direction driving lanes + straight/long road continuity
-        same_lanes = 1
+        left_lanes = 0
         l_wp = wp.get_left_lane()
         while l_wp is not None and l_wp.lane_type == wp.lane_type and (l_wp.lane_id * wp.lane_id > 0):
-            same_lanes += 1
+            left_lanes += 1
             l_wp = l_wp.get_left_lane()
+        right_lanes = 0
         r_wp = wp.get_right_lane()
         while r_wp is not None and r_wp.lane_type == wp.lane_type and (r_wp.lane_id * wp.lane_id > 0):
-            same_lanes += 1
+            right_lanes += 1
             r_wp = r_wp.get_right_lane()
-        # Trace 80 m ahead to prefer smooth non-junction highway stretches
+        same_lanes = 1 + left_lanes + right_lanes
+        # Trace 100 m ahead: prefer long non-junction stretches with gentle initial curve (not hairpin start)
         cur = wp
         clear_m = 0.0
-        for _ in range(20):
+        yaw0 = math.radians(wp.transform.rotation.yaw)
+        max_dyaw = 0.0
+        for _ in range(25):
             nxts = cur.next(4.0)
             if not nxts:
                 break
@@ -580,7 +651,12 @@ def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[
             if cur.is_junction:
                 break
             clear_m += 4.0
-        score = same_lanes * 25.0 + clear_m
+            dy = abs(XODR.wrap_pi(math.radians(cur.transform.rotation.yaw) - yaw0))
+            if dy > max_dyaw:
+                max_dyaw = dy
+        middle_bonus = 35.0 if (left_lanes >= 1 and right_lanes >= 1) else 0.0
+        gentle_bonus = max(0.0, 40.0 - 50.0 * max_dyaw)
+        score = same_lanes * 25.0 + clear_m + middle_bonus + gentle_bonus
         scored.append((score, idx, sp))
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [sp for _, _, sp in scored] if scored else list(spawn_points)
@@ -813,8 +889,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
     ram_dir.mkdir(parents=True, exist_ok=True)
     log_f = open(Path(args.log_dir) / "carla_closed_loop.jsonl", "a", buffering=1) if args.log_dir else None
 
-    vp_calib = build_vp_camera_calibration()
-    ae_calib = build_carla_autoe2e_calibration()
+    vp_spec, ae_rig = camera_specs_for_preset(getattr(args, "cam_preset", "fast"))
+    vp_calib = build_vp_camera_calibration(vp_spec)
+    ae_calib = build_carla_autoe2e_calibration(ae_rig)
     node.publish_static(vp_calib["T_base_cam"])
     node.publish_ego_mesh()
 
@@ -902,6 +979,29 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         if ego is None:
             raise RuntimeError("Failed to spawn ego vehicle at any highway spawn point")
         spawned_actors.append(ego)
+        # Calibrate bicycle steering kinematics directly from CARLA's VehiclePhysicsControl
+        try:
+            pc = ego.get_physics_control()
+            steerable = [float(w.max_steer_angle) for w in pc.wheels if float(w.max_steer_angle) > 1.0]
+            max_steer_rad = math.radians(max(steerable)) if steerable else 1.2217
+            wb_m = 2.85
+            if len(pc.wheels) >= 4:
+                d_w = math.hypot(
+                    float(pc.wheels[0].location.x) - float(pc.wheels[2].location.x),
+                    float(pc.wheels[0].location.y) - float(pc.wheels[2].location.y),
+                )
+                if 1.8 <= d_w <= 4.5:
+                    wb_m = d_w
+                elif 180.0 <= d_w <= 450.0:
+                    wb_m = d_w / 100.0
+            scurve = [(float(p.x), float(p.y)) for p in pc.steering_curve] if pc.steering_curve else [(0.0, 1.0)]
+            controller.set_vehicle_physics(wheelbase_m=wb_m, max_steer_rad=max_steer_rad, steering_curve=scurve)
+            node.get_logger().info(
+                f"Calibrated CARLA physics: wheelbase={wb_m:.2f}m max_steer={math.degrees(max_steer_rad):.1f}deg curve={len(scurve)}pts"
+            )
+        except Exception as exc:  # noqa: BLE001
+            node.get_logger().warn(f"Could not read VehiclePhysicsControl ({exc}); using defaults")
+
         if args.driver == "autopilot":
             ego.set_autopilot(True, int(args.tm_port))
         init_roll_mps = min(10.0, 0.7 * float(args.target_speed)) if args.driver == "autoe2e" else 0.0
@@ -910,9 +1010,40 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ego.set_target_velocity(carla.Vector3D(fwd.x * init_roll_mps, fwd.y * init_roll_mps, 0.0))
         node.get_logger().info(f"Spawned ego {ego.type_id} at highway spawn #{spawn_cursor} (v0={init_roll_mps:.1f} m/s)")
 
-        # Spawn optional AI traffic vehicles on other spawn points
+        # Spawn optional AI traffic vehicles: first place up to 4 ahead on ego's highway stretch, rest on highway spawns
         npc_bps = [b for b in bp_lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
         npc_count = 0
+        ego_wp0 = carla_map.get_waypoint(hw_spawns[spawn_cursor].location, project_to_road=True)
+        if ego_wp0 is not None and int(args.traffic) > 0:
+            ahead_candidates: List[Any] = []
+            cur_w = ego_wp0
+            for dist_step, lane_shift in ((35.0, -1), (60.0, 1), (85.0, 0), (115.0, -1)):
+                nx = ego_wp0.next(dist_step)
+                if not nx:
+                    continue
+                w = nx[0]
+                if lane_shift < 0 and w.get_left_lane() and w.get_left_lane().lane_id * w.lane_id > 0:
+                    w = w.get_left_lane()
+                elif lane_shift > 0 and w.get_right_lane() and w.get_right_lane().lane_id * w.lane_id > 0:
+                    w = w.get_right_lane()
+                t_npc = carla.Transform(
+                    carla.Location(x=w.transform.location.x, y=w.transform.location.y, z=w.transform.location.z + 0.4),
+                    w.transform.rotation,
+                )
+                ahead_candidates.append(t_npc)
+            for t_npc in ahead_candidates:
+                if npc_count >= int(args.traffic):
+                    break
+                bp_n = npc_bps[npc_count % len(npc_bps)]
+                if bp_n.has_attribute("role_name"):
+                    bp_n.set_attribute("role_name", "autopilot")
+                npc = world.try_spawn_actor(bp_n, t_npc)
+                if npc is not None:
+                    npc.set_autopilot(True, int(args.tm_port))
+                    fwd_n = t_npc.get_forward_vector()
+                    npc.set_target_velocity(carla.Vector3D(fwd_n.x * 10.0, fwd_n.y * 10.0, 0.0))
+                    spawned_actors.append(npc)
+                    npc_count += 1
         for sp_idx, sp in enumerate(hw_spawns):
             if npc_count >= int(args.traffic):
                 break
@@ -964,10 +1095,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             spawned_actors.append(cam)
             return cam, q
 
-        _, q_vp = _spawn_rgb(VP_FRONT_CAM_SPEC, sensor_tick=0.0)
+        _, q_vp = _spawn_rgb(vp_spec, sensor_tick=0.0)
         q_ae: Dict[str, queue.Queue] = {}
         for cname in RL.AE_CAMERAS:
-            _, q_ae[cname] = _spawn_rgb(AE_SURROUND_RIG[cname], sensor_tick=ae_tick_s)
+            _, q_ae[cname] = _spawn_rgb(ae_rig[cname], sensor_tick=ae_tick_s)
 
         col_bp = bp_lib.find("sensor.other.collision")
         col_sensor = world.spawn_actor(col_bp, carla.Transform(), attach_to=ego)
@@ -1003,6 +1134,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         ego_hist_ring: Deque[Tuple[float, float, float, float]] = deque(maxlen=64)
         pose_ring: Deque[Tuple[float, float, float]] = deque(maxlen=64)
         prev_speed = init_roll_mps
+        prev_yaw_flu: Optional[float] = None
+        smooth_yaw_rate = 0.0
         if init_roll_mps > 0.0:
             for _ in range(64):
                 ego_hist_ring.append((init_roll_mps, 0.0, 0.0, 0.0))
@@ -1029,10 +1162,17 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 tf_c.location.x, tf_c.location.y, tf_c.location.z, tf_c.rotation.yaw,
             )
             speed_mps = math.hypot(float(vel_c.x), float(vel_c.y))
-            yaw_rate_flu = -math.radians(float(ang_c.z))  # CARLA +deg/s yaw is CW -> negate for FLU CCW
+            # Match KITScenes pose finite-difference yaw_rate with light LPF to filter physics sub-stepping jitter
+            if prev_yaw_flu is not None and ep_tick > 0:
+                raw_yr = XODR.wrap_pi(yaw_flu - prev_yaw_flu) / float(args.delta)
+            else:
+                raw_yr = -math.radians(float(ang_c.z))
+            prev_yaw_flu = yaw_flu
+            smooth_yaw_rate = 0.45 * raw_yr + 0.55 * smooth_yaw_rate if ep_tick > 0 else 0.0
+            yaw_rate_flu = smooth_yaw_rate
             accel_mps2 = (speed_mps - prev_speed) / float(args.delta) if ep_tick > 0 else 0.0
             prev_speed = speed_mps
-            driven_curv = _clamp((yaw_rate_flu / speed_mps) if speed_mps > 0.8 else 0.0, -0.15, 0.15)
+            driven_curv = _clamp((yaw_rate_flu / speed_mps) if speed_mps > 0.8 else 0.0, -0.12, 0.12)
 
             ego_pose_xyy = (x_flu, y_flu, yaw_flu)
             node.latest_ego_pose = ego_pose_xyy
@@ -1208,6 +1348,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         ego_hist_ring.append((init_roll_mps, 0.0, 0.0, 0.0))
                 pose_ring.clear()
                 prev_speed = init_roll_mps
+                prev_yaw_flu = None
+                smooth_yaw_rate = 0.0
                 episode += 1
                 ep_tick = 0
                 stream_id = f"carla_{scene_name}_ep{episode}"
@@ -1266,6 +1408,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--spawn-index", type=int, default=-1, help="Explicit highway spawn index (-1 = auto)")
     ap.add_argument("--postprocess", action="store_true", help="Enable UE5 camera postprocess effects")
     ap.add_argument("--unload-foliage", action="store_true", help="Unload Foliage/Particles/Decals layers for max FPS")
+    ap.add_argument("--cam-preset", choices=("fast", "full"), default="fast",
+                    help="Camera resolution preset: fast (640x320 VP + 512/384 AE, ~8 FPS) or full (1024x512 + 1024/512)")
     ap.add_argument("--ram-dir", default="/tmp/ces_carla_ram", help="Ring-buffer directory for live JPEGs/NPZ")
     ap.add_argument("--ego-mesh", default=RN.DEFAULT_EGO_MESH, help="Ego vehicle mesh resource for RViz2")
     ap.add_argument("--log-dir", default="", help="Directory for carla_closed_loop.jsonl telemetry")

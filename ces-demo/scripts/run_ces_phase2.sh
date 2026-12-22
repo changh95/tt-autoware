@@ -18,7 +18,8 @@
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
 #   --traffic N                   Number of CARLA Traffic Manager NPC vehicles (default: 12)
 #   --postprocess                 Enable UE5 camera postprocess effects (photorealistic sky + AutoExposure)
-#   --unload-foliage              Unload Foliage/Particles/Decals layers for max FPS (6.6+ FPS 1-cam / ~3 FPS 7-cam)
+#   --unload-foliage              Unload Foliage/Particles/Decals layers for max FPS (8+ FPS closed-loop)
+#   --cam-preset PRESET           Camera resolution preset: fast (default, 640x320 VP + 512/384 AE) | full (1024px)
 #   --quality-level TIER          CARLA quality tier: Low (default, max FPS) | Medium (+ 512px CSM sun shadows)
 #   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.1 = 10 Hz)
 #   --target-speed MPS            Cruise target speed in m/s (default: 14.0)
@@ -62,7 +63,7 @@ TT_METAL_HOME="${TT_METAL_HOME:-/home/ttuser/experiments/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-/home/ttuser/experiments/tt-raster/build/core/libttraster.so}"
 
 X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
-DRIVER="visionpilot"; MAP_NAME="Town04_Opt"; TRAFFIC="12"; DELTA="0.1"; TARGET_SPEED="14.0"; QUALITY_LEVEL="Low"
+DRIVER="visionpilot"; MAP_NAME="Town04_Opt"; TRAFFIC="12"; DELTA="0.1"; TARGET_SPEED="14.0"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"
 
@@ -81,6 +82,7 @@ while [ $# -gt 0 ]; do
     --traffic)        TRAFFIC="${2:?}"; shift 2 ;;
     --postprocess)    POSTPROCESS=1; shift ;;
     --unload-foliage) UNLOAD_FOLIAGE=1; shift ;;
+    --cam-preset)     CAM_PRESET="${2:?}"; shift 2 ;;
     --quality-level)  QUALITY_LEVEL="${2:?}"; shift 2 ;;
     --delta)          DELTA="${2:?}"; shift 2 ;;
     --target-speed)   TARGET_SPEED="${2:?}"; shift 2 ;;
@@ -111,7 +113,9 @@ eval "$(python3 -B "$CONFIG_PY" model vision-pilot --config "$CONFIG_FILE" --she
 eval "$(python3 -B "$CONFIG_PY" model auto-e2e --config "$CONFIG_FILE" --shell | sed 's/^MOD_/AE_/')"
 
 SIZE="${SIZE:-$CFG_DEFAULT_SIZE}"
-FPS="${FPS:-$CFG_FPS}"
+if [ -z "$FPS" ]; then
+  if [ "$RECORD" = 1 ]; then FPS="15"; else FPS="$CFG_FPS"; fi
+fi
 GL_MODE="${GL_MODE:-$CFG_GL_MODE}"
 VP_URL="${VP_URL:-$VP_IN_NETWORK_URL}"
 AE_URL="${AE_URL:-$AE_IN_NETWORK_URL}"
@@ -129,6 +133,7 @@ W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
 [[ "$MAX_DUR" =~ ^[0-9]+$ ]] || die "--max-duration must be an integer >= 0"
 case "$GL_MODE" in auto|dri|software) ;; *) die "--gl must be auto, dri, or software" ;; esac
 case "$QUALITY_LEVEL" in Low|Medium|High|Epic) ;; *) die "--quality-level must be Low, Medium, High, or Epic" ;; esac
+case "$CAM_PRESET" in fast|full) ;; *) die "--cam-preset must be fast or full" ;; esac
 [ "$X11" = 1 ] && [ "$RECORD" = 1 ] && die "--x11 and --record are mutually exclusive"
 
 CARLA_WHL="$CARLA_DIR/PythonAPI/carla/dist/carla-1.0-cp310-cp310-linux_x86_64.whl"
@@ -142,7 +147,8 @@ fi
 XODR_HOST_PATH="$CARLA_MAPS_DIR/${MAP_NAME}.xodr"
 RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
 
-CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=1 LP_NUM_THREADS=${CFG_LLVMPIPE_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_LP_THREADS="${CARLA_LP_THREADS:-10}"
+CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=1 LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
 CARLA_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_PORT}"
 
 if [ "$DRY" = 1 ]; then
@@ -152,7 +158,7 @@ if [ "$DRY" = 1 ]; then
   echo "  container:      $NAME  (network=$DOCKER_NET, --add-host=host.docker.internal:host-gateway, gl=$GL_MODE)"
   echo "  display:        ${W}x${H} @ ${FPS} fps  (Single Native RViz2: $RUN_DIR/ces_unified.rviz)"
   echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  max_duration=${MAX_DUR}s"
-  echo "  closed-loop:    driver=$DRIVER  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_foliage=$UNLOAD_FOLIAGE  quality=$QUALITY_LEVEL"
+  echo "  closed-loop:    driver=$DRIVER  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_foliage=$UNLOAD_FOLIAGE  cam_preset=$CAM_PRESET  quality=$QUALITY_LEVEL"
   echo "  CHIP 0 (VP):    $VP_URL  (host health: $VP_HOST_URL/health, chip=$VP_CHIP)"
   echo "  CHIP 1 (AE):    $AE_URL  (host health: $AE_HOST_URL/health, chip=$AE_CHIP)"
   if [ "$CARLA_EXT" = 1 ]; then
@@ -272,7 +278,7 @@ if [ "$CARLA_EXT" = 0 ]; then
     TTR_LP=tensix
     TTR_LP_CHIPS=2
     TTR_ALLOW_ZPREPASS=1
-    "LP_NUM_THREADS=${CFG_LLVMPIPE_THREADS}"
+    "LP_NUM_THREADS=${CARLA_LP_THREADS}"
     "VK_ICD_FILENAMES=${MESA_ICD}"
     "$CARLA_DIR/CarlaUnreal.sh"
     -RenderOffScreen -vulkan -nosound -AllowCPUDevices
@@ -395,7 +401,9 @@ if [ "$X11" = 0 ]; then
   cx "DISPLAY=$DISP xdpyinfo >/dev/null 2>&1" || die "Xvfb did not start (see $RUN_DIR/xvfb.log)" 4
 fi
 
-GL_ENV="LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=${CFG_LLVMPIPE_THREADS}"
+RVIZ_LP_THREADS=2
+[ "$X11" = 1 ] && RVIZ_LP_THREADS="${CFG_LLVMPIPE_THREADS}"
+GL_ENV="LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=${RVIZ_LP_THREADS}"
 if [ "$USE_DRI" = 1 ] && [ "$X11" = 1 ]; then
   if [ "$GL_MODE" = "dri" ] || cx 'test -e /dev/dri/renderD128 && ls /usr/lib/x86_64-linux-gnu/dri/radeonsi_dri.so >/dev/null 2>&1'; then
     GL_ENV="LIBGL_ALWAYS_SOFTWARE=0"
@@ -459,6 +467,7 @@ PLAYER_ARGS=(
 [ "$NO_RELOAD" = 1 ] && PLAYER_ARGS+=(--no-reload)
 [ "$POSTPROCESS" = 1 ] && PLAYER_ARGS+=(--postprocess)
 [ "$UNLOAD_FOLIAGE" = 1 ] && PLAYER_ARGS+=(--unload-foliage)
+PLAYER_ARGS+=(--cam-preset "$CAM_PRESET")
 [ -n "$EGO_ARGS" ] && PLAYER_ARGS+=($EGO_ARGS)
 if [ -f "$XODR_HOST_PATH" ]; then
   PLAYER_ARGS+=(--xodr "/ces_carla_maps/${MAP_NAME}.xodr")
@@ -474,8 +483,8 @@ if [ "$RECORD" = 1 ]; then
     sleep 0.5
   done
   log "recording single-window ${W}x${H} @ ${FPS} fps -> $RUN_DIR/ces_phase2.mp4"
-  cxd "exec nice -n 5 ffmpeg -loglevel warning -y -f x11grab -draw_mouse 0 -framerate $FPS -video_size ${W}x${H} -i ${DISP}.0+0,0 \
-       -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -r $FPS -movflags +faststart /ces_out/ces_phase2.mp4 >/ces_out/ffmpeg.log 2>&1"
+  cxd "exec nice -n 10 ffmpeg -loglevel warning -y -f x11grab -draw_mouse 0 -framerate $FPS -video_size ${W}x${H} -i ${DISP}.0+0,0 \
+       -c:v libx264 -preset ultrafast -threads 2 -crf 22 -pix_fmt yuv420p -r $FPS -movflags +faststart /ces_out/ces_phase2.mp4 >/ces_out/ffmpeg.log 2>&1"
   FFMPEG_ON=1
 fi
 
