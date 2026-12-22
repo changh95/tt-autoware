@@ -222,6 +222,13 @@ class TestOpenDriveSyntheticPrimitives(unittest.TestCase):
         self.assertGreater(float(mc[0, r_ahead, c_oncoming]), 0.5)  # drivable
         self.assertLess(float(mc[8, r_ahead, c_oncoming]), 0.15)    # opposite direction (cos(pi)=-1 -> 0)!
 
+        # Verify upstream AutoE2E MapChannel semantics:
+        #   ch=3 (INTERSECTION) == 0 on non-junction straight road; ch=4 (CROSSWALK) == 0 (no shoulders/sidewalks!)
+        self.assertEqual(float(mc[3].max()), 0.0)
+        self.assertEqual(float(mc[4].max()), 0.0)
+        # Verify route_mask rear clip at x < -10.0 m (row > 299.5 + 10/0.4 = 324.5)
+        self.assertEqual(float(rm[0, 330:, :].max()), 0.0)
+
         # Verify CARLA LH pose wrapper matches FLU call
         route_carla = [(x, -y) for x, y in route]
         mc2, rm2 = rast.rasterize_from_carla_pose(10.0, 1.75, 0.0, route_carla_xy=route_carla)
@@ -407,13 +414,32 @@ class TestClosedLoopController(unittest.TestCase):
         c_r = ctl.compute_control(12.0, (0.0, 0.0, 0.0), now_s=10.1)
         self.assertGreater(c_r.steer, 0.05)
 
-        # Corridor safety clamp: straight trajectory, but ego drifted 3.0 m right of lane center (lane_cte_flu = +3.0)
+        # Corridor safety clamp (legacy scalar-CTE path): straight traj, ego drifted 3.0 m right -> steer LEFT
         ctl.reset()
         traj_straight = [[1.0 * k, 0.0] for k in range(1, 65)]
         ctl.update_ae_stats({"pose_xyy": [0.0, 0.0, 0.0], "ae_curv": 0.0, "traj_xy": traj_straight}, now_s=10.0)
         c_clamp = ctl.compute_control(10.0, (0.0, 0.0, 0.0), lane_cte_flu=3.0, now_s=10.1)
         self.assertLess(c_clamp.steer, -0.1)  # pulls LEFT back toward lane center!
         self.assertEqual(c_clamp.reason, "ae_corridor_clamp")
+
+        # Critically-damped lane-corridor guard + curve initiation + straight cruise floor + lead-vehicle AEB
+        ctl.reset()
+        ctl.update_ae_stats({"pose_xyy": [0.0, 0.0, 0.0], "ae_curv": 0.0, "traj_xy": traj_straight}, now_s=10.0)
+        c_straight = ctl.compute_control(
+            8.0, (0.0, 0.0, 0.0), lane_cte_flu=0.0, route_hdg_err_flu=0.0, route_curv_flu=0.0, now_s=10.1,
+        )
+        self.assertGreaterEqual(c_straight.target_speed_mps, 10.5)  # cruise floor prevents -0.2 m/s^2 decay on straight
+        c_curve = ctl.compute_control(
+            12.0, (0.0, 0.0, 0.0), lane_cte_flu=0.4, route_hdg_err_flu=0.05, route_curv_flu=0.015, now_s=10.15,
+        )
+        self.assertLess(c_curve.steer, -0.05)  # initiates left curve & centers lane smoothly!
+        self.assertLess(c_curve.target_speed_mps, 11.5)  # comfort curve speed limit caps speed on sharp bend
+        c_aeb = ctl.compute_control(
+            12.0, (0.0, 0.0, 0.0), lane_cte_flu=0.0, route_hdg_err_flu=0.0, route_curv_flu=0.0,
+            lead_dist_m=7.5, now_s=10.2,
+        )
+        self.assertEqual(c_aeb.throttle, 0.0)
+        self.assertGreaterEqual(c_aeb.brake, 0.75)
 
     def test_autopilot_recovery_and_history_helpers(self) -> None:
         ctl_ap = CLP.ClosedLoopController(driver="autopilot")
@@ -457,11 +483,13 @@ class TestClosedLoopController(unittest.TestCase):
         s70 = c70.compute_control(10.0, (0.0, 0.0, 0.0), now_s=5.05).steer
         self.assertAlmostEqual(s70 / s35, 0.5, places=2)
 
-        # Fast camera preset dimensions & KITScenes -1.30 deg rig calibration
+        # Fast camera preset dimensions (True KITScenes aspect ratios: 1.882 front, 1.542 surround) & rig calibration
         vp_f, ae_f = CLP.camera_specs_for_preset("fast")
         self.assertEqual((vp_f["width"], vp_f["height"]), (512, 256))
-        self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (384, 384))
-        self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (256, 256))
+        self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (512, 272))
+        self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (256, 166))
+        self.assertAlmostEqual(ae_f["front"]["width"] / ae_f["front"]["height"], 1.882, places=2)
+        self.assertAlmostEqual(ae_f["front_left"]["width"] / ae_f["front_left"]["height"], 1.542, places=2)
         cal_rig = CLP.build_carla_autoe2e_calibration(ae_f, rig_yaw_offset_rad=CLP.KITSCENES_RIG_YAW_OFFSET_RAD)
         T_fc = cal_rig["cameras"]["front"]["T_ref_from_camera"]
         self.assertAlmostEqual(T_fc[1][2], math.sin(-CLP.KITSCENES_RIG_YAW_OFFSET_RAD), places=4)

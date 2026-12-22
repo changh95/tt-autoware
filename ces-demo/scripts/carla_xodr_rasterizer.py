@@ -1074,11 +1074,21 @@ class OpenDriveRasterizer:
         *,
         ego_z: Optional[float] = None,
         max_dz_m: float = 4.0,
-        route_width_m: float = 4.2,
+        route_width_m: float = 3.5,
+        route_rear_clip_m: float = 10.0,
     ) -> Tuple[Any, Any]:
-        """Rasterize local OpenDRIVE road geometry & route into AutoE2E tensors:
+        """Rasterize local OpenDRIVE road geometry & route into AutoE2E tensors matching upstream
+        `AutowareFoundation/auto_e2e` `Model/navigation/geometry.py` (`MapChannel` / `RouteChannel`):
           - `map_context`: float32 `[14, 450, 300]`
+              ch 0: DRIVABLE_AREA (driving lane polygons)
+              ch 1: LANE_BOUNDARY (inner/outer driving lane boundaries & center dividers)
+              ch 2: LANE_CENTERLINE (driving lane centerlines ONLY)
+              ch 3: INTERSECTION (driving lane polygons with OpenDRIVE junction_id >= 0 ONLY)
+              ch 4: CROSSWALK (0 on OpenDRIVE highways without crosswalk markings)
+              ch 7/8/9: TRAFFIC_DIRECTION_SIN / COS / VALID
+              ch 10: KNOWN_MAP_AREA (1.0)
           - `route_mask`:  float32 `[2, 450, 300]`
+              rm 0: SELECTED_CORRIDOR (3.5 m wide route corridor, rear-clipped at x >= -10.0 m)
 
         All coordinates `(ego_x, ego_y, ego_yaw, route_world_xy)` are in right-handed world FLU / OpenDRIVE.
         When `ego_z` is provided, grade-separated overpasses/underpasses outside `ego_z +/- max_dz_m` are excluded.
@@ -1121,14 +1131,14 @@ class OpenDriveRasterizer:
 
         if cv2 is not None:
             return self._rasterize_cv2(
-                strip_ids, div_ids, ego_yaw, A_T, b_v, route_world_xy, route_width_m,
+                strip_ids, div_ids, ego_yaw, A_T, b_v, route_world_xy, route_width_m, route_rear_clip_m,
             )
 
         def _to_px(xy: Any) -> Any:
             return np.floor(xy @ A_T + b_v).astype(np.int32)
 
         return self._rasterize_numpy(
-            strip_ids, div_ids, ego_yaw, _to_px, route_world_xy, route_width_m,
+            strip_ids, div_ids, ego_yaw, _to_px, route_world_xy, route_width_m, route_rear_clip_m,
         )
 
     def _rasterize_cv2(
@@ -1140,6 +1150,7 @@ class OpenDriveRasterizer:
         b_v: Any,
         route_world_xy: Optional[Sequence[Sequence[float]]],
         route_width_m: float,
+        route_rear_clip_m: float = 10.0,
     ) -> Tuple[Any, Any]:
         u0 = self._u8_ch0; u0.fill(0)
         u1 = self._u8_ch1; u1.fill(0)
@@ -1151,10 +1162,9 @@ class OpenDriveRasterizer:
         ur = self._u8_rm0; ur.fill(0)
 
         drv_polys: List[Any] = []
+        junc_polys: List[Any] = []
         bound_lines: List[Any] = []
         ctr_lines: List[Any] = []
-        solid_lines: List[Any] = []
-        edge_lines: List[Any] = []
         buckets_v7: Dict[int, List[Any]] = {}
         buckets_v8: Dict[int, List[Any]] = {}
 
@@ -1162,7 +1172,7 @@ class OpenDriveRasterizer:
         strips = self.strips
         divs = self.dividers
         batch_arrays: List[Any] = []
-        strip_meta: List[Tuple[int, LaneStrip, int]] = []  # (offset, strip, kind: 0=drv,1=sh,2=sw)
+        strip_meta: List[Tuple[int, LaneStrip]] = []
         div_meta: List[Tuple[int, DividerStrip, int]] = []
         off = 0
         for idx in strip_ids:
@@ -1170,17 +1180,7 @@ class OpenDriveRasterizer:
             if st.is_driving:
                 arr = st.packed_xy
                 batch_arrays.append(arr)
-                strip_meta.append((off, st, 0))
-                off += len(arr)
-            elif st.lane_type in SHOULDER_LANE_TYPES:
-                arr = st.outer_xy
-                batch_arrays.append(arr)
-                strip_meta.append((off, st, 1))
-                off += len(arr)
-            elif st.lane_type in SIDEWALK_LANE_TYPES:
-                arr = st.inner_xy
-                batch_arrays.append(arr)
-                strip_meta.append((off, st, 2))
+                strip_meta.append((off, st))
                 off += len(arr)
         for idx in div_ids:
             dv = divs[idx]
@@ -1192,52 +1192,38 @@ class OpenDriveRasterizer:
         if batch_arrays:
             all_xy = np.concatenate(batch_arrays, axis=0)
             all_px = np.floor(all_xy @ A_T + b_v).astype(np.int32)
-            for s_off, st, kind in strip_meta:
-                if kind == 0:
-                    n = st.n_pts
-                    poly_px = all_px[s_off : s_off + 2 * n]
-                    in_px = all_px[s_off : s_off + n]
-                    out_px = all_px[s_off + n : s_off + 2 * n]
-                    ctr_px = all_px[s_off + 2 * n : s_off + 3 * n]
-                    drv_polys.append(poly_px)
-                    bound_lines.append(in_px)
-                    bound_lines.append(out_px)
-                    ctr_lines.append(ctr_px)
-                    if st.is_outermost_driving or st.outer_mark in SOLID_MARK_TYPES:
-                        solid_lines.append(out_px)
-                    if st.outer_mark in BROKEN_MARK_TYPES:
-                        ctr_lines.append(out_px)
-                    if st.outer_mark == "curb":
-                        edge_lines.append(out_px)
-                    if st.travel_dir != 0:
-                        dyaw = st.heading_rad - ego_yaw
-                        v7 = max(1, min(255, int(round(63.0 * 0.5 * (math.sin(dyaw) + 1.0))) * 4))
-                        v8 = max(1, min(255, int(round(63.0 * 0.5 * (math.cos(dyaw) + 1.0))) * 4))
-                        if v7 == 252:
-                            v7 = 255
-                        if v8 == 252:
-                            v8 = 255
-                    else:
-                        v7, v8 = 128, 128
-                    buckets_v7.setdefault(v7, []).append(poly_px)
-                    buckets_v8.setdefault(v8, []).append(poly_px)
-                elif kind == 1:
-                    out_px = all_px[s_off : s_off + st.n_pts]
-                    edge_lines.append(out_px)
-                    if st.outer_mark in SOLID_MARK_TYPES:
-                        solid_lines.append(out_px)
+            for s_off, st in strip_meta:
+                n = st.n_pts
+                poly_px = all_px[s_off : s_off + 2 * n]
+                in_px = all_px[s_off : s_off + n]
+                out_px = all_px[s_off + n : s_off + 2 * n]
+                ctr_px = all_px[s_off + 2 * n : s_off + 3 * n]
+                drv_polys.append(poly_px)
+                if st.junction_id >= 0:
+                    junc_polys.append(poly_px)
+                bound_lines.append(in_px)
+                bound_lines.append(out_px)
+                ctr_lines.append(ctr_px)
+                if st.travel_dir != 0:
+                    dyaw = st.heading_rad - ego_yaw
+                    v7 = max(1, min(255, int(round(63.0 * 0.5 * (math.sin(dyaw) + 1.0))) * 4))
+                    v8 = max(1, min(255, int(round(63.0 * 0.5 * (math.cos(dyaw) + 1.0))) * 4))
+                    if v7 == 252:
+                        v7 = 255
+                    if v8 == 252:
+                        v8 = 255
                 else:
-                    edge_lines.append(all_px[s_off : s_off + st.n_pts])
+                    v7, v8 = 128, 128
+                buckets_v7.setdefault(v7, []).append(poly_px)
+                buckets_v8.setdefault(v8, []).append(poly_px)
             for d_off, dv, d_len in div_meta:
                 lpx = all_px[d_off : d_off + d_len]
                 bound_lines.append(lpx)
-                if dv.mark_type in SOLID_MARK_TYPES or dv.color == "yellow":
-                    solid_lines.append(lpx)
-                elif dv.mark_type in BROKEN_MARK_TYPES:
-                    ctr_lines.append(lpx)
 
         if drv_polys:
             cv2.fillPoly(u0, drv_polys, 255)
+        if junc_polys:
+            cv2.fillPoly(u3, junc_polys, 255)
         for v7, polys in buckets_v7.items():
             cv2.fillPoly(u7, polys, v7)
         for v8, polys in buckets_v8.items():
@@ -1246,17 +1232,18 @@ class OpenDriveRasterizer:
             cv2.polylines(u1, bound_lines, False, 255, thickness=2, lineType=cv2.LINE_8)
         if ctr_lines:
             cv2.polylines(u2, ctr_lines, False, 255, thickness=2, lineType=cv2.LINE_8)
-        if solid_lines:
-            cv2.polylines(u3, solid_lines, False, 255, thickness=2, lineType=cv2.LINE_8)
-        if edge_lines:
-            cv2.polylines(u4, edge_lines, False, 255, thickness=2, lineType=cv2.LINE_8)
 
         if route_world_xy is not None and len(route_world_xy) >= 2:
             r_arr = np.asarray(route_world_xy, dtype=np.float32)
             if r_arr.ndim == 2 and r_arr.shape[1] >= 2:
                 r_px = np.floor(r_arr[:, :2] @ A_T + b_v).astype(np.int32)
-                thick = max(2, int(round(route_width_m / self.res_m)))
+                # 3.5 m / 0.4 m = 8.75 px -> cv2 thickness=8 draws 9 px matching KITScenes rm[0] exact width!
+                thick = max(2, int(round(route_width_m / self.res_m)) - 1)
                 cv2.polylines(ur, [r_px], False, 255, thickness=thick, lineType=cv2.LINE_8)
+                if route_rear_clip_m > 0.0:
+                    rear_row = int(round(self.ego_row + float(route_rear_clip_m) / self.res_m))
+                    if rear_row < self.height:
+                        ur[rear_row:, :] = 0
 
         mc = np.zeros((14, self.height, self.width), dtype=np.float32)
         rm = np.zeros((2, self.height, self.width), dtype=np.float32)
@@ -1281,6 +1268,7 @@ class OpenDriveRasterizer:
         to_px: Any,
         route_world_xy: Optional[Sequence[Sequence[float]]],
         route_width_m: float,
+        route_rear_clip_m: float = 10.0,
     ) -> Tuple[Any, Any]:
         """Pure-NumPy fallback when OpenCV (`cv2`) is unavailable."""
         H, W = self.height, self.width
@@ -1316,27 +1304,25 @@ class OpenDriveRasterizer:
                 for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
                     mid = np.rint((1.0 - frac) * in_px + frac * out_px).astype(np.int32)
                     _draw_poly_line(mc[0], mid, 1.0, rad=2)
+                    if st.junction_id >= 0:
+                        _draw_poly_line(mc[3], mid, 1.0, rad=2)
                     _draw_poly_line(mc[7], mid, v7, rad=2)
                     _draw_poly_line(mc[8], mid, v8, rad=2)
                 _draw_poly_line(mc[1], in_px, 1.0, rad=0)
                 _draw_poly_line(mc[1], out_px, 1.0, rad=0)
                 _draw_poly_line(mc[2], ctr_px, 1.0, rad=0)
-                if st.is_outermost_driving or st.outer_mark in SOLID_MARK_TYPES:
-                    _draw_poly_line(mc[3], out_px, 1.0, rad=0)
-            elif st.lane_type in SHOULDER_LANE_TYPES:
-                _draw_poly_line(mc[4], to_px(st.outer_xy), 1.0, rad=0)
-            elif st.lane_type in SIDEWALK_LANE_TYPES:
-                _draw_poly_line(mc[4], to_px(st.inner_xy), 1.0, rad=0)
         for idx in div_ids:
             dv = self.dividers[idx]
             lpx = to_px(dv.line_xy)
             _draw_poly_line(mc[1], lpx, 1.0, rad=0)
-            if dv.mark_type in SOLID_MARK_TYPES or dv.color == "yellow":
-                _draw_poly_line(mc[3], lpx, 1.0, rad=0)
         if route_world_xy is not None and len(route_world_xy) >= 2:
             r_px = to_px(np.asarray(route_world_xy, dtype=np.float32)[:, :2])
             rad = max(1, int(round(0.5 * route_width_m / self.res_m)))
             _draw_poly_line(rm[0], r_px, 1.0, rad=rad)
+            if route_rear_clip_m > 0.0:
+                rear_row = int(round(self.ego_row + float(route_rear_clip_m) / self.res_m))
+                if rear_row < H:
+                    rm[0, rear_row:, :] = 0.0
         mc[9] = mc[0]
         mc[10].fill(1.0)
         return mc, rm
@@ -1348,7 +1334,7 @@ class OpenDriveRasterizer:
         yaw_c_deg: float,
         route_carla_xy: Optional[Sequence[Sequence[float]]] = None,
         *,
-        route_width_m: float = 4.2,
+        route_width_m: float = 3.5,
     ) -> Tuple[Any, Any]:
         """Convenience wrapper accepting CARLA left-handed `(x_c, y_c, yaw_c_deg)` & CARLA `(x, y)` route."""
         x_flu, y_flu, _, yaw_flu, _, _ = carla_pose_to_flu(x_c, y_c, 0.0, yaw_c_deg)

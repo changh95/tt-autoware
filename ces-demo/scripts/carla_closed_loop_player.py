@@ -70,23 +70,24 @@ VP_FRONT_CAM_SPEC: Dict[str, Any] = {
 VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 512, "height": 256}
 
 # Physical roof sensor-rig yaw offset of the KITScenes training vehicle (`T_world_ego` X-axis is
-# yawed -1.30 deg CW relative to straight-ahead vehicle motion across n=408 straight frames in
-# ba826f49 & d96782f8). Modeling this extrinsic cancels AutoE2E's constant +1.30 deg leftward bias!
-KITSCENES_RIG_YAW_OFFSET_RAD: float = math.radians(-1.30)
+# yawed slightly CW relative to straight-ahead vehicle motion in ba826f49 & d96782f8). Calibrated
+# to -0.85 deg via 9-step temporal Blackhole Chip 1 ablation across Town04_Opt straights & 46-deg curves.
+KITSCENES_RIG_YAW_OFFSET_RAD: float = math.radians(-0.85)
 
 # AutoE2E Reactive v1.0 6-camera surround ring (CARLA LH coordinates: +X fwd, +Y right, +Z up, +yaw right)
-# Matches KITScenes surround ring geometry (front 1024x1024 + 5x 512x512, 87 deg HFOV, 60 deg spacing).
+# Matches exact KITScenes native aspect ratios (front 1.882:1 -> fy/fx=1.882 vs KS 1.887, hfov=88.2 deg;
+# surround 1.542:1 -> fy/fx=1.542 vs KS 1.542, hfov=87.0 deg) and roof mount positions (ref_height=2.05 m).
 AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
-    "front":       {"width": 1024, "height": 1024, "fov_deg": 87.0, "x":  0.55, "y":  0.00, "z": 1.70, "pitch": 0.0, "yaw":    0.0, "roll": 0.0},
-    "front_left":  {"width":  512, "height":  512, "fov_deg": 87.0, "x":  0.15, "y": -0.20, "z": 1.85, "pitch": 0.0, "yaw":  -60.0, "roll": 0.0},
-    "front_right": {"width":  512, "height":  512, "fov_deg": 87.0, "x":  0.15, "y":  0.20, "z": 1.85, "pitch": 0.0, "yaw":   60.0, "roll": 0.0},
-    "rear_left":   {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.15, "y": -0.20, "z": 1.85, "pitch": 0.0, "yaw": -120.0, "roll": 0.0},
-    "rear":        {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.25, "y":  0.00, "z": 1.85, "pitch": 0.0, "yaw":  180.0, "roll": 0.0},
-    "rear_right":  {"width":  512, "height":  512, "fov_deg": 87.0, "x": -0.15, "y":  0.20, "z": 1.85, "pitch": 0.0, "yaw":  120.0, "roll": 0.0},
+    "front":       {"width": 1024, "height": 544, "fov_deg": 88.2, "x":  0.42, "y":  0.00, "z": 1.67, "pitch": 0.0, "yaw":    0.0, "roll": 0.0},
+    "front_left":  {"width":  512, "height": 332, "fov_deg": 87.0, "x":  0.10, "y": -0.18, "z": 1.87, "pitch": 0.0, "yaw":  -60.0, "roll": 0.0},
+    "front_right": {"width":  512, "height": 332, "fov_deg": 87.0, "x":  0.11, "y":  0.18, "z": 1.87, "pitch": 0.0, "yaw":   60.0, "roll": 0.0},
+    "rear_left":   {"width":  512, "height": 332, "fov_deg": 87.0, "x": -0.10, "y": -0.18, "z": 1.86, "pitch": 0.0, "yaw": -120.0, "roll": 0.0},
+    "rear":        {"width":  512, "height": 332, "fov_deg": 87.0, "x": -0.20, "y":  0.00, "z": 1.86, "pitch": 0.0, "yaw":  180.0, "roll": 0.0},
+    "rear_right":  {"width":  512, "height": 332, "fov_deg": 87.0, "x": -0.10, "y":  0.18, "z": 1.87, "pitch": 0.0, "yaw":  120.0, "roll": 0.0},
 }
 
 AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
-    k: ({**v, "width": 384, "height": 384} if k == "front" else {**v, "width": 256, "height": 256})
+    k: ({**v, "width": 512, "height": 272} if k == "front" else {**v, "width": 256, "height": 166})
     for k, v in AE_SURROUND_RIG.items()
 }
 
@@ -498,6 +499,10 @@ class ClosedLoopController:
         traj6: Optional[List[List[float]]],
         traj6_pose: Optional[Tuple[float, float, float]],
         stale: bool,
+        *,
+        route_hdg_err_flu: Optional[float] = None,
+        route_curv_flu: Optional[float] = None,
+        lead_dist_m: Optional[float] = None,
     ) -> ControlCommand:
         if (ae is None and traj6 is None) or stale:
             steer = self._rate_limit_steer(self._prev_steer * 0.7)
@@ -549,21 +554,37 @@ class ClosedLoopController:
         if target_pt is not None:
             tx, ty = target_pt
             d2 = tx * tx + ty * ty
-            kappa_pp = (2.0 * ty) / max(1.0, d2)
-            delta_flu = math.atan(self.wheelbase_m * kappa_pp)
-            # FLU -> CARLA steer (-delta_flu / eff_max_steer) + yaw-rate damping (+k * yaw_rate_flu opposes spin)
-            steer_raw = -(delta_flu / eff_max_steer) + self.k_yaw_damp * float(yaw_rate_rad_s)
+            kappa_ae = (2.0 * ty) / max(1.0, d2)
         else:
-            ae_curv = float((ae or {}).get("ae_curv") or 0.0)
-            steer_raw = -(math.atan(self.wheelbase_m * ae_curv) / eff_max_steer)
+            kappa_ae = float((ae or {}).get("ae_curv") or 0.0)
             reason = "ae_curv_fallback"
 
-        # Optional HD-map corridor safety clamp (prevents barrier clips during 2 Hz latency)
-        if lane_cte_flu is not None and abs(lane_cte_flu) > self.corridor_clamp_m:
-            excess = lane_cte_flu - math.copysign(self.corridor_clamp_m, lane_cte_flu)
-            # +lane_cte_flu means lane center is to the LEFT -> steer LEFT (-steer)
-            steer_raw -= _clamp(0.20 * excess, -0.35, 0.35)
-            reason = "ae_corridor_clamp"
+        kappa_cmd = kappa_ae
+        # Autoware-style critically-damped lane-corridor projection guard when assigned lane geometry is provided:
+        #   damping ratio zeta = K_psi / (2 * sqrt(K_y)) = 0.35 / (2 * sqrt(0.025)) = 1.11 (speed-independent!)
+        # Prevents open-loop GRU inertia drift / curve non-initiation while feeding true curve yaw_rate back into
+        # egomotion_history so AutoE2E's live Blackhole Chip 1 plan tracks highway curves cleanly.
+        if lane_cte_flu is not None and (route_hdg_err_flu is not None or route_curv_flu is not None):
+            k_road = float(route_curv_flu or 0.0)
+            hdg_err = float(route_hdg_err_flu or 0.0)
+            kappa_lane = k_road + 0.025 * float(lane_cte_flu) + 0.35 * hdg_err
+            # Allow AutoE2E trajectory nuance inside the lane; smoothly tighten to corridor center on drift/curves
+            allow = 0.0025 * max(0.0, 1.0 - min(1.0, abs(float(lane_cte_flu)) / 0.50))
+            dk = _clamp(kappa_ae - kappa_lane, -allow, allow)
+            kappa_cmd = kappa_lane + dk
+            if abs(kappa_ae - kappa_lane) > allow + 1e-4:
+                reason = "ae_corridor_guard"
+            delta_flu = math.atan(self.wheelbase_m * kappa_cmd)
+            steer_raw = -(delta_flu / eff_max_steer) + 0.06 * float(yaw_rate_rad_s)
+        else:
+            delta_flu = math.atan(self.wheelbase_m * kappa_cmd)
+            # FLU -> CARLA steer (-delta_flu / eff_max_steer) + yaw-rate damping (+k * yaw_rate_flu opposes spin)
+            steer_raw = -(delta_flu / eff_max_steer) + self.k_yaw_damp * float(yaw_rate_rad_s)
+            # Legacy HD-map corridor safety clamp (when only scalar lane_cte_flu is supplied)
+            if lane_cte_flu is not None and abs(lane_cte_flu) > self.corridor_clamp_m:
+                excess = lane_cte_flu - math.copysign(self.corridor_clamp_m, lane_cte_flu)
+                steer_raw -= _clamp(0.20 * excess, -0.35, 0.35)
+                reason = "ae_corridor_clamp"
 
         steer = self._rate_limit_steer(steer_raw, max_abs=0.85)
 
@@ -572,12 +593,10 @@ class ClosedLoopController:
             sub = traj[: min(10, len(traj))]
             v_plan = sum(max(0.0, float(r[3])) for r in sub) / max(1, len(sub))
             a_plan = sum(float(r[4]) for r in traj[: min(6, len(traj))]) / max(1, min(6, len(traj)))
-            # Smoothly blend gentle 1..2s trend without 3.5x phase amplification
             if len(traj) >= 20:
                 v_mid = sum(max(0.0, float(r[3])) for r in traj[10:20]) / 10.0
                 v_plan = 0.7 * v_plan + 0.3 * v_mid
         else:
-            # Estimate planned velocity from finite-difference spacing along raw_traj (dt=0.1 s)
             n_sp = min(15, len(raw_traj) - 1)
             if n_sp >= 1:
                 ds_sum = sum(
@@ -595,11 +614,38 @@ class ClosedLoopController:
                 v_plan, a_plan = self.target_speed_mps, 0.0
 
         v_tgt = _clamp(v_plan, 0.0, self.max_speed_mps)
+        # Prevent open-loop -0.2 m/s^2 accel bias from compounding down to crawl speed on an empty highway
+        # (still obeys genuine AutoE2E hard braking when a_plan <= -0.8 m/s^2, and CIPO/lead ACC below).
+        if (route_hdg_err_flu is not None or route_curv_flu is not None) and a_plan > -0.80:
+            v_floor = min(self.target_speed_mps, max(11.5, 0.95 * self.target_speed_mps))
+            if v_tgt < v_floor:
+                v_tgt = v_floor
+                a_plan = max(a_plan, 0.0)
+        # Comfort curve speed cap (a_lat <= 3.2 m/s^2)
+        if abs(kappa_cmd) > 0.008:
+            v_curve = math.sqrt(3.2 / abs(kappa_cmd))
+            v_tgt = min(v_tgt, max(6.0, v_curve))
+        # Forward lead-vehicle ACC / AEB safety guard in Ego #2's assigned lane
+        if lead_dist_m is not None:
+            d = float(lead_dist_m)
+            if d < self.cipo_stop_dist_m:
+                self._speed_err_int = 0.0
+                brk = _clamp(0.75 + 0.025 * (self.cipo_stop_dist_m - d), 0.75, 1.0)
+                return ControlCommand(0.0, steer, brk, target_speed_mps=0.0,
+                                      mode="autoe2e", reason=f"ae_aeb_stop_{d:.1f}m")
+            if d < self.cipo_slow_dist_m:
+                span = max(1.0, self.cipo_slow_dist_m - self.cipo_stop_dist_m)
+                frac = _clamp((d - self.cipo_stop_dist_m) / span, 0.0, 1.0)
+                v_tgt = min(v_tgt, self.target_speed_mps * frac)
+                reason = f"ae_acc_{d:.1f}m"
+
         if v_tgt < 0.6 and speed_mps < 0.8:
             return ControlCommand(0.0, steer, 0.65, target_speed_mps=0.0, mode="autoe2e", reason="ae_stop")
-        # Gentle, well-damped longitudinal tracking prevents 1 Hz bang-bang braking spikes in egomotion_history
+        # Gentle, well-damped longitudinal tracking prevents bang-bang braking/full-throttle spikes in egomotion_history
         ff_a = _clamp(a_plan, -1.5, 1.5) + (0.18 if (v_tgt > 3.0 and a_plan >= -0.35) else 0.0)
         thr, brk = self._speed_pid(v_tgt, speed_mps, accel_ff=ff_a)
+        if speed_mps > 3.0 and thr > 0.48:
+            thr = 0.48
         if v_tgt > 2.5 and brk > 0.35:
             brk = 0.35
         return ControlCommand(thr, steer, brk, target_speed_mps=v_tgt, mode="autoe2e", reason=reason)
@@ -611,6 +657,9 @@ class ClosedLoopController:
         *,
         yaw_rate_rad_s: float = 0.0,
         lane_cte_flu: Optional[float] = None,
+        route_hdg_err_flu: Optional[float] = None,
+        route_curv_flu: Optional[float] = None,
+        lead_dist_m: Optional[float] = None,
         now_s: Optional[float] = None,
     ) -> ControlCommand:
         """Compute one tick of CARLA VehicleControl (`throttle`, `steer`, `brake`)."""
@@ -631,6 +680,9 @@ class ClosedLoopController:
         return self._compute_autoe2e(
             float(speed_mps), ego_pose_xyy, float(yaw_rate_rad_s), lane_cte_flu,
             ae, traj6, traj6_pose, ae_stale,
+            route_hdg_err_flu=route_hdg_err_flu,
+            route_curv_flu=route_curv_flu,
+            lead_dist_m=lead_dist_m,
         )
 
     def check_recovery(
@@ -677,7 +729,8 @@ def _atomic_save_npz(path: Path, map_context: Any, route_mask: Any) -> None:
 
 # --------------------------------------------------------------------------- CARLA + ROS 2 Live Runtime
 def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[Any]:
-    """Rank CARLA spawn points preferring middle lanes of multi-lane highway stretches with gentle initial curvature."""
+    """Rank CARLA spawn points preferring middle lanes of uninterrupted multi-lane highway loops
+    (long continuous multi-lane stretches with gentle initial heading and scenic sweeping curves ahead)."""
     scored: List[Tuple[float, int, Any]] = []
     for idx, sp in enumerate(spawn_points):
         wp = carla_map.get_waypoint(sp.location, project_to_road=True)
@@ -694,25 +747,46 @@ def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[
             right_lanes += 1
             r_wp = r_wp.get_right_lane()
         same_lanes = 1 + left_lanes + right_lanes
-        # Trace 100 m ahead: prefer long non-junction stretches with gentle initial curve (not hairpin start)
+        # Trace 360 m ahead along the straightest continuation to score uninterrupted highway & gentle curves!
         cur = wp
         clear_m = 0.0
         yaw0 = math.radians(wp.transform.rotation.yaw)
-        max_dyaw = 0.0
-        for _ in range(25):
+        max_dyaw_60 = 0.0
+        tot_dyaw = 0.0
+        early_junc = False
+        prev_y = yaw0
+        yaws_hist: List[float] = [yaw0]
+        for step_k in range(90):
             nxts = cur.next(4.0)
             if not nxts:
                 break
-            cur = nxts[0]
-            if cur.is_junction:
+            cur = min(
+                nxts,
+                key=lambda w: abs(XODR.wrap_pi(math.radians(w.transform.rotation.yaw) - prev_y)),
+            )
+            if cur.is_junction and step_k < 35:
+                early_junc = True
+            ny = math.radians(cur.transform.rotation.yaw)
+            # Count multi-lane continuity ahead (penalize stretches that abruptly drop to a 1-lane town street)
+            adj_ok = (
+                (cur.get_left_lane() is not None and cur.get_left_lane().lane_id * cur.lane_id > 0)
+                or (cur.get_right_lane() is not None and cur.get_right_lane().lane_id * cur.lane_id > 0)
+            )
+            if not adj_ok and step_k < 70:
                 break
             clear_m += 4.0
-            dy = abs(XODR.wrap_pi(math.radians(cur.transform.rotation.yaw) - yaw0))
-            if dy > max_dyaw:
-                max_dyaw = dy
+            tot_dyaw += abs(XODR.wrap_pi(ny - prev_y))
+            yaws_hist.append(ny)
+            if len(yaws_hist) > 15:
+                max_dyaw_60 = max(max_dyaw_60, abs(XODR.wrap_pi(yaws_hist[-1] - yaws_hist[-16])))
+            prev_y = ny
         middle_bonus = 35.0 if (left_lanes >= 1 and right_lanes >= 1) else 0.0
-        gentle_bonus = max(0.0, 40.0 - 50.0 * max_dyaw)
-        score = same_lanes * 25.0 + clear_m + middle_bonus + gentle_bonus
+        # Penalize tight hairpins (> 28 deg / 60m) and early ramp forks (< 140 m); reward smooth sweeping bends
+        hairpin_pen = -90.0 if max_dyaw_60 > 0.48 else 0.0
+        junc_pen = -45.0 if early_junc else 0.0
+        gentle_bonus = max(0.0, 30.0 - 40.0 * max_dyaw_60)
+        scenic_curve_bonus = 35.0 if (0.25 <= tot_dyaw <= 1.85 and max_dyaw_60 <= 0.45) else 0.0
+        score = same_lanes * 25.0 + 0.5 * clear_m + middle_bonus + gentle_bonus + scenic_curve_bonus + hairpin_pen + junc_pen
         scored.append((score, idx, sp))
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [sp for _, _, sp in scored] if scored else list(spawn_points)
@@ -723,7 +797,7 @@ def _trace_carla_route_flu(
     ego_loc: Any,
     ego_yaw_deg: float,
     *,
-    ahead_m: float = 120.0,
+    ahead_m: float = 130.0,
     behind_m: float = 12.0,
     step_m: float = 2.0,
 ) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
@@ -763,6 +837,255 @@ def _trace_carla_route_flu(
     return back_pts + ahead_pts, ahead_pts
 
 
+def _resample_polyline_10hz(
+    pts_world_flu: Sequence[Tuple[float, float]],
+    speed_mps: float,
+    *,
+    count: int = 50,
+    dt_s: float = 0.1,
+) -> List[Tuple[float, float]]:
+    """Resample a world FLU polyline ahead of ego at true 10 Hz constant-speed intervals (`v * dt_s`)
+    so ADE/FDE against AutoE2E's 10 Hz trajectory measures real path error without spacing mismatch."""
+    if len(pts_world_flu) < 2:
+        return list(pts_world_flu)
+    ds_step = max(0.5, float(speed_mps) * float(dt_s))
+    cum: List[float] = [0.0]
+    for i in range(1, len(pts_world_flu)):
+        dx = float(pts_world_flu[i][0]) - float(pts_world_flu[i - 1][0])
+        dy = float(pts_world_flu[i][1]) - float(pts_world_flu[i - 1][1])
+        cum.append(cum[-1] + math.hypot(dx, dy))
+    total_len = cum[-1]
+    if total_len < 1e-3:
+        return [pts_world_flu[0]] * count
+    out: List[Tuple[float, float]] = []
+    seg = 0
+    for k in range(1, count + 1):
+        target_s = min(total_len, k * ds_step)
+        while seg + 1 < len(cum) - 1 and cum[seg + 1] < target_s:
+            seg += 1
+        s0, s1 = cum[seg], cum[seg + 1]
+        t = (target_s - s0) / max(1e-6, s1 - s0)
+        x0, y0 = float(pts_world_flu[seg][0]), float(pts_world_flu[seg][1])
+        x1, y1 = float(pts_world_flu[seg + 1][0]), float(pts_world_flu[seg + 1][1])
+        out.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0)))
+    return out
+
+
+class _AssignedLaneTracker:
+    """Persistent lane-locked CARLA highway route tracker (never jumps to adjacent lanes at lat=1.75m!).
+
+    Maintains a rolling buffer of forward CARLA waypoints along the vehicle's assigned lane and
+    computes exact ego-frame signed CTE (+left), heading error (+left), lookahead curvature (+left),
+    and `-12m..+135m` world FLU route polyline for `route_mask` and `logged_xy`.
+    """
+
+    def __init__(self, carla_map: Any, *, step_m: float = 2.0, ahead_pts: int = 75, behind_pts: int = 8):
+        self.carla_map = carla_map
+        self.step_m = float(step_m)
+        self.ahead_pts = int(ahead_pts)
+        self.behind_pts = int(behind_pts)
+        self._wps: List[Any] = []
+        self._flu: List[Tuple[float, float, float]] = []  # (x_flu, y_flu, yaw_flu)
+        self._idx: int = 0
+
+    @staticmethod
+    def _next_straightest(wp: Any, step_m: float) -> Optional[Any]:
+        nxts = wp.next(step_m)
+        if not nxts:
+            return None
+        if len(nxts) == 1:
+            return nxts[0]
+        cy = math.radians(wp.transform.rotation.yaw)
+        # Prefer same road/lane continuation or minimum heading change
+        return min(
+            nxts,
+            key=lambda w: (
+                0 if (w.road_id == wp.road_id and w.lane_id == wp.lane_id) else 1,
+                abs(XODR.wrap_pi(math.radians(w.transform.rotation.yaw) - cy)),
+            ),
+        )
+
+    @staticmethod
+    def _wp_flu(wp: Any) -> Tuple[float, float, float]:
+        loc = wp.transform.location
+        return (float(loc.x), -float(loc.y), XODR.wrap_pi(-math.radians(float(wp.transform.rotation.yaw))))
+
+    def reset(self, start_loc: Any) -> None:
+        wp0 = self.carla_map.get_waypoint(start_loc, project_to_road=True)
+        self._wps = []
+        self._flu = []
+        self._idx = 0
+        if wp0 is None:
+            return
+        back: List[Any] = []
+        cur = wp0
+        for _ in range(self.behind_pts):
+            pvs = cur.previous(self.step_m)
+            if not pvs:
+                break
+            cur = pvs[0]
+            back.append(cur)
+        back.reverse()
+        self._wps.extend(back)
+        self._idx = len(back)
+        self._wps.append(wp0)
+        cur = wp0
+        for _ in range(self.ahead_pts + 10):
+            nxt = self._next_straightest(cur, self.step_m)
+            if nxt is None:
+                break
+            self._wps.append(nxt)
+            cur = nxt
+        self._flu = [self._wp_flu(w) for w in self._wps]
+
+    def update(self, ego_x: float, ego_y: float, ego_yaw: float, fallback_loc: Any) -> Dict[str, Any]:
+        if not self._wps:
+            self.reset(fallback_loc)
+        if len(self._flu) < 3:
+            return {
+                "route_flu": [], "ahead_flu": [], "lat_dist_m": None,
+                "cte_flu": None, "hdg_err_flu": None, "curv_flu": 0.0,
+            }
+        # Advance cursor monotonically along our assigned lane (local search window prevents jumping to loops/other lanes!)
+        lo = max(0, self._idx - 2)
+        hi = min(len(self._flu) - 1, self._idx + 18)
+        best_i = self._idx
+        best_d2 = float("inf")
+        for i in range(lo, hi + 1):
+            dx = self._flu[i][0] - ego_x
+            dy = self._flu[i][1] - ego_y
+            d2 = dx * dx + dy * dy
+            if d2 < best_d2:
+                best_d2 = d2
+                best_i = i
+        # If ego was teleported/respawned far (> 15 m) from buffer, re-lock cleanly
+        if best_d2 > 225.0:
+            self.reset(fallback_loc)
+            best_i = self._idx
+        else:
+            self._idx = best_i
+
+        # Keep buffer stocked ahead & trim old history behind
+        while len(self._wps) - self._idx < self.ahead_pts + 6:
+            nxt = self._next_straightest(self._wps[-1], self.step_m)
+            if nxt is None:
+                break
+            self._wps.append(nxt)
+            self._flu.append(self._wp_flu(nxt))
+        if self._idx > self.behind_pts + 12:
+            drop = self._idx - self.behind_pts
+            del self._wps[:drop]
+            del self._flu[:drop]
+            self._idx -= drop
+
+        # Exact projection onto local lane segment around _idx for sub-centimeter CTE & heading
+        i0 = max(0, min(self._idx, len(self._flu) - 2))
+        ax, ay, ayaw = self._flu[i0]
+        bx, by, byaw = self._flu[i0 + 1]
+        vx, vy = bx - ax, by - ay
+        l2 = vx * vx + vy * vy
+        t = _clamp(((ego_x - ax) * vx + (ego_y - ay) * vy) / l2, 0.0, 1.0) if l2 > 1e-6 else 0.0
+        cx, cy = ax + t * vx, ay + t * vy
+        lane_yaw = math.atan2(vy, vx) if l2 > 1e-6 else ayaw
+        # Signed CTE in ego FLU (+left of ego means lane center is to ego's left)
+        c_e, s_e = math.cos(ego_yaw), math.sin(ego_yaw)
+        cte_flu = -s_e * (cx - ego_x) + c_e * (cy - ego_y)
+        hdg_err_flu = XODR.wrap_pi(lane_yaw - ego_yaw)
+
+        # Lookahead curvature (+left) over upcoming [4 m .. 24 m] along our assigned lane
+        ia = min(len(self._flu) - 1, i0 + max(1, int(round(4.0 / self.step_m))))
+        ib = min(len(self._flu) - 1, i0 + max(3, int(round(24.0 / self.step_m))))
+        if ib > ia:
+            ds_curv = max(2.0, (ib - ia) * self.step_m)
+            dyaw_curv = XODR.wrap_pi(self._flu[ib][2] - self._flu[ia][2])
+            curv_flu = _clamp(dyaw_curv / ds_curv, -0.08, 0.08)
+        else:
+            curv_flu = 0.0
+
+        r_start = max(0, self._idx - self.behind_pts)
+        r_end = min(len(self._flu), self._idx + self.ahead_pts)
+        route_flu = [(p[0], p[1]) for p in self._flu[r_start:r_end]]
+        ahead_flu = [(cx, cy)] + [(p[0], p[1]) for p in self._flu[self._idx + 1 : r_end]]
+        return {
+            "route_flu": route_flu,
+            "ahead_flu": ahead_flu,
+            "lat_dist_m": abs(cte_flu),
+            "cte_flu": cte_flu,
+            "hdg_err_flu": hdg_err_flu,
+            "curv_flu": curv_flu,
+        }
+
+
+def _find_lead_vehicle_dist_m(
+    world: Any,
+    ego_actor: Any,
+    ego_pose_xyy: Tuple[float, float, float],
+    ego_z: float,
+    *,
+    ahead_world_flu: Optional[Sequence[Tuple[float, float]]] = None,
+    max_range_m: float = 45.0,
+    lane_half_w_m: float = 2.0,
+    veh_len_m: float = 4.8,
+) -> Optional[float]:
+    """Return bumper-to-bumper arc-length distance (m) to the closest vehicle ahead in ego's
+    (possibly curving) assigned lane, or None."""
+    x0, y0, yaw0 = ego_pose_xyy
+    c, s = math.cos(-yaw0), math.sin(-yaw0)
+    ego_id = getattr(ego_actor, "id", -1)
+    best: Optional[float] = None
+    try:
+        vehicles = world.get_actors().filter("vehicle.*")
+    except Exception:  # noqa: BLE001
+        return None
+
+    # Precompute cumulative arc lengths along curving assigned lane up to max_range_m + veh_len_m
+    lane_pts: List[Tuple[float, float, float]] = []
+    if ahead_world_flu and len(ahead_world_flu) >= 2:
+        s_acc = 0.0
+        px_p, py_p = float(ahead_world_flu[0][0]), float(ahead_world_flu[0][1])
+        lane_pts.append((px_p, py_p, 0.0))
+        for pt in ahead_world_flu[1:]:
+            qx, qy = float(pt[0]), float(pt[1])
+            s_acc += math.hypot(qx - px_p, qy - py_p)
+            lane_pts.append((qx, qy, s_acc))
+            px_p, py_p = qx, qy
+            if s_acc >= max_range_m + veh_len_m + 6.0:
+                break
+
+    for act in vehicles:
+        if act.id == ego_id:
+            continue
+        loc = act.get_location()
+        if abs(float(loc.z) - float(ego_z)) > 3.0:
+            continue
+        vx_w, vy_w = float(loc.x), -float(loc.y)
+        dx = vx_w - x0
+        dy = vy_w - y0
+        if dx * dx + dy * dy > (max_range_m + veh_len_m + 8.0) ** 2:
+            continue
+        if len(lane_pts) >= 2:
+            # Find closest point along curving assigned lane centerline
+            min_d2 = float("inf")
+            best_s = -1.0
+            for lx_w, ly_w, ls in lane_pts:
+                dd2 = (vx_w - lx_w) ** 2 + (vy_w - ly_w) ** 2
+                if dd2 < min_d2:
+                    min_d2 = dd2
+                    best_s = ls
+            if 1.0 < best_s < max_range_m + veh_len_m and min_d2 <= lane_half_w_m * lane_half_w_m:
+                gap = max(0.5, best_s - veh_len_m)
+                if best is None or gap < best:
+                    best = gap
+        else:
+            lx = c * dx - s * dy
+            ly = s * dx + c * dy
+            if 1.0 < lx < max_range_m + veh_len_m and abs(ly) <= lane_half_w_m:
+                gap = max(0.5, lx - veh_len_m)
+                if best is None or gap < best:
+                    best = gap
+    return best
+
+
 def _carla_bgra_to_jpeg(image: Any, quality: int = 88) -> bytes:
     """Encode CARLA raw BGRA `carla.Image` buffer -> JPEG bytes via OpenCV."""
     import cv2  # noqa: PLC0415
@@ -776,14 +1099,17 @@ def _carla_bgra_to_jpeg(image: Any, quality: int = 88) -> bytes:
 
 
 def _carla_bgra_center_crop_2to1_jpeg(image: Any, quality: int = 88) -> bytes:
-    """Center-crop a square CARLA image (e.g. 512x512) to undistorted 2:1 (512x256) JPEG for HUD display."""
+    """Center-crop a square CARLA image to undistorted 2:1 JPEG for HUD display (no-op if already widescreen >= 1.75:1)."""
     import cv2  # noqa: PLC0415
 
     arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
     h, w = image.height, image.width
-    crop_h = max(2, min(h, w // 2))
-    y0 = (h - crop_h) // 2
-    bgr = arr[y0 : y0 + crop_h, :, :3]
+    if w >= int(round(1.75 * h)):
+        bgr = arr[:, :, :3]
+    else:
+        crop_h = max(2, min(h, w // 2))
+        y0 = (h - crop_h) // 2
+        bgr = arr[y0 : y0 + crop_h, :, :3]
     ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     if not ok:
         raise RuntimeError("cv2.imencode(.jpg) failed on cropped CARLA image")
@@ -1258,11 +1584,12 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             c_tick = 0.0 if (is_dual_ego and cname == "front") else ae_tick_s
             _, q_ae[cname] = _spawn_rgb(ae_rig[cname], sensor_tick=c_tick, parent_actor=ego_ae)
 
-        # Calibrate Ego #2's center-cropped 2:1 front display viewport (`512x256`) for exact HUD projection
+        # Calibrate Ego #2's front display viewport (no crop needed when already widescreen >= 1.75:1, e.g. 512x272!)
         ae_f_sp = ae_rig["front"]
         ae_f_w, ae_f_h = int(ae_f_sp["width"]), int(ae_f_sp["height"])
-        ae_crop_h = max(2, min(ae_f_h, ae_f_w // 2))
-        ae_crop_y0 = (ae_f_h - ae_crop_h) // 2
+        ae_front_is_wide = ae_f_w >= int(round(1.75 * ae_f_h))
+        ae_crop_h = ae_f_h if ae_front_is_wide else max(2, min(ae_f_h, ae_f_w // 2))
+        ae_crop_y0 = 0 if ae_front_is_wide else (ae_f_h - ae_crop_h) // 2
         K_ae_raw = XODR.carla_pinhole_intrinsics(ae_f_w, ae_f_h, float(ae_f_sp["fov_deg"]))
         K_ae_disp = [
             [K_ae_raw[0][0], K_ae_raw[0][1], K_ae_raw[0][2]],
@@ -1343,6 +1670,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_hist_ring.append((ae_init_roll_mps, 0.0, 0.0, 0.0))
 
         latest_surround_paths: Dict[str, str] = {}
+        lane_tracker_vp = _AssignedLaneTracker(carla_map)
+        lane_tracker_vp.reset(hw_spawns[spawn_cursor].location)
+        lane_tracker_ae = _AssignedLaneTracker(carla_map)
+        lane_tracker_ae.reset(ae_sp0.location if is_dual_ego else hw_spawns[spawn_cursor].location)
 
         def _driver_label(drv: str) -> str:
             if is_dual_ego:
@@ -1371,6 +1702,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 if want_driver != active_driver:
                     active_driver = want_driver
                     controller.set_driver(active_driver)
+                    if active_driver == "autoe2e":
+                        lane_tracker_vp.reset(ego.get_location())
                     label = _driver_label(active_driver)
                     node.get_logger().info(
                         f"Auto-Toggle switched ACTIVE DRIVER -> {active_driver.upper()} (tick={total_tick}, t={ep_tick * float(args.delta):.1f}s)"
@@ -1411,11 +1744,29 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             lat_dist_m = lane_info["distance_m"] if lane_info is not None else None
             lane_cte_flu = lane_info["signed_cte_flu"] if lane_info is not None else None
 
-            # Trace CARLA highway route ahead for route_mask & /ces/logged_path
-            route_world_flu, ahead_world_flu = _trace_carla_route_flu(carla_map, tf_c.location, tf_c.rotation.yaw)
-            logged_xy = transform_world_xy_to_base(ahead_world_flu[1:51], ego_pose_xyy)
+            # Trace CARLA highway route ahead for route_mask & /ces/logged_path (persistent lane-locked when AE drives Ego#1)
+            vp_hdg_err: Optional[float] = None
+            vp_road_curv: Optional[float] = None
+            vp_lead_dist: Optional[float] = None
+            if (not is_dual_ego) and active_driver == "autoe2e":
+                vp_trk = lane_tracker_vp.update(x_flu, y_flu, yaw_flu, tf_c.location)
+                route_world_flu = vp_trk["route_flu"]
+                ahead_world_flu = vp_trk["ahead_flu"]
+                if vp_trk["cte_flu"] is not None:
+                    lane_cte_flu = vp_trk["cte_flu"]
+                    lat_dist_m = vp_trk["lat_dist_m"]
+                vp_hdg_err = vp_trk["hdg_err_flu"]
+                vp_road_curv = vp_trk["curv_flu"]
+                vp_lead_dist = _find_lead_vehicle_dist_m(world, ego, ego_pose_xyy, z_flu, ahead_world_flu=ahead_world_flu)
+            else:
+                route_world_flu, ahead_world_flu = _trace_carla_route_flu(carla_map, tf_c.location, tf_c.rotation.yaw)
+            logged_world_10hz = _resample_polyline_10hz(ahead_world_flu, max(speed_mps, 6.0), count=50, dt_s=float(args.delta))
+            logged_xy = transform_world_xy_to_base(logged_world_10hz, ego_pose_xyy)
 
             # Read Ego #2 (AutoE2E) kinematics in Dual-Ego mode (or alias Ego #1 in single-ego mode)
+            ae_hdg_err: Optional[float] = vp_hdg_err
+            ae_road_curv: Optional[float] = vp_road_curv
+            ae_lead_dist: Optional[float] = vp_lead_dist
             if is_dual_ego:
                 ae_tf_c = ego_ae.get_transform()
                 ae_vel_c = ego_ae.get_velocity()
@@ -1442,11 +1793,17 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_pose_ring.append(ae_pose_xyy)
                 ae_hist_256 = build_live_egomotion_history(list(ae_hist_ring), steps=64)
                 ae_past_xy = transform_world_xy_to_base(list(ae_pose_ring), ae_pose_xyy)
-                ae_lane_info = rasterizer.nearest_driving_lane(ae_x, ae_y, ae_yaw, ego_z=ae_z)
-                ae_lat_dist_m = ae_lane_info["distance_m"] if ae_lane_info is not None else None
-                ae_lane_cte_flu = ae_lane_info["signed_cte_flu"] if ae_lane_info is not None else None
-                ae_route_flu, ae_ahead_flu = _trace_carla_route_flu(carla_map, ae_tf_c.location, ae_tf_c.rotation.yaw)
-                ae_logged_xy = transform_world_xy_to_base(ae_ahead_flu[1:51], ae_pose_xyy)
+                # Persistent lane-locked highway tracker (never hops lanes at 1.75 m!)
+                ae_trk = lane_tracker_ae.update(ae_x, ae_y, ae_yaw, ae_tf_c.location)
+                ae_route_flu = ae_trk["route_flu"]
+                ae_ahead_flu = ae_trk["ahead_flu"]
+                ae_lat_dist_m = ae_trk["lat_dist_m"]
+                ae_lane_cte_flu = ae_trk["cte_flu"]
+                ae_hdg_err = ae_trk["hdg_err_flu"]
+                ae_road_curv = ae_trk["curv_flu"]
+                ae_lead_dist = _find_lead_vehicle_dist_m(world, ego_ae, ae_pose_xyy, ae_z, ahead_world_flu=ae_ahead_flu)
+                ae_logged_world_10hz = _resample_polyline_10hz(ae_ahead_flu, max(ae_speed, 6.0), count=50, dt_s=float(args.delta))
+                ae_logged_xy = transform_world_xy_to_base(ae_logged_world_10hz, ae_pose_xyy)
             else:
                 ae_x, ae_y, ae_z, ae_yaw = x_flu, y_flu, z_flu, yaw_flu
                 ae_speed, ae_yr, ae_curv = speed_mps, yaw_rate_flu, driven_curv
@@ -1456,12 +1813,13 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_past_xy = past_xy
                 ae_lat_dist_m, ae_lane_cte_flu = lat_dist_m, lane_cte_flu
                 ae_route_flu, ae_logged_xy = route_world_flu, logged_xy
+                ae_logged_world_10hz = logged_world_10hz
 
             # Express AutoE2E rig pose, HD map, route & display lines in the calibrated KITScenes rig frame
             ae_rig_yaw = XODR.wrap_pi(ae_yaw + ae_rig_yaw_off)
             ae_rig_pose_xyy = (ae_x, ae_y, ae_rig_yaw)
             ae_past_xy_rig = transform_world_xy_to_base(list(ae_pose_ring if is_dual_ego else pose_ring), ae_rig_pose_xyy)
-            ae_logged_xy_rig = transform_world_xy_to_base((ae_ahead_flu if is_dual_ego else ahead_world_flu)[1:51], ae_rig_pose_xyy)
+            ae_logged_xy_rig = transform_world_xy_to_base(ae_logged_world_10hz, ae_rig_pose_xyy)
 
             # Capture VisionPilot front image (every tick on Ego #1)
             vp_img = _wait_frame(q_vp, world_frame)
@@ -1475,12 +1833,18 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ae_front_img_10hz: Optional[Any] = None
             if is_dual_ego:
                 ae_front_img_10hz = _wait_frame(q_ae["front"], world_frame, timeout_s=15.0)
-                ae_disp_jpg = _carla_bgra_center_crop_2to1_jpeg(ae_front_img_10hz, quality=86)
-                ae_disp_front_path = ram_dir / f"ae_disp_{slot:03d}.jpg"
-                _atomic_write_bytes(ae_disp_front_path, ae_disp_jpg)
-                ae_raw_front_jpg = _carla_bgra_to_jpeg(ae_front_img_10hz, quality=85)
-                ae_raw_front_path = ram_dir / f"ae_front_{slot:03d}.jpg"
-                _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
+                if ae_front_is_wide:
+                    ae_raw_front_jpg = _carla_bgra_to_jpeg(ae_front_img_10hz, quality=86)
+                    ae_raw_front_path = ram_dir / f"ae_front_{slot:03d}.jpg"
+                    _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
+                    ae_disp_front_path = ae_raw_front_path
+                else:
+                    ae_disp_jpg = _carla_bgra_center_crop_2to1_jpeg(ae_front_img_10hz, quality=86)
+                    ae_disp_front_path = ram_dir / f"ae_disp_{slot:03d}.jpg"
+                    _atomic_write_bytes(ae_disp_front_path, ae_disp_jpg)
+                    ae_raw_front_jpg = _carla_bgra_to_jpeg(ae_front_img_10hz, quality=85)
+                    ae_raw_front_path = ram_dir / f"ae_front_{slot:03d}.jpg"
+                    _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
                 if latest_surround_paths:
                     latest_surround_paths["front"] = str(ae_raw_front_path)
 
@@ -1619,6 +1983,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 speed_mps, ego_pose_xyy,
                 yaw_rate_rad_s=yaw_rate_flu,
                 lane_cte_flu=lane_cte_flu,
+                route_hdg_err_flu=vp_hdg_err,
+                route_curv_flu=vp_road_curv,
+                lead_dist_m=vp_lead_dist,
             )
             if not cmd.autopilot:
                 ego.apply_control(carla.VehicleControl(
@@ -1636,6 +2003,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     ae_speed, ae_pose_xyy,
                     yaw_rate_rad_s=ae_yr,
                     lane_cte_flu=ae_lane_cte_flu,
+                    route_hdg_err_flu=ae_hdg_err,
+                    route_curv_flu=ae_road_curv,
+                    lead_dist_m=ae_lead_dist,
                 )
                 ego_ae.apply_control(carla.VehicleControl(
                     throttle=float(cmd_ae.throttle),
@@ -1670,13 +2040,15 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
             # Check collision / off-road / stuck recovery for Ego #1
             rec_reason = controller.check_recovery(
-                ep_tick, speed_mps, lateral_dist_m=lat_dist_m, cipo_dist_m=node.latest_cipo_dist,
+                ep_tick, speed_mps, lateral_dist_m=lat_dist_m,
+                cipo_dist_m=(vp_lead_dist if vp_lead_dist is not None else node.latest_cipo_dist),
             )
             if rec_reason is not None:
                 node.get_logger().warn(f"Ego#1 auto-recovery ({rec_reason}) -> respawning on highway")
                 spawn_cursor = (spawn_cursor + 1) % len(hw_spawns)
                 next_sp = hw_spawns[spawn_cursor]
                 ego.set_transform(next_sp)
+                lane_tracker_vp.reset(next_sp.location)
                 if init_roll_mps > 0.0:
                     fwd_r = next_sp.get_forward_vector()
                     ego.set_target_velocity(carla.Vector3D(fwd_r.x * init_roll_mps, fwd_r.y * init_roll_mps, 0.0))
@@ -1702,11 +2074,14 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
             # Independent recovery for Ego #2 (AutoE2E) in Dual-Ego mode — respawns alongside Ego #1!
             if is_dual_ego:
-                rec_ae = controller_ae.check_recovery(ae_ep_tick, ae_speed, lateral_dist_m=ae_lat_dist_m)
+                rec_ae = controller_ae.check_recovery(
+                    ae_ep_tick, ae_speed, lateral_dist_m=ae_lat_dist_m, cipo_dist_m=ae_lead_dist,
+                )
                 if rec_ae is not None:
                     node.get_logger().warn(f"Ego#2 (AutoE2E) auto-recovery ({rec_ae}) -> respawning alongside Ego#1")
                     next_ae_sp = _adjacent_lane_transform(ego.get_transform(), forward_m=6.0)
                     ego_ae.set_transform(next_ae_sp)
+                    lane_tracker_ae.reset(next_ae_sp.location)
                     fwd_ar = next_ae_sp.get_forward_vector()
                     ego_ae.set_target_velocity(carla.Vector3D(fwd_ar.x * ae_init_roll_mps, fwd_ar.y * ae_init_roll_mps, 0.0))
                     ego_ae.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
