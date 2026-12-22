@@ -13,7 +13,8 @@
 #   --booth                       Live exhibition booth mode (= --x11 --watchdog + idle/sleep inhibit)
 #   --x11                         Show live single-window Autoware RViz2 on QuietBox2 display ($DISPLAY, default :0)
 #   --record                      Record offscreen RViz via Xvfb + ffmpeg to <run_dir>/ces_phase2.mp4
-#   --driver MODE                 Closed-loop driver: visionpilot (default) | autoe2e | autopilot
+#   --driver MODE                 Closed-loop driver: auto-toggle (default, alternates VP <-> AE) | visionpilot | autoe2e | autopilot
+#   --toggle-sec SEC              Seconds per driver phase in auto-toggle mode (default: 30)
 #   --map NAME                    CARLA 1.0 map name (default: Town04_Opt)
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
 #   --traffic N                   Number of CARLA Traffic Manager NPC vehicles (default: 12)
@@ -63,7 +64,7 @@ TT_METAL_HOME="${TT_METAL_HOME:-/home/ttuser/experiments/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-/home/ttuser/experiments/tt-raster/build/core/libttraster.so}"
 
 X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
-DRIVER="visionpilot"; MAP_NAME="Town04_Opt"; TRAFFIC="12"; DELTA="0.1"; TARGET_SPEED="14.0"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
+DRIVER="auto-toggle"; TOGGLE_SEC="30"; MAP_NAME="Town04_Opt"; TRAFFIC="6"; DELTA="0.1"; TARGET_SPEED="14.0"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"
 
@@ -77,6 +78,7 @@ while [ $# -gt 0 ]; do
     --x11)            X11=1; shift ;;
     --record)         RECORD=1; shift ;;
     --driver)         DRIVER="${2:?}"; shift 2 ;;
+    --toggle-sec)     TOGGLE_SEC="${2:?}"; shift 2 ;;
     --map)            MAP_NAME="${2:?}"; shift 2 ;;
     --no-reload)      NO_RELOAD=1; shift ;;
     --traffic)        TRAFFIC="${2:?}"; shift 2 ;;
@@ -121,7 +123,8 @@ VP_URL="${VP_URL:-$VP_IN_NETWORK_URL}"
 AE_URL="${AE_URL:-$AE_IN_NETWORK_URL}"
 DOCKER_NET="${CFG_NETWORK}"
 
-case "$DRIVER" in visionpilot|autoe2e|autopilot) ;; *) die "--driver must be visionpilot, autoe2e, or autopilot (got '$DRIVER')" ;; esac
+case "$DRIVER" in auto-toggle|visionpilot|autoe2e|autopilot) ;; *) die "--driver must be auto-toggle, visionpilot, autoe2e, or autopilot (got '$DRIVER')" ;; esac
+[[ "$TOGGLE_SEC" =~ ^[0-9]*\.?[0-9]+$ ]] || die "--toggle-sec must be a positive number"
 [[ "$NAME" =~ ^ttaw-[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "--name must start with ttaw-"
 [[ "$SIZE" =~ ^([0-9]+)x([0-9]+)$ ]] || die "--size must be WxH (got '$SIZE')"
 W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
@@ -158,7 +161,7 @@ if [ "$DRY" = 1 ]; then
   echo "  container:      $NAME  (network=$DOCKER_NET, --add-host=host.docker.internal:host-gateway, gl=$GL_MODE)"
   echo "  display:        ${W}x${H} @ ${FPS} fps  (Single Native RViz2: $RUN_DIR/ces_unified.rviz)"
   echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  max_duration=${MAX_DUR}s"
-  echo "  closed-loop:    driver=$DRIVER  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_foliage=$UNLOAD_FOLIAGE  cam_preset=$CAM_PRESET  quality=$QUALITY_LEVEL"
+  echo "  closed-loop:    driver=$DRIVER  toggle_sec=${TOGGLE_SEC}s  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_foliage=$UNLOAD_FOLIAGE  cam_preset=$CAM_PRESET  quality=$QUALITY_LEVEL"
   echo "  CHIP 0 (VP):    $VP_URL  (host health: $VP_HOST_URL/health, chip=$VP_CHIP)"
   echo "  CHIP 1 (AE):    $AE_URL  (host health: $AE_HOST_URL/health, chip=$AE_CHIP)"
   if [ "$CARLA_EXT" = 1 ]; then
@@ -460,6 +463,7 @@ PLAYER_ARGS=(
   --map "$MAP_NAME"
   --delta "$DELTA"
   --driver "$DRIVER"
+  --toggle-sec "$TOGGLE_SEC"
   --target-speed "$TARGET_SPEED"
   --traffic "$TRAFFIC"
   --log-dir /ces_out

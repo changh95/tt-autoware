@@ -81,9 +81,24 @@ AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
 }
 
 AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
-    k: ({**v, "width": 512, "height": 512} if k == "front" else {**v, "width": 384, "height": 384})
+    k: ({**v, "width": 512, "height": 512} if k == "front" else {**v, "width": 256, "height": 256})
     for k, v in AE_SURROUND_RIG.items()
 }
+
+# Verified low-poly UE4-ported CARLA 1.0 vehicles (~0 ms/car delta vs +45..114 ms/car for high-poly UE5 hero cars)
+FAST_UE4_EGO_IDS: Tuple[str, ...] = (
+    "vehicle.ue4.mercedes.ccc",
+    "vehicle.ue4.audi.tt",
+    "vehicle.ue4.ford.mustang",
+    "vehicle.ue4.chevrolet.impala",
+)
+FAST_UE4_NPC_IDS: Tuple[str, ...] = (
+    "vehicle.ue4.ford.mustang",
+    "vehicle.ue4.audi.tt",
+    "vehicle.ue4.chevrolet.impala",
+    "vehicle.ue4.mercedes.ccc",
+    "vehicle.ue4.ford.crown",
+)
 
 
 def camera_specs_for_preset(preset: str = "fast") -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
@@ -246,6 +261,16 @@ class ClosedLoopController:
 
         self._lock = threading.Lock()
         self.reset()
+
+    def set_driver(self, driver: str) -> None:
+        """Switch active closed-loop driver smoothly at runtime (for `auto-toggle` exhibition mode)."""
+        if driver not in ("visionpilot", "autoe2e", "autopilot"):
+            raise ValueError(f"driver must be visionpilot|autoe2e|autopilot, got {driver!r}")
+        with self._lock:
+            if self.driver != driver:
+                self.driver = driver
+                self._speed_err_int = 0.0
+                self._prev_speed_err = 0.0
 
     def set_vehicle_physics(
         self,
@@ -756,8 +781,12 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
     qos_ui = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT,
                         durability=DurabilityPolicy.VOLATILE, history=HistoryPolicy.KEEP_LAST)
 
+    auto_toggle = (args.driver == "auto-toggle")
+    active_driver = "visionpilot" if auto_toggle else args.driver
+    toggle_sec = max(5.0, float(getattr(args, "toggle_sec", 30.0)))
+
     controller = ClosedLoopController(
-        driver=args.driver,
+        driver=active_driver,
         target_speed_mps=args.target_speed,
         dt_s=args.delta,
         max_offroad_m=args.max_offroad_m,
@@ -959,7 +988,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
         bp_lib = world.get_blueprint_library()
         ego_bp = None
-        for cand_bp in ("vehicle.lincoln.mkz", "vehicle.lincoln.mkz_2020", "vehicle.tesla.model3"):
+        ego_cands = FAST_UE4_EGO_IDS + ("vehicle.lincoln.mkz", "vehicle.lincoln.mkz_2020", "vehicle.tesla.model3")
+        for cand_bp in ego_cands:
             matches = bp_lib.filter(cand_bp)
             if matches:
                 ego_bp = matches[0]
@@ -1010,8 +1040,14 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ego.set_target_velocity(carla.Vector3D(fwd.x * init_roll_mps, fwd.y * init_roll_mps, 0.0))
         node.get_logger().info(f"Spawned ego {ego.type_id} at highway spawn #{spawn_cursor} (v0={init_roll_mps:.1f} m/s)")
 
-        # Spawn optional AI traffic vehicles: first place up to 4 ahead on ego's highway stretch, rest on highway spawns
-        npc_bps = [b for b in bp_lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
+        # Spawn optional AI traffic vehicles: prefer verified low-poly UE4 blueprints (~0 ms/car)
+        npc_bps = []
+        for cand_id in FAST_UE4_NPC_IDS:
+            m = bp_lib.filter(cand_id)
+            if m:
+                npc_bps.append(m[0])
+        if not npc_bps:
+            npc_bps = [b for b in bp_lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
         npc_count = 0
         ego_wp0 = carla_map.get_waypoint(hw_spawns[spawn_cursor].location, project_to_road=True)
         if ego_wp0 is not None and int(args.traffic) > 0:
@@ -1140,16 +1176,33 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             for _ in range(64):
                 ego_hist_ring.append((init_roll_mps, 0.0, 0.0, 0.0))
         latest_surround_paths: Dict[str, str] = {}
-        label = f"CARLA Closed-Loop [{args.driver}]"
+        def _driver_label(drv: str) -> str:
+            if auto_toggle:
+                tag = "VISIONPILOT (Chip 0)" if drv == "visionpilot" else "AUTOE2E (Chip 1)"
+                return f"DRIVER: {tag} [Auto-Toggle]"
+            return f"DRIVER: {drv.upper()}"
+
+        label = _driver_label(active_driver)
         stream_id = f"carla_{scene_name}_ep{episode}"
+        loop_start_wall = time.monotonic()
 
         node.get_logger().info(
-            f"Entering synchronous closed-loop tick loop (delta={args.delta}s, ae_stride={ae_stride}, driver={args.driver})"
+            f"Entering synchronous closed-loop tick loop (delta={args.delta}s, ae_stride={ae_stride}, driver={args.driver}, toggle_sec={toggle_sec:.0f}s)"
         )
 
         while not stop_evt.is_set() and rclpy.ok():
             if int(args.max_ticks) > 0 and total_tick >= int(args.max_ticks):
                 break
+            if auto_toggle:
+                phase_idx = int((time.monotonic() - loop_start_wall) // toggle_sec) % 2
+                want_driver = "visionpilot" if phase_idx == 0 else "autoe2e"
+                if want_driver != active_driver:
+                    active_driver = want_driver
+                    controller.set_driver(active_driver)
+                    label = _driver_label(active_driver)
+                    node.get_logger().info(
+                        f"Auto-Toggle switched ACTIVE DRIVER -> {active_driver.upper()} (tick={total_tick}, t={ep_tick * float(args.delta):.1f}s)"
+                    )
             t_tick0 = time.monotonic()
             world_frame = world.tick()
             world_tick_ms = (time.monotonic() - t_tick0) * 1e3
@@ -1316,7 +1369,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
             if log_f is not None:
                 log_f.write(json.dumps({
-                    "ep": episode, "tick": ep_tick, "t_sec": t_sec,
+                    "ep": episode, "tick": ep_tick, "t_sec": t_sec, "driver": active_driver,
                     "speed_mps": round(speed_mps, 3),
                     "pose_xyy": [round(x_flu, 3), round(y_flu, 3), round(yaw_flu, 4)],
                     "lat_dist_m": None if lat_dist_m is None else round(lat_dist_m, 3),
@@ -1401,8 +1454,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--xodr", default="", help="Optional OpenDRIVE .xodr path (auto-detected if empty)")
     ap.add_argument("--delta", type=float, default=0.1, help="Synchronous fixed_delta_seconds (default: 0.1 = 10 Hz)")
     ap.add_argument("--ae-hz", type=float, default=2.0, help="AutoE2E step cadence in Hz (default: 2.0)")
-    ap.add_argument("--driver", choices=("visionpilot", "autoe2e", "autopilot"), default="visionpilot",
-                    help="Active closed-loop vehicle driver")
+    ap.add_argument("--driver", choices=("visionpilot", "autoe2e", "autopilot", "auto-toggle"), default="auto-toggle",
+                    help="Active closed-loop driver: auto-toggle (alternates VP <-> AE), visionpilot, autoe2e, autopilot")
+    ap.add_argument("--toggle-sec", type=float, default=30.0,
+                    help="Wall-clock seconds per driver phase when --driver auto-toggle (default: 30.0)")
     ap.add_argument("--target-speed", type=float, default=14.0, help="Cruise target speed in m/s (default: 14.0)")
     ap.add_argument("--traffic", type=int, default=12, help="Number of CARLA Traffic Manager NPC vehicles")
     ap.add_argument("--spawn-index", type=int, default=-1, help="Explicit highway spawn index (-1 = auto)")

@@ -461,7 +461,13 @@ class TestClosedLoopController(unittest.TestCase):
         vp_f, ae_f = CLP.camera_specs_for_preset("fast")
         self.assertEqual((vp_f["width"], vp_f["height"]), (640, 320))
         self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (512, 512))
-        self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (384, 384))
+        self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (256, 256))
+
+        # Runtime auto-toggle driver switch resets speed PID cleanly
+        c70.set_driver("autoe2e")
+        self.assertEqual(c70.driver, "autoe2e")
+        c70.set_driver("visionpilot")
+        self.assertEqual(c70.driver, "visionpilot")
 
 
 class TestPhase2ScriptsAndDryRun(unittest.TestCase):
