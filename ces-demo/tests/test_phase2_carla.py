@@ -457,11 +457,14 @@ class TestClosedLoopController(unittest.TestCase):
         s70 = c70.compute_control(10.0, (0.0, 0.0, 0.0), now_s=5.05).steer
         self.assertAlmostEqual(s70 / s35, 0.5, places=2)
 
-        # Fast camera preset dimensions & exact K scaling
+        # Fast camera preset dimensions & KITScenes -1.30 deg rig calibration
         vp_f, ae_f = CLP.camera_specs_for_preset("fast")
-        self.assertEqual((vp_f["width"], vp_f["height"]), (640, 320))
-        self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (512, 512))
+        self.assertEqual((vp_f["width"], vp_f["height"]), (512, 256))
+        self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (384, 384))
         self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (256, 256))
+        cal_rig = CLP.build_carla_autoe2e_calibration(ae_f, rig_yaw_offset_rad=CLP.KITSCENES_RIG_YAW_OFFSET_RAD)
+        T_fc = cal_rig["cameras"]["front"]["T_ref_from_camera"]
+        self.assertAlmostEqual(T_fc[1][2], math.sin(-CLP.KITSCENES_RIG_YAW_OFFSET_RAD), places=4)
 
         # Runtime auto-toggle driver switch resets speed PID cleanly
         c70.set_driver("autoe2e")

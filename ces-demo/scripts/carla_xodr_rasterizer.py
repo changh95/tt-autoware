@@ -346,6 +346,8 @@ class LaneStrip:
     bbox: Tuple[float, float, float, float]  # (xmin, ymin, xmax, ymax)
     packed_xy: Any = None  # np.ndarray float32 (3*N, 2): [inner, outer[::-1], centerline] for 1-shot transform
     n_pts: int = 0
+    z_min: float = 0.0
+    z_max: float = 0.0
 
 
 @dataclass
@@ -356,6 +358,8 @@ class DividerStrip:
     color: str
     line_xy: Any  # np.ndarray float32 (N, 2)
     bbox: Tuple[float, float, float, float]
+    z_min: float = 0.0
+    z_max: float = 0.0
 
 
 def _chunk_ranges(n_pts: int, max_pts: int = 14) -> List[Tuple[int, int]]:
@@ -568,6 +572,24 @@ class OpenDriveRasterizer:
                 continue
             geoms.sort(key=lambda g: g.s)
 
+            # 1b) Parse optional <elevationProfile> so elevated overpasses can be filtered by ego_z
+            elev_segs: List[_Poly3Seg] = []
+            ep_el = road_el.find("elevationProfile")
+            if ep_el is not None:
+                elev_segs = sorted(
+                    (
+                        _Poly3Seg(
+                            float(ev.attrib.get("s", "0.0")),
+                            float(ev.attrib.get("a", "0.0")),
+                            float(ev.attrib.get("b", "0.0")),
+                            float(ev.attrib.get("c", "0.0")),
+                            float(ev.attrib.get("d", "0.0")),
+                        )
+                        for ev in ep_el.findall("elevation")
+                    ),
+                    key=lambda x: x.s,
+                )
+
             # 2) Parse <lanes>: <laneOffset> + <laneSection>
             lanes_el = road_el.find("lanes")
             if lanes_el is None:
@@ -626,6 +648,7 @@ class OpenDriveRasterizer:
                 # Evaluate reference line + laneOffset at each sample s
                 ref_x: List[float] = []
                 ref_y: List[float] = []
+                ref_z: List[float] = []
                 ref_hdg: List[float] = []
                 norm_x: List[float] = []
                 norm_y: List[float] = []
@@ -634,6 +657,7 @@ class OpenDriveRasterizer:
                     rx, ry, hdg = _eval_plan_view(geoms, sv)
                     ref_x.append(rx)
                     ref_y.append(ry)
+                    ref_z.append(_eval_poly3_list(elev_segs, sv) if elev_segs else 0.0)
                     ref_hdg.append(hdg)
                     norm_x.append(-math.sin(hdg))
                     norm_y.append(math.cos(hdg))
@@ -669,11 +693,15 @@ class OpenDriveRasterizer:
                             if mtype == "none":
                                 continue
                             seg = c_pts[a:b + 1]
+                            z_seg = ref_z[a:b + 1]
                             bbox = (
                                 float(seg[:, 0].min()), float(seg[:, 1].min()),
                                 float(seg[:, 0].max()), float(seg[:, 1].max()),
                             )
-                            dividers.append(DividerStrip(road_id, mtype, mcol, seg, bbox))
+                            dividers.append(DividerStrip(
+                                road_id, mtype, mcol, seg, bbox,
+                                z_min=float(min(z_seg)), z_max=float(max(z_seg)),
+                            ))
 
                 # Helper to process left (sign=+1) and right (sign=-1) lane stacks
                 for side_name, sign in (("left", 1.0), ("right", -1.0)):
@@ -811,6 +839,7 @@ class OpenDriveRasterizer:
                                 float(poly_c[:, 0].min()), float(poly_c[:, 1].min()),
                                 float(poly_c[:, 0].max()), float(poly_c[:, 1].max()),
                             )
+                            z_seg = ref_z[a:b + 1]
                             strips.append(LaneStrip(
                                 road_id=road_id,
                                 junction_id=junction_id,
@@ -827,6 +856,8 @@ class OpenDriveRasterizer:
                                 inner_xy=in_c,
                                 outer_xy=out_c,
                                 bbox=bbox,
+                                z_min=float(min(z_seg)),
+                                z_max=float(max(z_seg)),
                             ))
 
                         t_inner = t_outer
@@ -976,6 +1007,8 @@ class OpenDriveRasterizer:
         ego_y: float,
         ego_yaw: Optional[float] = None,
         *,
+        ego_z: Optional[float] = None,
+        max_dz_m: float = 4.0,
         search_radius_m: float = 20.0,
     ) -> Optional[Dict[str, Any]]:
         """Find nearest driving lane centerline to `(ego_x, ego_y)` (world FLU).
@@ -993,6 +1026,8 @@ class OpenDriveRasterizer:
         for idx in strip_ids:
             st = self.strips[idx]
             if not st.is_driving:
+                continue
+            if ego_z is not None and (st.z_max < ego_z - max_dz_m or st.z_min > ego_z + max_dz_m):
                 continue
             pts = st.centerline_xy
             # Closest point on polyline segments
@@ -1037,6 +1072,8 @@ class OpenDriveRasterizer:
         ego_yaw: float,
         route_world_xy: Optional[Sequence[Sequence[float]]] = None,
         *,
+        ego_z: Optional[float] = None,
+        max_dz_m: float = 4.0,
         route_width_m: float = 4.2,
     ) -> Tuple[Any, Any]:
         """Rasterize local OpenDRIVE road geometry & route into AutoE2E tensors:
@@ -1044,6 +1081,7 @@ class OpenDriveRasterizer:
           - `route_mask`:  float32 `[2, 450, 300]`
 
         All coordinates `(ego_x, ego_y, ego_yaw, route_world_xy)` are in right-handed world FLU / OpenDRIVE.
+        When `ego_z` is provided, grade-separated overpasses/underpasses outside `ego_z +/- max_dz_m` are excluded.
         """
         c = math.cos(ego_yaw)
         s = math.sin(ego_yaw)
@@ -1064,6 +1102,11 @@ class OpenDriveRasterizer:
                 wy_max = wy
 
         strip_ids, div_ids = self._query_bbox(wx_min, wy_min, wx_max, wy_max)
+        if ego_z is not None:
+            ez = float(ego_z)
+            dz = float(max_dz_m)
+            strip_ids = [i for i in strip_ids if not (self.strips[i].z_max < ez - dz or self.strips[i].z_min > ez + dz)]
+            div_ids = [i for i in div_ids if not (self.dividers[i].z_max < ez - dz or self.dividers[i].z_min > ez + dz)]
 
         # Affine transform matrix: world FLU (wx, wy) -> raster pixel (col, row)
         #   col = ( s/res)*wx + (-c/res)*wy + b0

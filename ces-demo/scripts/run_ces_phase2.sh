@@ -116,7 +116,7 @@ eval "$(python3 -B "$CONFIG_PY" model auto-e2e --config "$CONFIG_FILE" --shell |
 
 SIZE="${SIZE:-$CFG_DEFAULT_SIZE}"
 if [ -z "$FPS" ]; then
-  if [ "$RECORD" = 1 ]; then FPS="15"; else FPS="$CFG_FPS"; fi
+  if [ "$RECORD" = 1 ]; then FPS="12"; else FPS="$CFG_FPS"; fi
 fi
 GL_MODE="${GL_MODE:-$CFG_GL_MODE}"
 VP_URL="${VP_URL:-$VP_IN_NETWORK_URL}"
@@ -404,7 +404,7 @@ if [ "$X11" = 0 ]; then
   cx "DISPLAY=$DISP xdpyinfo >/dev/null 2>&1" || die "Xvfb did not start (see $RUN_DIR/xvfb.log)" 4
 fi
 
-RVIZ_LP_THREADS=2
+RVIZ_LP_THREADS=1
 [ "$X11" = 1 ] && RVIZ_LP_THREADS="${CFG_LLVMPIPE_THREADS}"
 GL_ENV="LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=${RVIZ_LP_THREADS}"
 if [ "$USE_DRI" = 1 ] && [ "$X11" = 1 ]; then
@@ -487,8 +487,8 @@ if [ "$RECORD" = 1 ]; then
     sleep 0.5
   done
   log "recording single-window ${W}x${H} @ ${FPS} fps -> $RUN_DIR/ces_phase2.mp4"
-  cxd "exec nice -n 10 ffmpeg -loglevel warning -y -f x11grab -draw_mouse 0 -framerate $FPS -video_size ${W}x${H} -i ${DISP}.0+0,0 \
-       -c:v libx264 -preset ultrafast -threads 2 -crf 22 -pix_fmt yuv420p -r $FPS -movflags +faststart /ces_out/ces_phase2.mp4 >/ces_out/ffmpeg.log 2>&1"
+  cxd "exec nice -n 12 ffmpeg -loglevel warning -y -f x11grab -draw_mouse 0 -framerate $FPS -video_size ${W}x${H} -i ${DISP}.0+0,0 \
+       -c:v libx264 -preset ultrafast -threads 1 -crf 22 -pix_fmt yuv420p -r $FPS -movflags +faststart /ces_out/ces_phase2.mp4 >/ces_out/ffmpeg.log 2>&1"
   FFMPEG_ON=1
 fi
 

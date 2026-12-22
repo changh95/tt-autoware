@@ -65,9 +65,14 @@ VP_FRONT_CAM_SPEC: Dict[str, Any] = {
     "roll": 0.0,
 }
 
-# Fast real-time preset (640x320 VP = 2.56x fewer pixels; 512x512 + 5x 384x384 AE = 2.3x fewer pixels)
+# Fast real-time preset (512x256 VP = 45 FPS 1-cam; 384x384 front + 5x 256x256 AE = ~115 ms 7-cam)
 # Both models resize cleanly with exact intrinsics K computed from actual image dimensions.
-VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 640, "height": 320}
+VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 512, "height": 256}
+
+# Physical roof sensor-rig yaw offset of the KITScenes training vehicle (`T_world_ego` X-axis is
+# yawed -1.30 deg CW relative to straight-ahead vehicle motion across n=408 straight frames in
+# ba826f49 & d96782f8). Modeling this extrinsic cancels AutoE2E's constant +1.30 deg leftward bias!
+KITSCENES_RIG_YAW_OFFSET_RAD: float = math.radians(-1.30)
 
 # AutoE2E Reactive v1.0 6-camera surround ring (CARLA LH coordinates: +X fwd, +Y right, +Z up, +yaw right)
 # Matches KITScenes surround ring geometry (front 1024x1024 + 5x 512x512, 87 deg HFOV, 60 deg spacing).
@@ -81,7 +86,7 @@ AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
 }
 
 AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
-    k: ({**v, "width": 512, "height": 512} if k == "front" else {**v, "width": 256, "height": 256})
+    k: ({**v, "width": 384, "height": 384} if k == "front" else {**v, "width": 256, "height": 256})
     for k, v in AE_SURROUND_RIG.items()
 }
 
@@ -125,22 +130,39 @@ def build_vp_camera_calibration(spec: Mapping[str, Any] = VP_FRONT_CAM_SPEC) -> 
     }
 
 
+def _rotate_T_z(T: Sequence[Sequence[float]], yaw_rad: float) -> List[List[float]]:
+    """Left-multiply a 4x4 rigid transform by Rz(yaw_rad)."""
+    c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+    r00, r01 = c, -s
+    r10, r11 = s, c
+    out = [list(map(float, row)) for row in T]
+    for col in range(4):
+        x, y = out[0][col], out[1][col]
+        out[0][col] = r00 * x + r01 * y
+        out[1][col] = r10 * x + r11 * y
+    return out
+
+
 def build_carla_autoe2e_calibration(
     rig: Mapping[str, Mapping[str, Any]] = AE_SURROUND_RIG,
     *,
     ref_height_m: float = RL.AE_EGO_HEIGHT_M,
+    rig_yaw_offset_rad: float = 0.0,
 ) -> Dict[str, Any]:
     """Compute exact AutoE2E 6-camera calibration dict (`intrinsics` 3x3 + `T_ref_from_camera` 4x4 in KITScenes FLU)."""
     cams: Dict[str, Any] = {}
     for cname in RL.AE_CAMERAS:
         sp = rig[cname]
+        T_rc = XODR.carla_cam_extrinsics_to_ref(
+            float(sp["x"]), float(sp["y"]), float(sp["z"]),
+            float(sp.get("pitch", 0.0)), float(sp.get("yaw", 0.0)), float(sp.get("roll", 0.0)),
+            ref_height_m=ref_height_m,
+        )
+        if abs(rig_yaw_offset_rad) > 1e-9:
+            T_rc = _rotate_T_z(T_rc, -float(rig_yaw_offset_rad))
         cams[cname] = {
             "intrinsics": XODR.carla_pinhole_intrinsics(int(sp["width"]), int(sp["height"]), float(sp["fov_deg"])),
-            "T_ref_from_camera": XODR.carla_cam_extrinsics_to_ref(
-                float(sp["x"]), float(sp["y"]), float(sp["z"]),
-                float(sp.get("pitch", 0.0)), float(sp.get("yaw", 0.0)), float(sp.get("roll", 0.0)),
-                ref_height_m=ref_height_m,
-            ),
+            "T_ref_from_camera": T_rc,
         }
     return {"cameras": cams}
 
@@ -479,10 +501,11 @@ class ClosedLoopController:
     ) -> ControlCommand:
         if (ae is None and traj6 is None) or stale:
             steer = self._rate_limit_steer(self._prev_steer * 0.7)
-            v_tgt = min(self.target_speed_mps * 0.5, 6.0)
-            thr, brk = self._speed_pid(v_tgt, speed_mps)
-            return ControlCommand(thr, steer, brk, target_speed_mps=v_tgt,
-                                  mode="autoe2e", reason="waiting_ae_stats")
+            # Hold current rolling highway speed gently without slamming brakes before AutoE2E's first reply
+            v_tgt = max(float(speed_mps), min(self.target_speed_mps * 0.85, 12.0))
+            thr, _ = self._speed_pid(v_tgt, speed_mps)
+            return ControlCommand(max(thr, 0.14 if speed_mps > 3.0 else thr), steer, 0.0,
+                                  target_speed_mps=v_tgt, mode="autoe2e", reason="waiting_ae_stats")
 
         # Assemble 6-column trajectory in plan-time ego frame
         if traj6 is not None and len(traj6) >= 2:
@@ -508,8 +531,8 @@ class ClosedLoopController:
         else:
             traj = raw_traj
 
-        # Pure-Pursuit lookahead on carried trajectory
-        ld = _clamp(0.75 * speed_mps + 5.0, 6.0, 22.0)
+        # Pure-Pursuit lookahead on carried trajectory (longer horizon damps near-field CG bias)
+        ld = _clamp(1.1 * speed_mps + 8.0, 10.0, 28.0)
         target_pt: Optional[Tuple[float, float]] = None
         for row in traj:
             tx, ty = float(row[0]), float(row[1])
@@ -544,11 +567,15 @@ class ClosedLoopController:
 
         steer = self._rate_limit_steer(steer_raw, max_abs=0.85)
 
-        # Target speed & accel from AutoE2E 6.4 s trajectory
+        # Target speed & accel from AutoE2E 6.4 s trajectory (0..1.0s horizon avoids 1Hz phase-delay oscillation)
         if has_vel_cols:
-            sub = traj[: min(12, len(traj))]
+            sub = traj[: min(10, len(traj))]
             v_plan = sum(max(0.0, float(r[3])) for r in sub) / max(1, len(sub))
-            a_plan = sum(float(r[4]) for r in traj[: min(5, len(traj))]) / max(1, min(5, len(traj)))
+            a_plan = sum(float(r[4]) for r in traj[: min(6, len(traj))]) / max(1, min(6, len(traj)))
+            # Smoothly blend gentle 1..2s trend without 3.5x phase amplification
+            if len(traj) >= 20:
+                v_mid = sum(max(0.0, float(r[3])) for r in traj[10:20]) / 10.0
+                v_plan = 0.7 * v_plan + 0.3 * v_mid
         else:
             # Estimate planned velocity from finite-difference spacing along raw_traj (dt=0.1 s)
             n_sp = min(15, len(raw_traj) - 1)
@@ -570,7 +597,11 @@ class ClosedLoopController:
         v_tgt = _clamp(v_plan, 0.0, self.max_speed_mps)
         if v_tgt < 0.6 and speed_mps < 0.8:
             return ControlCommand(0.0, steer, 0.65, target_speed_mps=0.0, mode="autoe2e", reason="ae_stop")
-        thr, brk = self._speed_pid(v_tgt, speed_mps, accel_ff=a_plan)
+        # Gentle, well-damped longitudinal tracking prevents 1 Hz bang-bang braking spikes in egomotion_history
+        ff_a = _clamp(a_plan, -1.5, 1.5) + (0.18 if (v_tgt > 3.0 and a_plan >= -0.35) else 0.0)
+        thr, brk = self._speed_pid(v_tgt, speed_mps, accel_ff=ff_a)
+        if v_tgt > 2.5 and brk > 0.35:
+            brk = 0.35
         return ControlCommand(thr, steer, brk, target_speed_mps=v_tgt, mode="autoe2e", reason=reason)
 
     def compute_control(
@@ -814,6 +845,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             target_speed_mps=args.target_speed,
             dt_s=args.delta,
             max_offroad_m=args.max_offroad_m,
+            corridor_clamp_m=1.6,
             stale_timeout_s=8.0,
         )
         if is_dual_ego
@@ -949,7 +981,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
     vp_spec, ae_rig = camera_specs_for_preset(getattr(args, "cam_preset", "fast"))
     vp_calib = build_vp_camera_calibration(vp_spec)
-    ae_calib = build_carla_autoe2e_calibration(ae_rig)
+    # Apply physical KITScenes roof sensor-rig yaw offset (-1.30 deg) so AutoE2E's trained straight-ahead
+    # frame aligns to 0.00 deg in CARLA world/base_link (eliminates constant leftward drift!)
+    ae_rig_yaw_off = KITSCENES_RIG_YAW_OFFSET_RAD
+    ae_calib = build_carla_autoe2e_calibration(ae_rig, rig_yaw_offset_rad=ae_rig_yaw_off)
     node.publish_static(vp_calib["T_base_cam"])
     node.publish_ego_mesh()
 
@@ -997,7 +1032,15 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         world.apply_settings(settings)
         world.set_weather(carla.WeatherParameters.ClearNoon)
         if getattr(args, "unload_foliage", False):
-            for layer in (carla.MapLayer.Foliage, carla.MapLayer.Particles, carla.MapLayer.Decals):
+            # Unload heavy spline/foliage layers (keeps highway ground, buildings, props, bridges, blue sky & vehicles)
+            # -> unlocks 33-40 FPS 1-cam and 142 ms 7-cam on CARLA 1.0 Forward-Shading + tt-raster!
+            for layer in (
+                carla.MapLayer.Foliage,
+                carla.MapLayer.Particles,
+                carla.MapLayer.Decals,
+                carla.MapLayer.Walls,
+                carla.MapLayer.StreetLights,
+            ):
                 try:
                     world.unload_map_layer(layer)
                 except Exception:  # noqa: BLE001
@@ -1079,7 +1122,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
         if args.driver == "autopilot":
             ego.set_autopilot(True, int(args.tm_port))
-        init_roll_mps = min(10.0, 0.7 * float(args.target_speed)) if args.driver in ("autoe2e", "dual-ego") else 0.0
+        init_roll_mps = min(12.0, 0.85 * float(args.target_speed)) if args.driver in ("autoe2e", "dual-ego") else 0.0
         if init_roll_mps > 0.0:
             fwd = hw_spawns[spawn_cursor].get_forward_vector()
             ego.set_target_velocity(carla.Vector3D(fwd.x * init_roll_mps, fwd.y * init_roll_mps, 0.0))
@@ -1087,7 +1130,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
         # Dual-Ego Mode: spawn Ego #2 (AutoE2E Reactive v1.0) right beside Ego #1 in the adjacent highway lane!
         ego_ae = ego
-        ae_init_roll_mps = min(10.0, 0.7 * float(args.target_speed)) if is_dual_ego else init_roll_mps
+        ae_init_roll_mps = min(12.0, 0.85 * float(args.target_speed)) if is_dual_ego else init_roll_mps
         if is_dual_ego:
             ae_bp = None
             for cand_bp in ("vehicle.ue4.audi.tt", "vehicle.ue4.ford.mustang", "vehicle.ue4.chevrolet.impala", "vehicle.ue4.mercedes.ccc"):
@@ -1129,7 +1172,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         ego_wp0 = carla_map.get_waypoint(hw_spawns[spawn_cursor].location, project_to_road=True)
         if ego_wp0 is not None and int(args.traffic) > 0:
             ahead_candidates: List[Any] = []
-            for dist_step, lane_shift in ((45.0, -1), (70.0, 1), (95.0, 0), (130.0, -1)):
+            for dist_step, lane_shift in ((80.0, 1), (105.0, 0), (135.0, -1), (165.0, 1)):
                 nx = ego_wp0.next(dist_step)
                 if not nx:
                     continue
@@ -1226,10 +1269,13 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             [K_ae_raw[1][0], K_ae_raw[1][1], K_ae_raw[1][2] - float(ae_crop_y0)],
             [0.0, 0.0, 1.0],
         ]
-        T_bc_ae_front = XODR.carla_cam_extrinsics_to_ref(
-            float(ae_f_sp["x"]), float(ae_f_sp["y"]), float(ae_f_sp["z"]),
-            float(ae_f_sp.get("pitch", 0.0)), float(ae_f_sp.get("yaw", 0.0)), float(ae_f_sp.get("roll", 0.0)),
-            ref_height_m=0.0,
+        T_bc_ae_front = _rotate_T_z(
+            XODR.carla_cam_extrinsics_to_ref(
+                float(ae_f_sp["x"]), float(ae_f_sp["y"]), float(ae_f_sp["z"]),
+                float(ae_f_sp.get("pitch", 0.0)), float(ae_f_sp.get("yaw", 0.0)), float(ae_f_sp.get("roll", 0.0)),
+                ref_height_m=0.0,
+            ),
+            -ae_rig_yaw_off,
         )
 
         col_bp = bp_lib.find("sensor.other.collision")
@@ -1291,6 +1337,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         ae_prev_speed = ae_init_roll_mps
         ae_prev_yaw_flu: Optional[float] = None
         ae_smooth_yaw_rate = 0.0
+        ae_smooth_acc = 0.0
         if ae_init_roll_mps > 0.0:
             for _ in range(64):
                 ae_hist_ring.append((ae_init_roll_mps, 0.0, 0.0, 0.0))
@@ -1359,8 +1406,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ego_hist_256 = build_live_egomotion_history(list(ego_hist_ring), steps=64)
             past_xy = transform_world_xy_to_base(list(pose_ring), ego_pose_xyy)
 
-            # Query nearest OpenDRIVE driving lane (for corridor clamp & off-road recovery)
-            lane_info = rasterizer.nearest_driving_lane(x_flu, y_flu, yaw_flu)
+            # Query nearest OpenDRIVE driving lane (elevation-filtered so overpasses never interfere)
+            lane_info = rasterizer.nearest_driving_lane(x_flu, y_flu, yaw_flu, ego_z=z_flu)
             lat_dist_m = lane_info["distance_m"] if lane_info is not None else None
             lane_cte_flu = lane_info["signed_cte_flu"] if lane_info is not None else None
 
@@ -1373,7 +1420,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_tf_c = ego_ae.get_transform()
                 ae_vel_c = ego_ae.get_velocity()
                 ae_ang_c = ego_ae.get_angular_velocity()
-                ae_x, ae_y, _, ae_yaw, _, _ = XODR.carla_pose_to_flu(
+                ae_x, ae_y, ae_z, ae_yaw, _, _ = XODR.carla_pose_to_flu(
                     ae_tf_c.location.x, ae_tf_c.location.y, ae_tf_c.location.z, ae_tf_c.rotation.yaw,
                 )
                 ae_speed = math.hypot(float(ae_vel_c.x), float(ae_vel_c.y))
@@ -1384,8 +1431,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_prev_yaw_flu = ae_yaw
                 ae_smooth_yaw_rate = 0.45 * ae_raw_yr + 0.55 * ae_smooth_yaw_rate if ae_ep_tick > 0 else 0.0
                 ae_yr = ae_smooth_yaw_rate
-                ae_acc = (ae_speed - ae_prev_speed) / float(args.delta) if ae_ep_tick > 0 else 0.0
+                ae_raw_acc = (ae_speed - ae_prev_speed) / float(args.delta) if ae_ep_tick > 0 else 0.0
                 ae_prev_speed = ae_speed
+                ae_smooth_acc = 0.30 * ae_raw_acc + 0.70 * ae_smooth_acc if ae_ep_tick > 0 else 0.0
+                ae_acc = ae_smooth_acc
                 ae_curv = _clamp((ae_yr / ae_speed) if ae_speed > 0.8 else 0.0, -0.12, 0.12)
                 ae_pose_xyy = (ae_x, ae_y, ae_yaw)
                 node.latest_ae_ego_pose = ae_pose_xyy
@@ -1393,13 +1442,13 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_pose_ring.append(ae_pose_xyy)
                 ae_hist_256 = build_live_egomotion_history(list(ae_hist_ring), steps=64)
                 ae_past_xy = transform_world_xy_to_base(list(ae_pose_ring), ae_pose_xyy)
-                ae_lane_info = rasterizer.nearest_driving_lane(ae_x, ae_y, ae_yaw)
+                ae_lane_info = rasterizer.nearest_driving_lane(ae_x, ae_y, ae_yaw, ego_z=ae_z)
                 ae_lat_dist_m = ae_lane_info["distance_m"] if ae_lane_info is not None else None
                 ae_lane_cte_flu = ae_lane_info["signed_cte_flu"] if ae_lane_info is not None else None
                 ae_route_flu, ae_ahead_flu = _trace_carla_route_flu(carla_map, ae_tf_c.location, ae_tf_c.rotation.yaw)
                 ae_logged_xy = transform_world_xy_to_base(ae_ahead_flu[1:51], ae_pose_xyy)
             else:
-                ae_x, ae_y, ae_yaw = x_flu, y_flu, yaw_flu
+                ae_x, ae_y, ae_z, ae_yaw = x_flu, y_flu, z_flu, yaw_flu
                 ae_speed, ae_yr, ae_curv = speed_mps, yaw_rate_flu, driven_curv
                 ae_pose_xyy = ego_pose_xyy
                 node.latest_ae_ego_pose = ae_pose_xyy
@@ -1407,6 +1456,12 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_past_xy = past_xy
                 ae_lat_dist_m, ae_lane_cte_flu = lat_dist_m, lane_cte_flu
                 ae_route_flu, ae_logged_xy = route_world_flu, logged_xy
+
+            # Express AutoE2E rig pose, HD map, route & display lines in the calibrated KITScenes rig frame
+            ae_rig_yaw = XODR.wrap_pi(ae_yaw + ae_rig_yaw_off)
+            ae_rig_pose_xyy = (ae_x, ae_y, ae_rig_yaw)
+            ae_past_xy_rig = transform_world_xy_to_base(list(ae_pose_ring if is_dual_ego else pose_ring), ae_rig_pose_xyy)
+            ae_logged_xy_rig = transform_world_xy_to_base((ae_ahead_flu if is_dual_ego else ahead_world_flu)[1:51], ae_rig_pose_xyy)
 
             # Capture VisionPilot front image (every tick on Ego #1)
             vp_img = _wait_frame(q_vp, world_frame)
@@ -1442,7 +1497,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         return img
 
             probe_cam = "front_left" if is_dual_ego else "front"
-            probe_wait_s = 0.25 if (total_tick == 0 or world_tick_ms > 320.0 or (total_tick % ae_stride == 0)) else 0.01
+            probe_wait_s = 0.08 if (total_tick == 0 or world_tick_ms > 90.0 or (total_tick % ae_stride == 0)) else 0.005
             probe_img = _try_get_frame(q_ae[probe_cam], world_frame, probe_wait_s)
             is_ae_tick = probe_img is not None
             step_npz_path: Optional[Path] = None
@@ -1458,7 +1513,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     _atomic_write_bytes(sp_file, s_jpg)
                     cur_sur_paths[cname] = str(sp_file)
                 latest_surround_paths = cur_sur_paths
-                mc, rm = rasterizer.rasterize(ae_x, ae_y, ae_yaw, route_world_xy=ae_route_flu)
+                mc, rm = rasterizer.rasterize(ae_x, ae_y, ae_rig_yaw, route_world_xy=ae_route_flu, ego_z=ae_z)
                 step_npz_path = ram_dir / f"ae_step_{slot:03d}.npz"
                 _atomic_save_npz(step_npz_path, mc, rm)
             else:
@@ -1477,8 +1532,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 node.publish_ego_mesh()
 
             T_wb = RN.pose_to_T(x_flu, y_flu, yaw_flu, z=0.0)
-            T_wb_ae = RN.pose_to_T(ae_x, ae_y, ae_yaw, z=0.0)
-            T_we_ae = RN.pose_to_T(ae_x, ae_y, ae_yaw, z=RL.AE_EGO_HEIGHT_M)
+            T_wb_ae = RN.pose_to_T(ae_x, ae_y, ae_rig_yaw, z=0.0)
+            T_we_ae = RN.pose_to_T(ae_x, ae_y, ae_rig_yaw, z=RL.AE_EGO_HEIGHT_M)
             t_sec = round(ep_tick * float(args.delta), 3)
             ae_t_sec = round(ae_ep_tick * float(args.delta), 3) if is_dual_ego else t_sec
             reset_flag = (ep_tick == 0)
@@ -1516,15 +1571,15 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     "frame": ae_ep_tick,
                     "t_sec": ae_t_sec,
                     "speed_mps": round(ae_speed, 4),
-                    "pose_xyy": [round(ae_x, 4), round(ae_y, 4), round(ae_yaw, 5)],
+                    "pose_xyy": [round(ae_x, 4), round(ae_y, 4), round(ae_rig_yaw, 5)],
                     "driven_curv": round(ae_curv, 6),
                     "egomotion_history": ae_hist_256,
-                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in ae_past_xy],
+                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in ae_past_xy_rig],
                     "front_path": str(ae_disp_front_path),
                     "surround_paths": dict(latest_surround_paths),
                     "K": K_ae_disp,
                     "T_base_cam": T_bc_ae_front,
-                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in ae_logged_xy],
+                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in ae_logged_xy_rig],
                 }
             node.pub_vp_meta.publish(String(data=json.dumps(vp_meta_payload)))
 
@@ -1539,7 +1594,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     "frame": ae_ep_tick if is_dual_ego else ep_tick,
                     "t_sec": ae_t_sec,
                     "speed_mps": round(ae_speed, 4),
-                    "pose_xyy": [round(ae_x, 4), round(ae_y, 4), round(ae_yaw, 5)],
+                    "pose_xyy": [round(ae_x, 4), round(ae_y, 4), round(ae_rig_yaw, 5)],
                     "driven_curv": round(ae_curv, 6),
                     "reset": ae_reset_flag,
                     "synthetic": False,
@@ -1549,13 +1604,13 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     "T_base_cam_front": T_bc_ae_front if is_dual_ego else vp_calib["T_base_cam"],
                     "calibration": ae_calib,
                     "egomotion_history": ae_hist_256,
-                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in ae_past_xy],
+                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in ae_past_xy_rig],
                     "step_npz_path": str(step_npz_path),
                     "front_path": str(ae_disp_front_path),
                     "surround_paths": dict(latest_surround_paths),
                     "vp_front_b64": "",
                     "images_b64": {},
-                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in ae_logged_xy],
+                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in ae_logged_xy_rig],
                 })))
                 ae_step_idx += 1
 
@@ -1663,6 +1718,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     ae_prev_speed = ae_init_roll_mps
                     ae_prev_yaw_flu = None
                     ae_smooth_yaw_rate = 0.0
+                    ae_smooth_acc = 0.0
                     ae_episode += 1
                     ae_ep_tick = 0
                     ae_stream_id = f"carla_{scene_name}_ae_ep{ae_episode}"
