@@ -13,7 +13,7 @@
 #   --booth                       Live exhibition booth mode (= --x11 --watchdog + idle/sleep inhibit)
 #   --x11                         Show live single-window Autoware RViz2 on QuietBox2 display ($DISPLAY, default :0)
 #   --record                      Record offscreen RViz via Xvfb + ffmpeg to <run_dir>/ces_phase2.mp4
-#   --driver MODE                 Closed-loop driver: auto-toggle (default, alternates VP <-> AE) | visionpilot | autoe2e | autopilot
+#   --driver MODE                 Closed-loop mode: dual-ego (default, 2 independent cars!) | auto-toggle | visionpilot | autoe2e | autopilot
 #   --toggle-sec SEC              Seconds per driver phase in auto-toggle mode (default: 30)
 #   --map NAME                    CARLA 1.0 map name (default: Town04_Opt)
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
@@ -64,7 +64,7 @@ TT_METAL_HOME="${TT_METAL_HOME:-/home/ttuser/experiments/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-/home/ttuser/experiments/tt-raster/build/core/libttraster.so}"
 
 X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
-DRIVER="auto-toggle"; TOGGLE_SEC="30"; MAP_NAME="Town04_Opt"; TRAFFIC="6"; DELTA="0.1"; TARGET_SPEED="14.0"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
+DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town04_Opt"; TRAFFIC="6"; DELTA="0.1"; TARGET_SPEED="14.0"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"
 
@@ -123,7 +123,7 @@ VP_URL="${VP_URL:-$VP_IN_NETWORK_URL}"
 AE_URL="${AE_URL:-$AE_IN_NETWORK_URL}"
 DOCKER_NET="${CFG_NETWORK}"
 
-case "$DRIVER" in auto-toggle|visionpilot|autoe2e|autopilot) ;; *) die "--driver must be auto-toggle, visionpilot, autoe2e, or autopilot (got '$DRIVER')" ;; esac
+case "$DRIVER" in dual-ego|auto-toggle|visionpilot|autoe2e|autopilot) ;; *) die "--driver must be dual-ego, auto-toggle, visionpilot, autoe2e, or autopilot (got '$DRIVER')" ;; esac
 [[ "$TOGGLE_SEC" =~ ^[0-9]*\.?[0-9]+$ ]] || die "--toggle-sec must be a positive number"
 [[ "$NAME" =~ ^ttaw-[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "--name must start with ttaw-"
 [[ "$SIZE" =~ ^([0-9]+)x([0-9]+)$ ]] || die "--size must be WxH (got '$SIZE')"

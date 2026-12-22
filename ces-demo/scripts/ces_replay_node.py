@@ -1014,7 +1014,9 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
 
         def _on_front_meta(self, msg: String) -> None:
             # Conflate into a single latest-frame slot so 10 Hz front cam + sparklines NEVER back up!
-            meta = json.loads(msg.data)
+            # In Dual-Ego mode, `meta["ae_view"]` carries Ego #2's independent camera, pose & kinematics.
+            raw_meta = json.loads(msg.data)
+            meta = raw_meta.get("ae_view") or raw_meta
             with self.state_lock:
                 fref = meta.get("front_path") or self.latest_vp_front_bytes
             if fref is None:
@@ -1291,6 +1293,9 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                 "map_valid": bool(resp["meta"].get("map_valid", False)),
                 "route_valid": bool(resp["meta"].get("route_valid", False)),
                 "metrics": metrics,
+                "dual_ego": bool(step.get("dual_ego", False)),
+                "logged_xy": step.get("logged_xy") or [],
+                "driven_curv": float(step.get("driven_curv") or 0.0),
                 "traj_xy": [[round(float(r[0]), 3), round(float(r[1]), 3)] for r in traj],
             })))
 
@@ -1364,25 +1369,41 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                 ae = dict(self.ae) if self.ae else None
                 if vp is None and ae is None:
                     return
-                # Carry AE trajectory into current VP pose for exact same-frame lateral comparison
-                ae_xy: List[Sequence[float]] = []
-                if ae and ae.get("traj_xy"):
-                    if ae.get("pose_xyy") and vp and vp.get("pose_xyy") and ae.get("scene") == vp.get("scene"):
-                        t_se2 = transform_traj_se2(
-                            [[p[0], p[1], 0.0, 0.0, 0.0, 0.0] for p in ae["traj_xy"]],
-                            tuple(ae["pose_xyy"]),
-                            tuple(vp["pose_xyy"]),
-                        )
-                        ae_xy = [[r[0], r[1]] for r in t_se2]
-                    else:
-                        ae_xy = ae["traj_xy"]
+                # Carry AE trajectory into current VP pose for same-ego lateral comparison;
+                # in Dual-Ego mode, score each car cleanly against its OWN lane centerline & driven curvature!
+                is_dual = bool(ae and ae.get("dual_ego"))
                 vp_xy = (vp.get("centerline_xy") or []) if vp else []
                 gt_xy = (vp.get("logged_xy") or []) if vp else []
-                lat = RL.compare_paths_lateral(vp_xy, ae_xy, gt_xy)
-
-                driven_deg = RL.curvature_to_steering_wheel_deg(float((vp or {}).get("driven_curv") or 0.0))
-                vp_st_err = abs(float(vp["vp_steer_deg"]) - driven_deg) if (vp and "vp_steer_deg" in vp) else None
-                ae_st_err = abs(float(ae["ae_steer_deg"]) - driven_deg) if (ae and "ae_steer_deg" in ae and vp) else None
+                if is_dual:
+                    ae_xy = (ae.get("traj_xy") or []) if ae else []
+                    ae_gt_xy = (ae.get("logged_xy") or []) if ae else []
+                    lat_vp = RL.compare_paths_lateral(vp_xy, [], gt_xy)
+                    lat_ae = RL.compare_paths_lateral([], ae_xy, ae_gt_xy)
+                    lat = {
+                        "vp_vs_gt_m": lat_vp["vp_vs_gt_m"],
+                        "ae_vs_gt_m": lat_ae["ae_vs_gt_m"],
+                        "vp_vs_ae_m": None,  # independent vehicles in adjacent lanes
+                    }
+                    vp_driven_deg = RL.curvature_to_steering_wheel_deg(float((vp or {}).get("driven_curv") or 0.0))
+                    ae_driven_deg = RL.curvature_to_steering_wheel_deg(float((ae or {}).get("driven_curv") or 0.0))
+                    vp_st_err = abs(float(vp["vp_steer_deg"]) - vp_driven_deg) if (vp and "vp_steer_deg" in vp) else None
+                    ae_st_err = abs(float(ae["ae_steer_deg"]) - ae_driven_deg) if (ae and "ae_steer_deg" in ae) else None
+                else:
+                    ae_xy: List[Sequence[float]] = []
+                    if ae and ae.get("traj_xy"):
+                        if ae.get("pose_xyy") and vp and vp.get("pose_xyy") and ae.get("scene") == vp.get("scene"):
+                            t_se2 = transform_traj_se2(
+                                [[p[0], p[1], 0.0, 0.0, 0.0, 0.0] for p in ae["traj_xy"]],
+                                tuple(ae["pose_xyy"]),
+                                tuple(vp["pose_xyy"]),
+                            )
+                            ae_xy = [[r[0], r[1]] for r in t_se2]
+                        else:
+                            ae_xy = ae["traj_xy"]
+                    lat = RL.compare_paths_lateral(vp_xy, ae_xy, gt_xy)
+                    driven_deg = RL.curvature_to_steering_wheel_deg(float((vp or {}).get("driven_curv") or 0.0))
+                    vp_st_err = abs(float(vp["vp_steer_deg"]) - driven_deg) if (vp and "vp_steer_deg" in vp) else None
+                    ae_st_err = abs(float(ae["ae_steer_deg"]) - driven_deg) if (ae and "ae_steer_deg" in ae and vp) else None
 
                 def _push(key: str, val: Optional[float]) -> Optional[float]:
                     if val is not None and math.isfinite(val):
