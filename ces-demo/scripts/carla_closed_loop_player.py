@@ -106,6 +106,20 @@ FAST_UE4_NPC_IDS: Tuple[str, ...] = (
     "vehicle.ue4.ford.crown",
 )
 
+# Diverse realistic daylight automotive paint colors (R,G,B) so NPC traffic stands out vividly
+VIVID_NPC_COLORS: Tuple[str, ...] = (
+    "240,242,245",  # pearl white
+    "182,190,200",  # metallic silver
+    "185,26,32",    # crimson red
+    "28,82,175",    # cobalt blue
+    "235,188,18",   # taxi yellow
+    "30,115,62",    # emerald green
+    "96,106,120",   # steel gray
+    "135,24,48",    # burgundy
+    "46,125,165",   # ocean blue
+    "218,118,28",   # burnt orange
+)
+
 
 def camera_specs_for_preset(preset: str = "fast") -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
     """Return `(vp_spec, ae_rig)` for `'fast'` (real-time CES booth) or `'full'` (native 1024px)."""
@@ -728,9 +742,15 @@ def _atomic_save_npz(path: Path, map_context: Any, route_mask: Any) -> None:
 
 
 # --------------------------------------------------------------------------- CARLA + ROS 2 Live Runtime
-def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[Any]:
-    """Rank CARLA spawn points preferring middle lanes of uninterrupted multi-lane highway loops
-    (long continuous multi-lane stretches with gentle initial heading and scenic sweeping curves ahead)."""
+def _select_highway_spawns(
+    carla_map: Any,
+    spawn_points: Sequence[Any],
+    *,
+    building_xy: Optional[Sequence[Tuple[float, float]]] = None,
+) -> List[Any]:
+    """Rank CARLA spawn points preferring middle lanes of uninterrupted multi-lane highway stretches
+    surrounded by city buildings (when `building_xy` is provided) with gentle sweeping curves ahead."""
+    bxy = list(building_xy) if building_xy else []
     scored: List[Tuple[float, int, Any]] = []
     for idx, sp in enumerate(spawn_points):
         wp = carla_map.get_waypoint(sp.location, project_to_road=True)
@@ -747,16 +767,22 @@ def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[
             right_lanes += 1
             r_wp = r_wp.get_right_lane()
         same_lanes = 1 + left_lanes + right_lanes
-        # Trace 360 m ahead along the straightest continuation to score uninterrupted highway & gentle curves!
+        # Trace 360 m ahead along the straightest continuation to score uninterrupted highway, buildings & curves!
         cur = wp
         clear_m = 0.0
         yaw0 = math.radians(wp.transform.rotation.yaw)
         max_dyaw_60 = 0.0
         tot_dyaw = 0.0
         early_junc = False
+        bldg_sum = 0.0
+        bldg_samples = 0
         prev_y = yaw0
         yaws_hist: List[float] = [yaw0]
         for step_k in range(90):
+            if bxy and (step_k % 3 == 0):
+                lx, ly = float(cur.transform.location.x), float(cur.transform.location.y)
+                bldg_sum += sum(1 for bx, by in bxy if (bx - lx) ** 2 + (by - ly) ** 2 < 25600.0)
+                bldg_samples += 1
             nxts = cur.next(4.0)
             if not nxts:
                 break
@@ -764,7 +790,7 @@ def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[
                 nxts,
                 key=lambda w: abs(XODR.wrap_pi(math.radians(w.transform.rotation.yaw) - prev_y)),
             )
-            if cur.is_junction and step_k < 35:
+            if cur.is_junction and step_k < 25:
                 early_junc = True
             ny = math.radians(cur.transform.rotation.yaw)
             # Count multi-lane continuity ahead (penalize stretches that abruptly drop to a 1-lane town street)
@@ -781,12 +807,14 @@ def _select_highway_spawns(carla_map: Any, spawn_points: Sequence[Any]) -> List[
                 max_dyaw_60 = max(max_dyaw_60, abs(XODR.wrap_pi(yaws_hist[-1] - yaws_hist[-16])))
             prev_y = ny
         middle_bonus = 35.0 if (left_lanes >= 1 and right_lanes >= 1) else 0.0
-        # Penalize tight hairpins (> 28 deg / 60m) and early ramp forks (< 140 m); reward smooth sweeping bends
-        hairpin_pen = -90.0 if max_dyaw_60 > 0.48 else 0.0
-        junc_pen = -45.0 if early_junc else 0.0
+        # Penalize tight hairpins on highways (same_lanes>=3); on 2-lane urban avenues (Town10HD_Opt) allow city corners
+        hairpin_pen = -120.0 if (same_lanes >= 3 and max_dyaw_60 > 0.48) else 0.0
+        junc_pen = -35.0 if early_junc else 0.0
         gentle_bonus = max(0.0, 30.0 - 40.0 * max_dyaw_60)
         scenic_curve_bonus = 35.0 if (0.25 <= tot_dyaw <= 1.85 and max_dyaw_60 <= 0.45) else 0.0
-        score = same_lanes * 25.0 + 0.5 * clear_m + middle_bonus + gentle_bonus + scenic_curve_bonus + hairpin_pen + junc_pen
+        avg_bldgs = (bldg_sum / bldg_samples) if bldg_samples > 0 else 0.0
+        bldg_bonus = min(180.0, 5.5 * avg_bldgs) if (same_lanes >= 2 and (same_lanes == 2 or max_dyaw_60 <= 0.48)) else 0.0
+        score = same_lanes * 25.0 + 0.5 * clear_m + middle_bonus + gentle_bonus + scenic_curve_bonus + bldg_bonus + hairpin_pen + junc_pen
         scored.append((score, idx, sp))
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [sp for _, _, sp in scored] if scored else list(spawn_points)
@@ -1086,30 +1114,193 @@ def _find_lead_vehicle_dist_m(
     return best
 
 
-def _carla_bgra_to_jpeg(image: Any, quality: int = 88) -> bytes:
-    """Encode CARLA raw BGRA `carla.Image` buffer -> JPEG bytes via OpenCV."""
+class _SkyDomeCompositor:
+    """Zero-GPU-cost seamless 360-deg sunlit cumulus & cirrus sky dome compositor for Forward-Shading CARLA 1.0.
+
+    Because Forward-Shading CARLA sets `r.VolumetricCloud=0` for 40 FPS real-time rendering on Blackhole `tt-raster`,
+    UE5's `SkyAtmosphere` renders a smooth cloudless gradient. `_SkyDomeCompositor` synthesizes a seamless 360-deg
+    equirectangular sunlit cloud dome once at startup (~20 ms) and warps it in exact 3D world-azimuth lock
+    (`ego_yaw_flu + cam_yaw_flu`) into sky pixels connected to the top of each camera (~1 ms/cam on CPU),
+    leaving buildings, bridges, lampposts, mountains, and vehicles razor-sharp and untouched.
+    """
+
+    def __init__(self, dome_w: int = 1024, dome_h: int = 256, max_el_deg: float = 48.0, seed: int = 7):
+        import cv2  # noqa: PLC0415
+
+        self.dome_w = int(dome_w)
+        self.dome_h = int(dome_h)
+        self.max_el_deg = float(max_el_deg)
+        self._dome = self._build_dome(self.dome_w, self.dome_h, self.max_el_deg, seed, cv2)
+        self._cam_cache: Dict[str, Tuple[int, Any, Any]] = {}
+        self._morph_k = np.ones((3, 3), dtype=np.uint8)
+
+    @staticmethod
+    def _build_dome(w: int, h: int, max_el_deg: float, seed: int, cv2: Any) -> Any:
+        rng = np.random.default_rng(seed)
+        el_deg = np.linspace(max_el_deg, 0.0, h, dtype=np.float32)[:, None]
+        el = np.radians(el_deg)
+        az = np.linspace(0.0, 2.0 * math.pi, w, endpoint=False, dtype=np.float32)[None, :]
+
+        # Crisp sunlit European daylight blue zenith -> soft misty horizon (BGR)
+        t_sky = np.clip(el_deg / max_el_deg, 0.0, 1.0) ** 0.65
+        hor_bgr = np.array([216.0, 204.0, 190.0], dtype=np.float32)
+        zen_bgr = np.array([178.0, 114.0,  54.0], dtype=np.float32)
+        sky = hor_bgr[None, None, :] * (1.0 - t_sky[:, :, None]) + zen_bgr[None, None, :] * t_sky[:, :, None]
+
+        # Subtle directional Mie sun glow matched to CARLA afternoon sun (az=205 deg, el=24 deg)
+        sun_az, sun_el = math.radians(205.0), math.radians(24.0)
+        cos_a = np.clip(np.sin(el) * math.sin(sun_el) + np.cos(el) * math.cos(sun_el) * np.cos(az - sun_az), -1.0, 1.0)
+        glow = (np.maximum(0.0, cos_a) ** 10) * 30.0 + (np.maximum(0.0, cos_a) ** 140) * 52.0
+        sky = sky + glow[:, :, None] * np.array([0.82, 0.94, 1.0], dtype=np.float32)[None, None, :]
+
+        def _periodic_fbm(octaves: Sequence[Tuple[int, int, float]]) -> Any:
+            acc = np.zeros((h, w), dtype=np.float32)
+            wsum = 0.0
+            for kw, kh, wt in octaves:
+                n0 = rng.uniform(0.0, 1.0, size=(kh, kw)).astype(np.float32)
+                pad = np.concatenate([n0[:, -2:], n0, n0[:, :2]], axis=1)
+                up = cv2.resize(pad, (w + int(round(4 * w / kw)), h), interpolation=cv2.INTER_CUBIC)
+                off = int(round(2 * w / kw))
+                acc += wt * up[:, off : off + w]
+                wsum += wt
+            return acc / max(1e-6, wsum)
+
+        # Multi-octave sunlit cumulus deck + high wispy cirrus veil across dashcam elevation band [1..48 deg]
+        c_big = _periodic_fbm([(10, 6, 0.46), (20, 12, 0.30), (40, 24, 0.16), (80, 48, 0.08)])
+        c_det = _periodic_fbm([(32, 20, 0.50), (64, 40, 0.32), (128, 80, 0.18)])
+        band = np.clip((el_deg - 0.8) / 4.5, 0.0, 1.0)
+        dens = np.clip((0.72 * c_big + 0.28 * c_det - 0.44) / 0.28, 0.0, 1.0) ** 1.15 * band
+
+        dy = np.gradient(dens, axis=0)
+        dx = np.gradient(dens, axis=1)
+        lit = np.clip(0.68 - 3.6 * dy + 0.8 * dx + 0.25 * (np.maximum(0.0, cos_a) ** 3), 0.22, 1.05)
+        c_top = np.array([242.0, 240.0, 238.0], dtype=np.float32)
+        c_bot = np.array([170.0, 162.0, 156.0], dtype=np.float32)
+        cloud_col = c_bot[None, None, :] * (1.0 - lit[:, :, None]) + c_top[None, None, :] * lit[:, :, None]
+
+        cir = _periodic_fbm([(14, 14, 0.55), (28, 28, 0.30), (56, 56, 0.15)])
+        cir_d = np.clip((cir - 0.58) / 0.26, 0.0, 1.0) * band * 0.28
+        sky = sky * (1.0 - cir_d[:, :, None]) + np.array([238.0, 236.0, 232.0], dtype=np.float32)[None, None, :] * cir_d[:, :, None]
+
+        haze = np.clip(1.0 - el_deg / 6.0, 0.0, 1.0) * 0.42
+        out = sky * (1.0 - dens[:, :, None] * 0.88) + cloud_col * (dens[:, :, None] * 0.88)
+        out = out * (1.0 - haze[:, :, None]) + hor_bgr[None, None, :] * haze[:, :, None]
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    def register_camera(self, name: str, width: int, height: int, fov_deg: float, cam_yaw_c_deg: float = 0.0, cam_pitch_c_deg: float = 0.0) -> None:
+        w, h = int(width), int(height)
+        f = w / (2.0 * math.tan(math.radians(float(fov_deg)) * 0.5))
+        cx, cy = w * 0.5, h * 0.5
+        pitch_rad = math.radians(float(cam_pitch_c_deg))
+        # Horizon row shifted by camera pitch (+pitch looks UP -> horizon moves down)
+        h_hor = max(8, min(h, int(round(cy + f * math.tan(pitch_rad))) + 4))
+        u = (np.arange(w, dtype=np.float32)[None, :] - cx) / f
+        v = (cy - np.arange(h_hor, dtype=np.float32)[:, None]) / f
+        cam_yaw_flu = -math.radians(float(cam_yaw_c_deg))
+        az_ego = np.ascontiguousarray(
+            np.broadcast_to(cam_yaw_flu + np.arctan2(-u, np.ones_like(u)), (h_hor, w)),
+            dtype=np.float32,
+        )
+        el_deg = np.degrees(np.arctan2(v, np.sqrt(1.0 + u * u)) + pitch_rad)
+        map_y = np.ascontiguousarray(
+            (1.0 - np.clip(el_deg / self.max_el_deg, 0.0, 1.0)) * (self.dome_h - 1),
+            dtype=np.float32,
+        )
+        self._cam_cache[name] = (h_hor, az_ego, map_y)
+
+    def composite_bgr(self, cam_name: str, bgr: Any, ego_yaw_flu: float) -> Any:
+        """Composite 360-deg world-locked clouds cleanly onto top-connected sky pixels of `bgr` (in-place copy)."""
+        import cv2  # noqa: PLC0415
+
+        entry = self._cam_cache.get(cam_name)
+        if entry is None:
+            return bgr
+        h_hor, az_ego, map_y = entry
+        if bgr.shape[0] < h_hor or bgr.shape[1] != az_ego.shape[1]:
+            return bgr
+        top = bgr[:h_hor]
+        b_ch = top[:, :, 0].astype(np.int16)
+        g_ch = top[:, :, 1].astype(np.int16)
+        r_ch = top[:, :, 2].astype(np.int16)
+        gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        grad = np.hypot(gx, gy)
+        # Strict UE5 daytime blue-sky signature: noticeably bluer than red (B >= R + 6), smooth (grad < 24),
+        # never eats bright white/beige building facades, glass storefronts, or streetlamp poles!
+        cand = ((b_ch >= r_ch + 6) & (b_ch >= g_ch + 1) & (b_ch >= 90) & (grad < 24.0)).astype(np.uint8)
+        n_lbl, lbls = cv2.connectedComponents(cand, connectivity=4)
+        if n_lbl <= 1:
+            return bgr
+        top_lbls = np.unique(lbls[:4, :])
+        top_lbls = top_lbls[top_lbls > 0]
+        if len(top_lbls) == 0:
+            return bgr
+        sky_u8 = np.isin(lbls, top_lbls).astype(np.uint8)
+        # 1-px dilate constrained to cool sky pixels cleans rooftop edges without touching buildings/poles
+        sky_u8 = cv2.dilate(sky_u8, self._morph_k, iterations=1)
+        sky_u8 = (sky_u8 & ((b_ch >= r_ch + 3) & (b_ch >= 85)).astype(np.uint8))
+        sky_m = cv2.GaussianBlur(sky_u8.astype(np.float32), (3, 3), 0.7)
+        # Gentle 4-px fade right at exact horizon line for seamless haze transition
+        if h_hor >= 6:
+            fade = np.clip((h_hor - np.arange(h_hor, dtype=np.float32)) / 4.0, 0.0, 1.0)[:, None]
+            sky_m *= fade
+
+        inv_2pi = float(self.dome_w - 1) / (2.0 * math.pi)
+        map_x = np.ascontiguousarray(((az_ego + float(ego_yaw_flu)) % (2.0 * math.pi)) * inv_2pi, dtype=np.float32)
+        sky_patch = cv2.remap(self._dome, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+
+        alpha = sky_m[:, :, None]
+        out = bgr.copy()
+        out[:h_hor] = np.clip(
+            top.astype(np.float32) * (1.0 - alpha) + sky_patch.astype(np.float32) * alpha, 0, 255,
+        ).astype(np.uint8)
+        return out
+
+
+def _carla_bgra_to_jpeg(
+    image: Any,
+    quality: int = 88,
+    *,
+    sky_comp: Optional[_SkyDomeCompositor] = None,
+    cam_name: str = "",
+    ego_yaw_flu: float = 0.0,
+) -> bytes:
+    """Encode CARLA raw BGRA `carla.Image` buffer -> JPEG bytes via OpenCV (with optional 360-deg sky dome)."""
     import cv2  # noqa: PLC0415
 
     arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
     bgr = arr[:, :, :3]
+    if sky_comp is not None and cam_name:
+        bgr = sky_comp.composite_bgr(cam_name, bgr, ego_yaw_flu)
     ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     if not ok:
         raise RuntimeError("cv2.imencode(.jpg) failed on CARLA image")
     return enc.tobytes()
 
 
-def _carla_bgra_center_crop_2to1_jpeg(image: Any, quality: int = 88) -> bytes:
+def _carla_bgra_center_crop_2to1_jpeg(
+    image: Any,
+    quality: int = 88,
+    *,
+    sky_comp: Optional[_SkyDomeCompositor] = None,
+    cam_name: str = "",
+    ego_yaw_flu: float = 0.0,
+) -> bytes:
     """Center-crop a square CARLA image to undistorted 2:1 JPEG for HUD display (no-op if already widescreen >= 1.75:1)."""
     import cv2  # noqa: PLC0415
 
     arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
+    bgr_full = arr[:, :, :3]
+    if sky_comp is not None and cam_name:
+        bgr_full = sky_comp.composite_bgr(cam_name, bgr_full, ego_yaw_flu)
     h, w = image.height, image.width
     if w >= int(round(1.75 * h)):
-        bgr = arr[:, :, :3]
+        bgr = bgr_full
     else:
         crop_h = max(2, min(h, w // 2))
         y0 = (h - crop_h) // 2
-        bgr = arr[y0 : y0 + crop_h, :, :3]
+        bgr = bgr_full[y0 : y0 + crop_h, :, :]
     ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
     if not ok:
         raise RuntimeError("cv2.imencode(.jpg) failed on cropped CARLA image")
@@ -1356,16 +1547,26 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         settings.synchronous_mode = True
         settings.fixed_delta_seconds = float(args.delta)
         world.apply_settings(settings)
-        world.set_weather(carla.WeatherParameters.ClearNoon)
+        # Rich sunlit afternoon weather (crisp 3D shading on buildings & vivid traffic)
+        world.set_weather(carla.WeatherParameters(
+            cloudiness=25.0,
+            precipitation=0.0,
+            precipitation_deposits=0.0,
+            wind_intensity=10.0,
+            sun_azimuth_angle=205.0,
+            sun_altitude_angle=38.0,
+            fog_density=2.0,
+            fog_distance=180.0,
+            wetness=0.0,
+            scattering_intensity=1.1,
+        ))
         if getattr(args, "unload_foliage", False):
-            # Unload heavy spline/foliage layers (keeps highway ground, buildings, props, bridges, blue sky & vehicles)
-            # -> unlocks 33-40 FPS 1-cam and 142 ms 7-cam on CARLA 1.0 Forward-Shading + tt-raster!
+            # Unload heavy foliage/particle layers while KEEPING buildings, props, bridges, guardrails/walls,
+            # street lights, road markings, blue sky & vehicles -> rich city scenery at fast closed-loop FPS!
             for layer in (
                 carla.MapLayer.Foliage,
                 carla.MapLayer.Particles,
                 carla.MapLayer.Decals,
-                carla.MapLayer.Walls,
-                carla.MapLayer.StreetLights,
             ):
                 try:
                     world.unload_map_layer(layer)
@@ -1377,9 +1578,15 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         tm.set_synchronous_mode(True)
         tm.set_global_distance_to_leading_vehicle(3.0)
 
-        # Rank highway spawn points & spawn ego vehicle
+        # Rank multi-lane highway spawn points preferring downtown building-lined stretches & smooth sweeping curves
         all_spawns = carla_map.get_spawn_points()
-        hw_spawns = _select_highway_spawns(carla_map, all_spawns)
+        bldg_xy: List[Tuple[float, float]] = []
+        try:
+            for bb in world.get_level_bbs(carla.CityObjectLabel.Buildings):
+                bldg_xy.append((float(bb.location.x), float(bb.location.y)))
+        except Exception:  # noqa: BLE001
+            bldg_xy = []
+        hw_spawns = _select_highway_spawns(carla_map, all_spawns, building_xy=bldg_xy)
         if not hw_spawns:
             raise RuntimeError("No spawn points returned by CARLA map")
         spawn_cursor = int(args.spawn_index) % len(hw_spawns) if args.spawn_index >= 0 else 0
@@ -1396,6 +1603,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ego_bp = bp_lib.filter("vehicle.*")[0]
         if ego_bp.has_attribute("role_name"):
             ego_bp.set_attribute("role_name", "hero")
+        if ego_bp.has_attribute("color"):
+            ego_bp.set_attribute("color", "28,82,175")
 
         ego = None
         for attempt in range(len(hw_spawns)):
@@ -1486,7 +1695,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ego_ae.set_target_velocity(carla.Vector3D(fwd_ae.x * ae_init_roll_mps, fwd_ae.y * ae_init_roll_mps, 0.0))
             node.get_logger().info(f"Spawned Dual-Ego #2 {ego_ae.type_id} alongside Ego#1 (v0={ae_init_roll_mps:.1f} m/s)")
 
-        # Spawn optional AI traffic vehicles: prefer verified low-poly UE4 blueprints (~0 ms/car)
+        # Spawn lively bidirectional AI traffic using verified ~0 ms/car low-poly UE4 blueprints + vivid paint colors!
         npc_bps = []
         for cand_id in FAST_UE4_NPC_IDS:
             m = bp_lib.filter(cand_id)
@@ -1494,51 +1703,113 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 npc_bps.append(m[0])
         if not npc_bps:
             npc_bps = [b for b in bp_lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
+
+        def _try_spawn_npc(tf_npc: Any, init_v: float = 10.5) -> bool:
+            nonlocal npc_count
+            if npc_count >= int(args.traffic):
+                return False
+            bp_n = npc_bps[npc_count % len(npc_bps)]
+            if bp_n.has_attribute("role_name"):
+                bp_n.set_attribute("role_name", "autopilot")
+            if bp_n.has_attribute("color"):
+                bp_n.set_attribute("color", VIVID_NPC_COLORS[npc_count % len(VIVID_NPC_COLORS)])
+            npc = world.try_spawn_actor(bp_n, tf_npc)
+            if npc is None:
+                return False
+            npc.set_autopilot(True, int(args.tm_port))
+            try:
+                tm.auto_lane_change(npc, False)
+                tm.vehicle_percentage_speed_difference(npc, float(-10 + (npc_count % 5) * 6))
+            except Exception:  # noqa: BLE001
+                pass
+            fwd_n = tf_npc.get_forward_vector()
+            npc.set_target_velocity(carla.Vector3D(fwd_n.x * init_v, fwd_n.y * init_v, 0.0))
+            spawned_actors.append(npc)
+            npc_count += 1
+            return True
+
         npc_count = 0
         ego_wp0 = carla_map.get_waypoint(hw_spawns[spawn_cursor].location, project_to_road=True)
         if ego_wp0 is not None and int(args.traffic) > 0:
-            ahead_candidates: List[Any] = []
-            for dist_step, lane_shift in ((80.0, 1), (105.0, 0), (135.0, -1), (165.0, 1)):
-                nx = ego_wp0.next(dist_step)
-                if not nx:
-                    continue
-                w = nx[0]
-                if lane_shift < 0 and w.get_left_lane() and w.get_left_lane().lane_id * w.lane_id > 0:
-                    w = w.get_left_lane()
-                elif lane_shift > 0 and w.get_right_lane() and w.get_right_lane().lane_id * w.lane_id > 0:
-                    w = w.get_right_lane()
+            # 1) Dense multi-lane same-direction highway pack ahead of Ego #1 & #2 (45 m .. 480 m)
+            pack_slots = (
+                (48.0, 1), (62.0, -1), (78.0, 0), (96.0, 2),
+                (116.0, -1), (138.0, 1), (160.0, 0), (186.0, -2),
+                (215.0, 1), (245.0, -1), (280.0, 0), (318.0, 1),
+                (360.0, -1), (410.0, 0), (460.0, 1),
+            )
+            cur_w = ego_wp0
+            traced_m = 0.0
+            slot_idx = 0
+            while slot_idx < len(pack_slots) and npc_count < int(args.traffic):
+                target_d, lane_shift = pack_slots[slot_idx]
+                while traced_m < target_d:
+                    nx = cur_w.next(4.0)
+                    if not nx:
+                        break
+                    cy = math.radians(cur_w.transform.rotation.yaw)
+                    cur_w = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
+                    traced_m += 4.0
+                if traced_m < target_d - 2.0:
+                    break
+                w = cur_w
+                steps_l = abs(lane_shift)
+                for _ in range(steps_l):
+                    nxt_l = w.get_left_lane() if lane_shift < 0 else w.get_right_lane()
+                    if nxt_l is not None and nxt_l.lane_type == w.lane_type and nxt_l.lane_id * w.lane_id > 0:
+                        w = nxt_l
                 t_npc = carla.Transform(
                     carla.Location(x=w.transform.location.x, y=w.transform.location.y, z=w.transform.location.z + 0.4),
                     w.transform.rotation,
                 )
-                ahead_candidates.append(t_npc)
-            for t_npc in ahead_candidates:
+                _try_spawn_npc(t_npc, init_v=10.5 + (slot_idx % 3) * 1.2)
+                slot_idx += 1
+
+            # 2) Oncoming carriageway traffic (visible in front & left surround cameras!)
+            cur_o = ego_wp0
+            traced_o = 0.0
+            for d_on, lat_step in ((55.0, 1), (95.0, 2), (140.0, 1), (190.0, 2), (245.0, 1), (305.0, 2), (370.0, 1), (430.0, 2)):
                 if npc_count >= int(args.traffic):
                     break
-                bp_n = npc_bps[npc_count % len(npc_bps)]
-                if bp_n.has_attribute("role_name"):
-                    bp_n.set_attribute("role_name", "autopilot")
-                npc = world.try_spawn_actor(bp_n, t_npc)
-                if npc is not None:
-                    npc.set_autopilot(True, int(args.tm_port))
-                    fwd_n = t_npc.get_forward_vector()
-                    npc.set_target_velocity(carla.Vector3D(fwd_n.x * 10.0, fwd_n.y * 10.0, 0.0))
-                    spawned_actors.append(npc)
-                    npc_count += 1
+                while traced_o < d_on:
+                    nx = cur_o.next(5.0)
+                    if not nx:
+                        break
+                    cy = math.radians(cur_o.transform.rotation.yaw)
+                    cur_o = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
+                    traced_o += 5.0
+                # Step across the median to find the oncoming driving lane (opposite lane_id sign)
+                yaw_r = math.radians(cur_o.transform.rotation.yaw)
+                # Left vector in CARLA LH (+yaw is right -> left is yaw - 90 deg)
+                lx_c = math.cos(yaw_r - math.pi * 0.5)
+                ly_c = math.sin(yaw_r - math.pi * 0.5)
+                for probe_m in (12.0, 16.0, 20.0, 24.0):
+                    loc_p = carla.Location(
+                        x=cur_o.transform.location.x + probe_m * lx_c,
+                        y=cur_o.transform.location.y + probe_m * ly_c,
+                        z=cur_o.transform.location.z,
+                    )
+                    wp_opp = carla_map.get_waypoint(loc_p, project_to_road=True)
+                    if wp_opp is not None and wp_opp.lane_type == cur_o.lane_type:
+                        dy_opp = abs(XODR.wrap_pi(math.radians(wp_opp.transform.rotation.yaw) - yaw_r))
+                        if dy_opp > 2.3:
+                            if lat_step == 2 and wp_opp.get_right_lane() and wp_opp.get_right_lane().lane_id * wp_opp.lane_id > 0:
+                                wp_opp = wp_opp.get_right_lane()
+                            t_opp = carla.Transform(
+                                carla.Location(x=wp_opp.transform.location.x, y=wp_opp.transform.location.y, z=wp_opp.transform.location.z + 0.4),
+                                wp_opp.transform.rotation,
+                            )
+                            _try_spawn_npc(t_opp, init_v=11.0)
+                            break
+
+        # 3) Fill any remaining traffic slots around the downtown/highway spawns
         for sp_idx, sp in enumerate(hw_spawns):
             if npc_count >= int(args.traffic):
                 break
             if sp_idx == spawn_cursor:
                 continue
-            bp_n = npc_bps[npc_count % len(npc_bps)]
-            if bp_n.has_attribute("role_name"):
-                bp_n.set_attribute("role_name", "autopilot")
-            npc = world.try_spawn_actor(bp_n, sp)
-            if npc is not None:
-                npc.set_autopilot(True, int(args.tm_port))
-                spawned_actors.append(npc)
-                npc_count += 1
-        node.get_logger().info(f"Spawned {npc_count} Traffic Manager NPC vehicles")
+            _try_spawn_npc(sp, init_v=10.5)
+        node.get_logger().info(f"Spawned {npc_count} vivid-color Traffic Manager NPC vehicles (same-dir + oncoming)")
 
         # Attach cameras & collision sensor
         ae_stride = max(1, int(round(1.0 / max(1e-3, float(args.delta) * float(args.ae_hz)))))
@@ -1583,6 +1854,22 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             # while the 5 side/rear cameras run at 2 Hz (`ae_tick_s`) for AutoE2E Chip 1 (still only 7 cameras total!).
             c_tick = 0.0 if (is_dual_ego and cname == "front") else ae_tick_s
             _, q_ae[cname] = _spawn_rgb(ae_rig[cname], sensor_tick=c_tick, parent_actor=ego_ae)
+
+        # Build zero-GPU-cost 360-deg sunlit cumulus & cirrus sky dome compositor locked to world yaw across all 7 cameras
+        sky_comp: Optional[_SkyDomeCompositor] = None
+        if not getattr(args, "no_sky_dome", False):
+            sky_comp = _SkyDomeCompositor(dome_w=1024, dome_h=256, max_el_deg=48.0, seed=7)
+            sky_comp.register_camera(
+                "vp_front", int(vp_spec["width"]), int(vp_spec["height"]),
+                float(vp_spec["fov_deg"]), float(vp_spec.get("yaw", 0.0)), float(vp_spec.get("pitch", 0.0)),
+            )
+            for cname in RL.AE_CAMERAS:
+                sp_c = ae_rig[cname]
+                sky_comp.register_camera(
+                    f"ae_{cname}", int(sp_c["width"]), int(sp_c["height"]),
+                    float(sp_c["fov_deg"]), float(sp_c.get("yaw", 0.0)), float(sp_c.get("pitch", 0.0)),
+                )
+            node.get_logger().info("Initialized 360-deg world-locked sunlit cloud sky dome compositor (7 cameras)")
 
         # Calibrate Ego #2's front display viewport (no crop needed when already widescreen >= 1.75:1, e.g. 512x272!)
         ae_f_sp = ae_rig["front"]
@@ -1823,7 +2110,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
             # Capture VisionPilot front image (every tick on Ego #1)
             vp_img = _wait_frame(q_vp, world_frame)
-            vp_jpg = _carla_bgra_to_jpeg(vp_img, quality=88)
+            vp_jpg = _carla_bgra_to_jpeg(vp_img, quality=88, sky_comp=sky_comp, cam_name="vp_front", ego_yaw_flu=yaw_flu)
             slot = total_tick % ring_slots
             vp_path = ram_dir / f"vp_front_{slot:03d}.jpg"
             _atomic_write_bytes(vp_path, vp_jpg)
@@ -1834,15 +2121,21 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             if is_dual_ego:
                 ae_front_img_10hz = _wait_frame(q_ae["front"], world_frame, timeout_s=15.0)
                 if ae_front_is_wide:
-                    ae_raw_front_jpg = _carla_bgra_to_jpeg(ae_front_img_10hz, quality=86)
+                    ae_raw_front_jpg = _carla_bgra_to_jpeg(
+                        ae_front_img_10hz, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=ae_yaw,
+                    )
                     ae_raw_front_path = ram_dir / f"ae_front_{slot:03d}.jpg"
                     _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
                     ae_disp_front_path = ae_raw_front_path
                 else:
-                    ae_disp_jpg = _carla_bgra_center_crop_2to1_jpeg(ae_front_img_10hz, quality=86)
+                    ae_disp_jpg = _carla_bgra_center_crop_2to1_jpeg(
+                        ae_front_img_10hz, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=ae_yaw,
+                    )
                     ae_disp_front_path = ram_dir / f"ae_disp_{slot:03d}.jpg"
                     _atomic_write_bytes(ae_disp_front_path, ae_disp_jpg)
-                    ae_raw_front_jpg = _carla_bgra_to_jpeg(ae_front_img_10hz, quality=85)
+                    ae_raw_front_jpg = _carla_bgra_to_jpeg(
+                        ae_front_img_10hz, quality=85, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=ae_yaw,
+                    )
                     ae_raw_front_path = ram_dir / f"ae_front_{slot:03d}.jpg"
                     _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
                 if latest_surround_paths:
@@ -1872,7 +2165,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         cur_sur_paths["front"] = str(ram_dir / f"ae_front_{slot:03d}.jpg")
                         continue
                     s_img = probe_img if cname == probe_cam else _wait_frame(q_ae[cname], world_frame, timeout_s=15.0)
-                    s_jpg = _carla_bgra_to_jpeg(s_img, quality=85)
+                    s_jpg = _carla_bgra_to_jpeg(
+                        s_img, quality=85, sky_comp=sky_comp, cam_name=f"ae_{cname}", ego_yaw_flu=ae_yaw,
+                    )
                     sp_file = ram_dir / f"ae_{cname}_{slot:03d}.jpg"
                     _atomic_write_bytes(sp_file, s_jpg)
                     cur_sur_paths[cname] = str(sp_file)
@@ -2155,10 +2450,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--toggle-sec", type=float, default=30.0,
                     help="Wall-clock seconds per driver phase when --driver auto-toggle (default: 30.0)")
     ap.add_argument("--target-speed", type=float, default=14.0, help="Cruise target speed in m/s (default: 14.0)")
-    ap.add_argument("--traffic", type=int, default=12, help="Number of CARLA Traffic Manager NPC vehicles")
+    ap.add_argument("--traffic", type=int, default=24, help="Number of CARLA Traffic Manager NPC vehicles (default: 24)")
     ap.add_argument("--spawn-index", type=int, default=-1, help="Explicit highway spawn index (-1 = auto)")
     ap.add_argument("--postprocess", action="store_true", help="Enable UE5 camera postprocess effects")
-    ap.add_argument("--unload-foliage", action="store_true", help="Unload Foliage/Particles/Decals layers for max FPS")
+    ap.add_argument("--unload-foliage", action="store_true", help="Unload Foliage/Particles/Decals layers for max FPS (keeps buildings/walls/streetlights)")
+    ap.add_argument("--no-sky-dome", action="store_true", help="Disable 360-deg sunlit cloud sky dome compositing")
     ap.add_argument("--cam-preset", choices=("fast", "full"), default="fast",
                     help="Camera resolution preset: fast (640x320 VP + 512/384 AE, ~8 FPS) or full (1024x512 + 1024/512)")
     ap.add_argument("--ram-dir", default="/tmp/ces_carla_ram", help="Ring-buffer directory for live JPEGs/NPZ")

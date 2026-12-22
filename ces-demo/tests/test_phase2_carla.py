@@ -518,6 +518,20 @@ class TestClosedLoopController(unittest.TestCase):
         self.assertNotIn("KITScenes", ae_cl)
         self.assertNotIn("logged GT", ae_cl)
 
+        # Verify 360-deg sunlit cloud sky dome compositor replaces upper sky while preserving dark buildings & road
+        if np is not None:
+            sky_c = CLP._SkyDomeCompositor(dome_w=256, dome_h=64, max_el_deg=48.0, seed=7)
+            sky_c.register_camera("vp_front", 128, 64, 54.0, 0.0, 0.0)
+            synth = np.zeros((64, 128, 3), dtype=np.uint8)
+            synth[:32, :] = (145, 132, 120)   # flat CARLA blue-tinted sky (B > R + 6)
+            synth[32:, :] = (70, 72, 74)      # asphalt road
+            synth[10:32, 50:78] = (42, 46, 54)  # dark building silhouette rising into sky
+            out_sky = sky_c.composite_bgr("vp_front", synth, ego_yaw_flu=0.5)
+            # Upper sky changed (blue sunlit clouds added), building & road untouched!
+            self.assertGreater(float(np.abs(out_sky[:8, :30].astype(float) - synth[:8, :30].astype(float)).mean()), 15.0)
+            self.assertLess(float(np.abs(out_sky[15:30, 56:72].astype(float) - synth[15:30, 56:72].astype(float)).mean()), 1.0)
+            self.assertTrue(np.array_equal(out_sky[36:, :], synth[36:, :]))
+
         # Runtime auto-toggle driver switch resets speed PID cleanly
         c70.set_driver("autoe2e")
         self.assertEqual(c70.driver, "autoe2e")
