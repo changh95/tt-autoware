@@ -685,6 +685,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         target_speed_mps=args.target_speed,
         dt_s=args.delta,
         max_offroad_m=args.max_offroad_m,
+        stale_timeout_s=8.0,
     )
 
     rclpy.init(args=sys.argv)
@@ -903,7 +904,11 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         spawned_actors.append(ego)
         if args.driver == "autopilot":
             ego.set_autopilot(True, int(args.tm_port))
-        node.get_logger().info(f"Spawned ego {ego.type_id} at highway spawn #{spawn_cursor}")
+        init_roll_mps = min(10.0, 0.7 * float(args.target_speed)) if args.driver == "autoe2e" else 0.0
+        if init_roll_mps > 0.0:
+            fwd = hw_spawns[spawn_cursor].get_forward_vector()
+            ego.set_target_velocity(carla.Vector3D(fwd.x * init_roll_mps, fwd.y * init_roll_mps, 0.0))
+        node.get_logger().info(f"Spawned ego {ego.type_id} at highway spawn #{spawn_cursor} (v0={init_roll_mps:.1f} m/s)")
 
         # Spawn optional AI traffic vehicles on other spawn points
         npc_bps = [b for b in bp_lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
@@ -925,7 +930,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
         # Attach cameras & collision sensor
         ae_stride = max(1, int(round(1.0 / max(1e-3, float(args.delta) * float(args.ae_hz)))))
-        ae_tick_s = ae_stride * float(args.delta)
+        # Tiny epsilon keeps CARLA's remainder-preserving float32 sensor_tick aligned to ae_stride ticks
+        # while the loop below detects AE frames dynamically so phase drift can never time out.
+        ae_tick_s = max(0.0, ae_stride * float(args.delta) - 1e-4) if ae_stride > 1 else 0.0
         pp_val = "True" if args.postprocess else "False"
 
         def _spawn_rgb(spec: Mapping[str, Any], sensor_tick: float) -> Tuple[Any, queue.Queue]:
@@ -973,7 +980,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         col_sensor.listen(_on_col)
         spawned_actors.append(col_sensor)
 
-        def _wait_frame(q: queue.Queue, target_frame: int, timeout_s: float = 10.0) -> Any:
+        def _wait_frame(q: queue.Queue, target_frame: int, timeout_s: float = 30.0) -> Any:
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline and not stop_evt.is_set():
                 rem = max(0.05, deadline - time.monotonic())
@@ -995,7 +1002,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         ring_slots = 64
         ego_hist_ring: Deque[Tuple[float, float, float, float]] = deque(maxlen=64)
         pose_ring: Deque[Tuple[float, float, float]] = deque(maxlen=64)
-        prev_speed = 0.0
+        prev_speed = init_roll_mps
+        if init_roll_mps > 0.0:
+            for _ in range(64):
+                ego_hist_ring.append((init_roll_mps, 0.0, 0.0, 0.0))
         latest_surround_paths: Dict[str, str] = {}
         label = f"CARLA Closed-Loop [{args.driver}]"
         stream_id = f"carla_{scene_name}_ep{episode}"
@@ -1009,6 +1019,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 break
             t_tick0 = time.monotonic()
             world_frame = world.tick()
+            world_tick_ms = (time.monotonic() - t_tick0) * 1e3
 
             # Read ego kinematics (CARLA LH -> Autoware FLU)
             tf_c = ego.get_transform()
@@ -1046,13 +1057,27 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             vp_path = ram_dir / f"vp_front_{slot:03d}.jpg"
             _atomic_write_bytes(vp_path, vp_jpg)
 
-            # Capture 6 surround images & rasterize OpenDRIVE HD map on AutoE2E ticks (2 Hz)
-            is_ae_tick = (ep_tick % ae_stride == 0)
+            # Dynamically detect whether CARLA rendered the 6 surround cameras on this world_frame
+            # (immune to CARLA's float32 sensor_tick remainder drift and episode respawns).
+            def _try_get_frame(q: queue.Queue, target_frame: int, wait_s: float) -> Optional[Any]:
+                deadline = time.monotonic() + wait_s
+                while True:
+                    rem = deadline - time.monotonic()
+                    try:
+                        img = q.get(timeout=max(0.0, rem)) if rem > 0.0 else q.get_nowait()
+                    except queue.Empty:
+                        return None
+                    if img.frame >= target_frame:
+                        return img
+
+            front_wait_s = 0.25 if (total_tick == 0 or world_tick_ms > 550.0 or (total_tick % ae_stride == 0)) else 0.01
+            ae_front_img = _try_get_frame(q_ae["front"], world_frame, front_wait_s)
+            is_ae_tick = ae_front_img is not None
             step_npz_path: Optional[Path] = None
             if is_ae_tick:
                 cur_sur_paths: Dict[str, str] = {}
                 for cname in RL.AE_CAMERAS:
-                    s_img = _wait_frame(q_ae[cname], world_frame)
+                    s_img = ae_front_img if cname == "front" else _wait_frame(q_ae[cname], world_frame, timeout_s=15.0)
                     s_jpg = _carla_bgra_to_jpeg(s_img, quality=85)
                     sp_file = ram_dir / f"ae_{cname}_{slot:03d}.jpg"
                     _atomic_write_bytes(sp_file, s_jpg)
@@ -1062,7 +1087,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 step_npz_path = ram_dir / f"ae_step_{slot:03d}.npz"
                 _atomic_save_npz(step_npz_path, mc, rm)
             else:
-                # Drain any queued surround frames on intermediate ticks
+                # Drain any stale queued surround frames on intermediate ticks
                 for cname in RL.AE_CAMERAS:
                     while not q_ae[cname].empty():
                         try:
@@ -1170,12 +1195,19 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 spawn_cursor = (spawn_cursor + 1) % len(hw_spawns)
                 next_sp = hw_spawns[spawn_cursor]
                 ego.set_transform(next_sp)
-                ego.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+                if init_roll_mps > 0.0:
+                    fwd_r = next_sp.get_forward_vector()
+                    ego.set_target_velocity(carla.Vector3D(fwd_r.x * init_roll_mps, fwd_r.y * init_roll_mps, 0.0))
+                else:
+                    ego.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
                 ego.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
                 controller.reset()
                 ego_hist_ring.clear()
+                if init_roll_mps > 0.0:
+                    for _ in range(64):
+                        ego_hist_ring.append((init_roll_mps, 0.0, 0.0, 0.0))
                 pose_ring.clear()
-                prev_speed = 0.0
+                prev_speed = init_roll_mps
                 episode += 1
                 ep_tick = 0
                 stream_id = f"carla_{scene_name}_ep{episode}"
