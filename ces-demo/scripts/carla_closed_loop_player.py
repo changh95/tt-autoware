@@ -107,16 +107,20 @@ FAST_UE4_NPC_IDS: Tuple[str, ...] = (
 
 # Diverse realistic daylight automotive paint colors (R,G,B) so NPC traffic stands out vividly
 VIVID_NPC_COLORS: Tuple[str, ...] = (
-    "240,242,245",  # pearl white
-    "182,190,200",  # metallic silver
-    "185,26,32",    # crimson red
-    "28,82,175",    # cobalt blue
-    "235,188,18",   # taxi yellow
-    "30,115,62",    # emerald green
-    "96,106,120",   # steel gray
-    "135,24,48",    # burgundy
-    "46,125,165",   # ocean blue
-    "218,118,28",   # burnt orange
+    "242,244,248",  # pearl white
+    "195,28,34",    # crimson red
+    "28,86,185",    # cobalt blue
+    "240,192,20",   # taxi yellow
+    "184,192,202",  # metallic silver
+    "32,124,68",    # emerald green
+    "226,120,26",   # burnt orange
+    "38,148,188",   # bright cyan
+    "142,24,52",    # burgundy
+    "98,108,124",   # steel gray
+    "232,168,36",   # sunset gold
+    "104,54,158",   # royal purple
+    "76,142,58",    # olive lime
+    "218,62,92",    # coral red
 )
 
 
@@ -1703,7 +1707,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
         tm = client.get_trafficmanager(int(args.tm_port))
         tm.set_synchronous_mode(True)
-        tm.set_global_distance_to_leading_vehicle(3.0)
+        tm.set_global_distance_to_leading_vehicle(2.5)
 
         # Rank multi-lane highway spawn points preferring downtown building-lined stretches & smooth sweeping curves
         all_spawns = carla_map.get_spawn_points()
@@ -1822,9 +1826,16 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ego_ae.set_target_velocity(carla.Vector3D(fwd_ae.x * ae_init_roll_mps, fwd_ae.y * ae_init_roll_mps, 0.0))
             node.get_logger().info(f"Spawned Dual-Ego #2 {ego_ae.type_id} alongside Ego#1 (v0={ae_init_roll_mps:.1f} m/s)")
 
-        # Spawn lively bidirectional AI traffic using verified ~0 ms/car low-poly UE4 blueprints + vivid paint colors!
+        # Spawn dense bidirectional AI traffic using verified ultra-fast low-poly UE4 blueprints + vivid paint colors!
+        # Weight 2:2:1 toward mustang (+1.2ms) & audi.tt (+2.3ms) vs impala (+3.7ms) for high car density at fast FPS.
         npc_bps = []
-        for cand_id in FAST_UE4_NPC_IDS:
+        for cand_id in (
+            "vehicle.ue4.ford.mustang",
+            "vehicle.ue4.audi.tt",
+            "vehicle.ue4.ford.mustang",
+            "vehicle.ue4.audi.tt",
+            "vehicle.ue4.chevrolet.impala",
+        ):
             m = bp_lib.filter(cand_id)
             if m:
                 npc_bps.append(m[0])
@@ -1834,7 +1845,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         npc_actors: List[Any] = []
         npc_stuck_ticks: Dict[int, int] = {}
 
-        def _try_spawn_npc(tf_npc: Any, init_v: float = 10.5) -> bool:
+        def _try_spawn_npc(tf_npc: Any, init_v: float = 11.5) -> bool:
             nonlocal npc_count
             if npc_count >= int(args.traffic):
                 return False
@@ -1850,7 +1861,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             try:
                 tm.auto_lane_change(npc, False)
                 tm.ignore_lights_percentage(npc, 100.0)
-                tm.vehicle_percentage_speed_difference(npc, float(-12 + (npc_count % 6) * 7))
+                # Brisk highway flow (-38%..-2% speed diff -> ~10.5..14.5 m/s) so dense lanes never crawl
+                tm.vehicle_percentage_speed_difference(npc, float(-38 + (npc_count % 7) * 6))
             except Exception:  # noqa: BLE001
                 pass
             fwd_n = tf_npc.get_forward_vector()
@@ -1860,60 +1872,101 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             npc_count += 1
             return True
 
+        def _same_dir_lanes(base_wp: Any) -> List[Any]:
+            lanes = [base_wp]
+            cur_l = base_wp
+            for _ in range(3):
+                nl = cur_l.get_left_lane()
+                if nl is None or nl.lane_type != base_wp.lane_type or nl.lane_id * base_wp.lane_id <= 0:
+                    break
+                lanes.insert(0, nl)
+                cur_l = nl
+            cur_r = base_wp
+            for _ in range(3):
+                nr = cur_r.get_right_lane()
+                if nr is None or nr.lane_type != base_wp.lane_type or nr.lane_id * base_wp.lane_id <= 0:
+                    break
+                lanes.append(nr)
+                cur_r = nr
+            return lanes
+
         npc_count = 0
+        target_traffic = int(args.traffic)
         ego_wp0 = carla_map.get_waypoint(hw_spawns[spawn_cursor].location, project_to_road=True)
-        if ego_wp0 is not None and int(args.traffic) > 0:
-            # 1) Dense multi-lane same-direction highway pack ahead of Ego #1 & #2 (32 m .. 540 m)
-            pack_slots = (
-                (34.0, 1), (46.0, -1), (60.0, 0), (76.0, 1),
-                (92.0, -1), (110.0, 0), (130.0, 1), (152.0, -1),
-                (176.0, 0), (202.0, 1), (230.0, -1), (260.0, 0),
-                (295.0, 1), (332.0, -1), (372.0, 0), (415.0, 1),
-                (460.0, -1), (510.0, 0),
-            )
+        if ego_wp0 is not None and target_traffic > 0:
+            # 1) Dense multi-lane same-direction highway pack ahead (20 m .. 950 m, up to ~60% of total traffic)
+            fwd_quota = max(1, int(round(target_traffic * 0.60)))
             cur_w = ego_wp0
             traced_m = 0.0
-            slot_idx = 0
-            while slot_idx < len(pack_slots) and npc_count < int(args.traffic):
-                target_d, lane_shift = pack_slots[slot_idx]
-                while traced_m < target_d:
-                    nx = cur_w.next(4.0)
+            step_i = 0
+            while npc_count < fwd_quota and traced_m < 960.0:
+                next_d = 22.0 + step_i * 15.0
+                while traced_m < next_d:
+                    nx = cur_w.next(3.0)
                     if not nx:
                         break
                     cy = math.radians(cur_w.transform.rotation.yaw)
                     cur_w = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
-                    traced_m += 4.0
-                if traced_m < target_d - 2.0:
+                    traced_m += 3.0
+                if traced_m < next_d - 2.0:
                     break
-                w = cur_w
-                steps_l = abs(lane_shift)
-                for _ in range(steps_l):
-                    nxt_l = w.get_left_lane() if lane_shift < 0 else w.get_right_lane()
-                    if nxt_l is not None and nxt_l.lane_type == w.lane_type and nxt_l.lane_id * w.lane_id > 0:
-                        w = nxt_l
-                t_npc = carla.Transform(
+                lanes = _same_dir_lanes(cur_w)
+                # Spawn 1 or 2 staggered cars per longitudinal slice across outer/middle/inner lanes!
+                n_lanes = len(lanes)
+                lane_idxs = [step_i % n_lanes]
+                if n_lanes >= 3 and (step_i % 2 == 0):
+                    lane_idxs.append((step_i + 2) % n_lanes)
+                for li in lane_idxs:
+                    if npc_count >= fwd_quota:
+                        break
+                    w = lanes[li]
+                    t_npc = carla.Transform(
+                        carla.Location(x=w.transform.location.x, y=w.transform.location.y, z=w.transform.location.z + 0.4),
+                        w.transform.rotation,
+                    )
+                    _try_spawn_npc(t_npc, init_v=10.5 + ((step_i + li) % 4) * 1.0)
+                step_i += 1
+
+            # 2) Flanking rear traffic (-22 m .. -180 m) so all 6 AutoE2E surround cameras are bustling!
+            rear_quota = min(target_traffic, npc_count + max(2, int(round(target_traffic * 0.15))))
+            cur_b = ego_wp0
+            traced_b = 0.0
+            b_i = 0
+            while npc_count < rear_quota and traced_b < 200.0:
+                next_b = 24.0 + b_i * 18.0
+                while traced_b < next_b:
+                    pvs = cur_b.previous(3.0)
+                    if not pvs:
+                        break
+                    cy = math.radians(cur_b.transform.rotation.yaw)
+                    cur_b = min(pvs, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
+                    traced_b += 3.0
+                if traced_b < next_b - 2.0:
+                    break
+                lanes_b = _same_dir_lanes(cur_b)
+                w = lanes_b[b_i % len(lanes_b)]
+                t_b = carla.Transform(
                     carla.Location(x=w.transform.location.x, y=w.transform.location.y, z=w.transform.location.z + 0.4),
                     w.transform.rotation,
                 )
-                _try_spawn_npc(t_npc, init_v=9.5 + (slot_idx % 4) * 1.1)
-                slot_idx += 1
+                _try_spawn_npc(t_b, init_v=11.0 + (b_i % 3) * 0.8)
+                b_i += 1
 
-            # 2) Oncoming carriageway traffic (visible in front & left surround cameras!)
+            # 3) Dense oncoming carriageway traffic across all oncoming lanes (28 m .. 900 m)
             cur_o = ego_wp0
             traced_o = 0.0
-            for d_on, lat_step in (
-                (40.0, 1), (72.0, 2), (105.0, 1), (140.0, 2), (178.0, 1),
-                (218.0, 2), (260.0, 1), (305.0, 2), (355.0, 1), (405.0, 2), (460.0, 1),
-            ):
-                if npc_count >= int(args.traffic):
-                    break
-                while traced_o < d_on:
-                    nx = cur_o.next(5.0)
+            o_i = 0
+            while npc_count < target_traffic and traced_o < 920.0:
+                next_o = 28.0 + o_i * 22.0
+                while traced_o < next_o:
+                    nx = cur_o.next(4.0)
                     if not nx:
                         break
                     cy = math.radians(cur_o.transform.rotation.yaw)
                     cur_o = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
-                    traced_o += 5.0
+                    traced_o += 4.0
+                if traced_o < next_o - 2.0:
+                    break
                 yaw_r = math.radians(cur_o.transform.rotation.yaw)
                 lx_c = math.cos(yaw_r - math.pi * 0.5)
                 ly_c = math.sin(yaw_r - math.pi * 0.5)
@@ -1927,39 +1980,42 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     if wp_opp is not None and wp_opp.lane_type == cur_o.lane_type:
                         dy_opp = abs(XODR.wrap_pi(math.radians(wp_opp.transform.rotation.yaw) - yaw_r))
                         if dy_opp > 2.3:
-                            if lat_step == 2 and wp_opp.get_right_lane() and wp_opp.get_right_lane().lane_id * wp_opp.lane_id > 0:
-                                wp_opp = wp_opp.get_right_lane()
+                            opp_lanes = _same_dir_lanes(wp_opp)
+                            w_o = opp_lanes[o_i % len(opp_lanes)]
                             t_opp = carla.Transform(
-                                carla.Location(x=wp_opp.transform.location.x, y=wp_opp.transform.location.y, z=wp_opp.transform.location.z + 0.4),
-                                wp_opp.transform.rotation,
+                                carla.Location(x=w_o.transform.location.x, y=w_o.transform.location.y, z=w_o.transform.location.z + 0.4),
+                                w_o.transform.rotation,
                             )
-                            _try_spawn_npc(t_opp, init_v=10.5)
+                            _try_spawn_npc(t_opp, init_v=11.5)
                             break
+                o_i += 1
 
-        # 3) Fill any remaining traffic slots around the ring-highway spawns
+        # 4) Fill any remaining traffic slots around the ring-highway spawns
         for sp_idx, sp in enumerate(hw_spawns):
-            if npc_count >= int(args.traffic):
+            if npc_count >= target_traffic:
                 break
             if sp_idx == spawn_cursor:
                 continue
-            _try_spawn_npc(sp, init_v=10.5)
-        node.get_logger().info(f"Spawned {npc_count} vivid-color ring-highway Traffic Manager NPCs (with continuous recycler)")
+            _try_spawn_npc(sp, init_v=11.5)
+        node.get_logger().info(f"Spawned {npc_count}/{target_traffic} vivid-color ring-highway Traffic Manager NPCs (tight-bubble recycler)")
 
         _recycle_seq = 0
 
         def _recycle_distant_npcs() -> None:
-            """Keep bustling traffic ALWAYS visible around Ego #1 & Ego #2 during multi-hour exhibition runs!
-            Recycles any NPC that wandered > 210 m away, exited onto a side street, or gridlocked (> 9 s stopped)."""
+            """Keep dense bustling traffic ALWAYS around Ego #1 & Ego #2 during multi-hour exhibition runs!
+            Recycles any NPC that wandered > 165 m away, fell > 75 m behind both egos, or gridlocked."""
             nonlocal _recycle_seq
             if not npc_actors:
                 return
-            ref_locs = [ego.get_location()]
+            ref_tfs = [ego.get_transform()]
             if is_dual_ego:
-                ref_locs.append(ego_ae.get_location())
+                ref_tfs.append(ego_ae.get_transform())
+            ref_locs = [t.location for t in ref_tfs]
+            ref_fwds = [t.get_forward_vector() for t in ref_tfs]
             all_locs = [a.get_location() for a in npc_actors] + ref_locs
             recycled = 0
             for idx_n, npc in enumerate(npc_actors):
-                if recycled >= 4:
+                if recycled >= 10:
                     break
                 try:
                     nloc = npc.get_location()
@@ -1972,20 +2028,27 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 else:
                     npc_stuck_ticks[npc.id] = 0
                 d_min = min(math.hypot(float(nloc.x) - float(rl.x), float(nloc.y) - float(rl.y)) for rl in ref_locs)
-                if d_min < 210.0 and npc_stuck_ticks.get(npc.id, 0) < 3:
+                far_behind_all = all(
+                    (float(nloc.x) - float(rl.x)) * float(rf.x) + (float(nloc.y) - float(rl.y)) * float(rf.y) < -75.0
+                    for rl, rf in zip(ref_locs, ref_fwds)
+                )
+                if d_min < 165.0 and not far_behind_all and npc_stuck_ticks.get(npc.id, 0) < 3:
                     continue
-                # Pick an anchor ego (alternating between Ego#1 and Ego#2) and find an open ring-highway lane 60..175 m ahead!
+                # Alternate between Ego#1 and Ego#2: 55% same-dir ahead (55..150m), 30% oncoming ahead, 15% rear flanking
                 anchor_loc = ref_locs[_recycle_seq % len(ref_locs)]
-                want_oncoming = ((_recycle_seq % 3) == 2)
-                dist_ahead = 65.0 + float((_recycle_seq * 29) % 115)
-                lane_shift = (-1, 0, 1)[_recycle_seq % 3]
+                slot_mod = _recycle_seq % 20
+                want_oncoming = (11 <= slot_mod <= 16)
+                want_rear = (slot_mod >= 17)
+                dist_off = (35.0 + float((_recycle_seq * 17) % 45)) if want_rear else (58.0 + float((_recycle_seq * 23) % 95))
+                lane_pick = _recycle_seq
                 _recycle_seq += 1
                 wp_a = carla_map.get_waypoint(anchor_loc, project_to_road=True)
                 if wp_a is None:
                     continue
                 cur_r = wp_a
-                for _ in range(int(dist_ahead / 5.0)):
-                    nx = cur_r.next(5.0)
+                for _ in range(int(dist_off / 5.0)):
+                    step_fn = cur_r.previous if want_rear else cur_r.next
+                    nx = step_fn(5.0)
                     if not nx:
                         break
                     cy = math.radians(cur_r.transform.rotation.yaw)
@@ -1994,33 +2057,32 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 if want_oncoming:
                     yr = math.radians(cur_r.transform.rotation.yaw)
                     lxc, lyc = math.cos(yr - math.pi * 0.5), math.sin(yr - math.pi * 0.5)
-                    for pm in (11.0, 15.0, 19.0):
+                    for pm in (10.0, 14.0, 18.0, 22.0):
                         lp = carla.Location(x=cur_r.transform.location.x + pm * lxc,
                                             y=cur_r.transform.location.y + pm * lyc,
                                             z=cur_r.transform.location.z)
                         wo = carla_map.get_waypoint(lp, project_to_road=True)
                         if wo is not None and wo.lane_type == cur_r.lane_type:
                             if abs(XODR.wrap_pi(math.radians(wo.transform.rotation.yaw) - yr)) > 2.3:
-                                target_wp = wo
+                                o_lanes = _same_dir_lanes(wo)
+                                target_wp = o_lanes[lane_pick % len(o_lanes)]
                                 break
                 else:
-                    w = cur_r
-                    if lane_shift < 0 and w.get_left_lane() and w.get_left_lane().lane_id * w.lane_id > 0:
-                        w = w.get_left_lane()
-                    elif lane_shift > 0 and w.get_right_lane() and w.get_right_lane().lane_id * w.lane_id > 0:
-                        w = w.get_right_lane()
-                    target_wp = w
+                    s_lanes = _same_dir_lanes(cur_r)
+                    target_wp = s_lanes[lane_pick % len(s_lanes)]
                 if target_wp is None:
                     continue
                 tx, ty, tz = float(target_wp.transform.location.x), float(target_wp.transform.location.y), float(target_wp.transform.location.z) + 0.4
-                # Require >= 20 m clearance from every other vehicle so teleports never cause collisions
-                if any((tx - float(ol.x)) ** 2 + (ty - float(ol.y)) ** 2 < 400.0 for ol in all_locs):
+                # Require >= 14 m clearance from other NPCs and >= 24 m from both Egos so teleports are seamless & safe
+                if any((tx - float(rl.x)) ** 2 + (ty - float(rl.y)) ** 2 < 576.0 for rl in ref_locs):
+                    continue
+                if any((tx - float(ol.x)) ** 2 + (ty - float(ol.y)) ** 2 < 196.0 for ol in all_locs):
                     continue
                 tf_new = carla.Transform(carla.Location(x=tx, y=ty, z=tz), target_wp.transform.rotation)
                 try:
                     npc.set_transform(tf_new)
                     fv = tf_new.get_forward_vector()
-                    v_roll = 10.0 + float((_recycle_seq % 3) * 1.2)
+                    v_roll = 11.0 + float((_recycle_seq % 4) * 0.9)
                     npc.set_target_velocity(carla.Vector3D(fv.x * v_roll, fv.y * v_roll, 0.0))
                     npc.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
                     npc_stuck_ticks[npc.id] = 0
@@ -2637,7 +2699,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     ae_stream_id = f"carla_{scene_name}_ae_ep{ae_episode}"
                 else:
                     ae_ep_tick += 1
-            if total_tick > 0 and (total_tick % 30 == 0):
+            if total_tick > 0 and (total_tick % 15 == 0):
                 _recycle_distant_npcs()
             total_tick += 1
 
