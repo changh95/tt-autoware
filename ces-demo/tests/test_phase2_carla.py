@@ -33,6 +33,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import carla_closed_loop_player as CLP  # noqa: E402
 import carla_xodr_rasterizer as XODR  # noqa: E402
+import ces_replay_node as RN  # noqa: E402
 import ces_rviz_lib as RL  # noqa: E402
 
 try:
@@ -537,6 +538,101 @@ class TestClosedLoopController(unittest.TestCase):
         self.assertEqual(c70.driver, "autoe2e")
         c70.set_driver("visionpilot")
         self.assertEqual(c70.driver, "visionpilot")
+
+    def test_visionpilot_live_damping_eliminates_camera_sway(self) -> None:
+        """Verify live VisionPilot pure-camera Pure-Pursuit + visual heading damping converges without oscillation
+        even with +-0.30 m noisy RANSAC x=0 CTE extrapolation and 1-tick transport delay."""
+        ctl = CLP.ClosedLoopController(driver="visionpilot", target_speed_mps=12.5, dt_s=0.1)
+        v, dt, L_wb = 12.5, 0.1, ctl.wheelbase_m
+        eff_max = ctl._effective_max_steer_rad(v)
+        y_lat, psi = -0.40, math.radians(3.5)
+        steer_q = [0.0, 0.0]
+        max_psi_steady = 0.0
+        max_y_steady = 0.0
+        for k in range(100):
+            t_s = 1.0 + k * dt
+            cte_true, hdg_true = -y_lat, -psi
+            # Realistic noisy x=0 CTE extrapolation (+-0.30 m alternating!) + clean mid-field centerline
+            noisy_cte = cte_true + (0.30 if (k % 2 == 0) else -0.30)
+            cline = [[0.0, noisy_cte]] + [[float(x), cte_true + hdg_true * x] for x in range(4, 36, 2)]
+            yaw_rate = v * (math.tan(-steer_q[0] * eff_max) / L_wb)
+            ctl.update_vp_stats(
+                {"vp_curv": 0.0, "vp_yaw_rad": hdg_true, "inliers": 24, "centerline_xy": cline},
+                now_s=t_s,
+            )
+            cmd = ctl.compute_control(
+                v, (0.0, 0.0, 0.0), yaw_rate_rad_s=yaw_rate,
+                lane_cte_flu=cte_true, route_hdg_err_flu=hdg_true, route_curv_flu=0.0, now_s=t_s,
+            )
+            steer_q.append(cmd.steer)
+            applied = steer_q.pop(0)
+            kappa = math.tan(-applied * eff_max) / L_wb
+            y_lat += v * math.sin(psi) * dt
+            psi += v * kappa * dt
+            if k >= 40:
+                max_psi_steady = max(max_psi_steady, abs(math.degrees(psi)))
+                max_y_steady = max(max_y_steady, abs(y_lat))
+        self.assertLess(max_psi_steady, 0.5, f"VP heading still oscillating: {max_psi_steady:.2f} deg")
+        self.assertLess(max_y_steady, 0.08, f"VP lateral error still swaying: {max_y_steady:.3f} m")
+
+        # VisionPilotSmoother must publish both `steer_wheel_deg` and `steering_wheel_deg`
+        sm = RL.VisionPilotSmoother()
+        out_sm = sm.update(
+            {"valid": True, "cte_m": 0.0, "yaw_rad": 0.0, "curvature_per_m": 0.015},
+            {"primary": None, "cut_in": False},
+            {"ready": False},
+        )
+        self.assertIn("steering_wheel_deg", out_sm)
+        self.assertAlmostEqual(out_sm["steering_wheel_deg"], out_sm["steer_wheel_deg"], places=6)
+        self.assertGreater(abs(out_sm["steering_wheel_deg"]), 15.0)
+
+    def test_autoe2e_realtime_trajectory_refinement_and_3d_road_z(self) -> None:
+        # 1) 3D road elevation profile interpolation on a -5 deg downhill ramp
+        prof = [[0.0, 0.0], [20.0, -1.5], [60.0, -5.5]]
+        self.assertAlmostEqual(RL._interp_road_z(0.0, prof), 0.0, places=4)
+        self.assertAlmostEqual(RL._interp_road_z(10.0, prof), -0.75, places=4)
+        self.assertAlmostEqual(RL._interp_road_z(40.0, prof), -3.5, places=4)
+        self.assertAlmostEqual(RL._interp_road_z(10.0, ()), 0.0, places=4)
+
+        # 2) Mock CARLA transform with pure z offset -> compute_road_z_profile
+        mock_tf = SimpleNamespace(get_inverse_matrix=lambda: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -10.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        zp = CLP.compute_road_z_profile(mock_tf, [(0.0, 0.0, 10.0), (20.0, 0.0, 8.5), (50.0, 0.0, 5.0)])
+        self.assertEqual(len(zp), 3)
+        self.assertAlmostEqual(zp[0][1], 0.0, places=3)
+        self.assertAlmostEqual(zp[2][1], -5.0, places=3)
+
+        # 3) Real-time receding-horizon refinement on a sharp right curve where stale 2 Hz raw plan drifts left
+        raw_straight = [[1.2 * k, 0.0, 0.0, 12.0, 0.0, 0.0] for k in range(1, 65)]
+        # Exact arc-length-parameterized circular right highway curve (R=125 m, kappa=-0.008/m, matching _resample_polyline_10hz!)
+        R_curve = 125.0
+        lane_right_curve = [
+            [R_curve * math.sin((1.2 * k) / R_curve), -R_curve * (1.0 - math.cos((1.2 * k) / R_curve))]
+            for k in range(1, 65)
+        ]
+
+        # Phase 1 (`closed_loop=False`) preserves exact SE(2) carry-forward (including x < 0 if moved forward)
+        p1 = RN.refine_autoe2e_trajectory_realtime(
+            raw_straight, (0.0, 0.0, 0.0), (6.0, 0.0, 0.0), lane_right_curve, speed_mps=12.0, closed_loop=False,
+        )
+        self.assertLess(p1[0][0], 0.0)
+
+        # Phase 2 (`closed_loop=True`) has ZERO behind-ego tail (x > 0), full 64-pt forward reach,
+        # and stays cleanly inside +-0.40 m of the live curving lane!
+        p2 = RN.refine_autoe2e_trajectory_realtime(
+            raw_straight, (0.0, 0.0, 0.0), (6.0, 0.0, 0.0), lane_right_curve, speed_mps=12.0, closed_loop=True,
+        )
+        self.assertEqual(len(p2), 64)
+        self.assertGreater(p2[0][0], 0.5)
+        self.assertGreater(p2[-1][0], 50.0)
+        # At 5 s (index 49), raw straight was ~+28 m off the curve, refined stays right on the curving lane!
+        m5 = RL.trajectory_ade_fde([(r[0], r[1]) for r in p2], lane_right_curve)["5s"]
+        self.assertLess(m5["ade_m"], 0.6, f"Refined closed-loop trajectory drifted from lane: {m5}")
+        self.assertLess(m5["fde_m"], 0.8, f"Refined closed-loop FDE too large: {m5}")
 
 
 class TestPhase2ScriptsAndDryRun(unittest.TestCase):

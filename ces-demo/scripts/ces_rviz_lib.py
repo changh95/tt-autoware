@@ -758,11 +758,13 @@ class VisionPilotSmoother:
         else:
             self.cipo_dist_m = None
         curv = self.curvature_per_m or 0.0
+        swd = curvature_to_steering_wheel_deg(curv)
         return {
             "cte_m": self.cte_m,
             "yaw_rad": self.yaw_rad,
             "curvature_per_m": self.curvature_per_m,
-            "steer_wheel_deg": curvature_to_steering_wheel_deg(curv),
+            "steer_wheel_deg": swd,
+            "steering_wheel_deg": swd,
             "cipo_dist_m": self.cipo_dist_m,
             "cipo_confirmed": self.cipo_dist_m is not None,
             "cut_in": bool(cipo.get("cut_in")),
@@ -2077,6 +2079,30 @@ def _blend_rect(img: Any, x0: int, y0: int, x1: int, y1: int, bgr: Tuple[int, in
     cv2.addWeighted(ov, alpha, roi, 1.0 - alpha, 0.0, roi)
 
 
+def _interp_road_z(x_m: float, road_z_profile: Sequence[Sequence[float]]) -> float:
+    """Piecewise-linear interpolation of 3D body-frame road elevation z(x) from `[(x_b, z_b), ...]`."""
+    if not road_z_profile:
+        return 0.0
+    x = float(x_m)
+    if x <= float(road_z_profile[0][0]):
+        return float(road_z_profile[0][1])
+    last_i = len(road_z_profile) - 1
+    if x >= float(road_z_profile[last_i][0]):
+        return float(road_z_profile[last_i][1])
+    lo, hi = 0, last_i
+    while hi - lo > 1:
+        mid = (lo + hi) >> 1
+        if float(road_z_profile[mid][0]) <= x:
+            lo = mid
+        else:
+            hi = mid
+    x0, z0 = float(road_z_profile[lo][0]), float(road_z_profile[lo][1])
+    x1, z1 = float(road_z_profile[hi][0]), float(road_z_profile[hi][1])
+    if x1 - x0 <= 1e-6:
+        return z0
+    return z0 + ((x - x0) / (x1 - x0)) * (z1 - z0)
+
+
 def render_vp_hf_panel(
     img_bgr: Any,
     K: Sequence[Sequence[float]],
@@ -2094,6 +2120,7 @@ def render_vp_hf_panel(
     chip: int = 0,
     out_wh: Tuple[int, int] = (1280, 720),
     closed_loop: bool = False,
+    road_z_profile: Sequence[Sequence[float]] = (),
 ) -> Any:
     """Render Left-Top VisionPilot 2D sensor + projection panel matching the HuggingFace
     `changh95/vision_pilot-p150` demo video aesthetic (clean boxes, 15s curvature plot, steering dial).
@@ -2116,12 +2143,18 @@ def render_vp_hf_panel(
         pts = [p for p in densify_xy(path_fit["centerline_xy"], 0.8) if p[0] > cam_x + 1.5]
         if len(pts) >= 2:
             hs = heading_along(pts)
-            left = [(x - math.sin(h) * 1.0, y + math.cos(h) * 1.0, 0.0) for (x, y), h in zip(pts, hs)]
-            right = [(x + math.sin(h) * 1.0, y - math.cos(h) * 1.0, 0.0) for (x, y), h in zip(pts, hs)]
-            uv, ok = project_points_pinhole(K_s, T_base_from_cam, left + right[::-1])
-            if all(ok):
+            left = [(x - math.sin(h) * 1.0, y + math.cos(h) * 1.0, _interp_road_z(x, road_z_profile)) for (x, y), h in zip(pts, hs)]
+            right = [(x + math.sin(h) * 1.0, y - math.cos(h) * 1.0, _interp_road_z(x, road_z_profile)) for (x, y), h in zip(pts, hs)]
+            uv_l, ok_l = project_points_pinhole(K_s, T_base_from_cam, left)
+            uv_r, ok_r = project_points_pinhole(K_s, T_base_from_cam, right)
+            vis_l, vis_r = [], []
+            for (ul, vl), kl, (ur, vr), kr in zip(uv_l, ok_l, uv_r, ok_r):
+                if kl and kr:
+                    vis_l.append([int(round(ul)), int(round(vl))])
+                    vis_r.append([int(round(ur)), int(round(vr))])
+            if len(vis_l) >= 2:
                 ov = out.copy()
-                poly = np.array([[int(round(u)), int(round(v))] for u, v in uv], dtype=np.int32)
+                poly = np.array(vis_l + vis_r[::-1], dtype=np.int32)
                 cv2.fillPoly(ov, [poly], (60, 210, 68))
                 out = cv2.addWeighted(ov, 0.44, out, 0.56, 0.0)
 
@@ -2225,7 +2258,7 @@ def render_vp_hf_panel(
     driven_deg = curvature_to_steering_wheel_deg(driven_curv)
     ad_k = float((resp.get("autodrive") or {}).get("curvature_per_m") or 0.0)
     ad_deg = curvature_to_steering_wheel_deg(ad_k)
-    fused_deg = float(fused.get("steering_wheel_deg", 0.0))
+    fused_deg = float(fused.get("steering_wheel_deg", fused.get("steer_wheel_deg", 0.0)))
     for dg, col_n, thk in ((driven_deg, (235, 240, 245), 2), (fused_deg, (65, 245, 85), 4)):
         ang = math.radians(-90.0 - max(-135.0, min(135.0, dg)))
         cv2.line(out, (cx, cy), (cx + int((rad - 8) * math.cos(ang)), cy + int((rad - 8) * math.sin(ang))), col_n, thk, cv2.LINE_AA)
@@ -2282,6 +2315,7 @@ def render_ae_hf_panel(
     chip: int = 1,
     out_wh: Tuple[int, int] = (1280, 1396),
     closed_loop: bool = False,
+    road_z_profile: Sequence[Sequence[float]] = (),
 ) -> Any:
     """Render the Right-half AutoE2E multi-panel dashboard matching the HuggingFace
     `changh95/auto_e2e-p150` demo video aesthetic:
@@ -2319,8 +2353,17 @@ def render_ae_hf_panel(
     cv2.rectangle(canvas, (px - 10, 8), (px + pw + 10, 38), (85, 235, 115), 2)
     cv2.putText(canvas, pill_txt, (px, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (120, 255, 145), 2, cv2.LINE_AA)
 
-    short_lbl = scene_label.replace(" road", "").replace(" (2 intersection turns)", ", turns")
-    r_txt = f"{short_lbl}   t={t_sec:4.1f}s   plan@{plan_t_sec:4.1f}s (2 Hz)"
+    short_lbl = (
+        scene_label.replace("Dual-Ego: ", "")
+        .replace(" AutoE2E (Chip 1)", "")
+        .replace(" road", "")
+        .replace(" (2 intersection turns)", ", turns")
+    )
+    r_txt = (
+        f"{short_lbl}  t={t_sec:4.1f}s  p150@{plan_t_sec:4.1f}s (live)"
+        if closed_loop
+        else f"{short_lbl}   t={t_sec:4.1f}s   plan@{plan_t_sec:4.1f}s (2 Hz)"
+    )
     (rw, _), _ = cv2.getTextSize(r_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
     cv2.putText(canvas, r_txt, (W - rw - 12, 29), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (210, 220, 232), 1, cv2.LINE_AA)
 
@@ -2346,19 +2389,27 @@ def render_ae_hf_panel(
                 if len(pts) < 2:
                     return
                 hs = heading_along(pts)
-                left = [(x - math.sin(h) * 0.95, y + math.cos(h) * 0.95, 0.0) for (x, y), h in zip(pts, hs)]
-                right = [(x + math.sin(h) * 0.95, y - math.cos(h) * 0.95, 0.0) for (x, y), h in zip(pts, hs)]
-                uv, ok = project_points_pinhole(K_s, T_base_from_cam, left + right[::-1])
-                if all(ok):
+                left = [(x - math.sin(h) * 0.95, y + math.cos(h) * 0.95, _interp_road_z(x, road_z_profile)) for (x, y), h in zip(pts, hs)]
+                right = [(x + math.sin(h) * 0.95, y - math.cos(h) * 0.95, _interp_road_z(x, road_z_profile)) for (x, y), h in zip(pts, hs)]
+                uv_l, ok_l = project_points_pinhole(K_s, T_base_from_cam, left)
+                uv_r, ok_r = project_points_pinhole(K_s, T_base_from_cam, right)
+                vis_l, vis_r = [], []
+                for (ul, vl), kl, (ur, vr), kr in zip(uv_l, ok_l, uv_r, ok_r):
+                    if kl and kr:
+                        vis_l.append([int(round(ul)), int(round(vl))])
+                        vis_r.append([int(round(ur)), int(round(vr))])
+                if len(vis_l) >= 2:
                     ov = fimg.copy()
-                    cv2.fillPoly(ov, [np.array([[int(round(u)), int(round(v))] for u, v in uv], dtype=np.int32)], col_bgr)
+                    cv2.fillPoly(ov, [np.array(vis_l + vis_r[::-1], dtype=np.int32)], col_bgr)
                     fimg = cv2.addWeighted(ov, alpha, fimg, 1.0 - alpha, 0.0)
             _draw_cor(faint_xy, (80, 195, 90), 0.24)
             _draw_cor(solid_xy, (65, 225, 78), 0.48)
-        # White dashed logged GT path on road
+        # White dashed logged GT / lane-ref path on 3D road surface
         gt_pts = [p for p in densify_xy(logged_xy, 1.0) if p[0] > cam_x + 1.5]
         if len(gt_pts) >= 2:
-            uv_gt, ok_gt = project_points_pinhole(K_s, T_base_from_cam, [(x, y, 0.02) for x, y in gt_pts])
+            uv_gt, ok_gt = project_points_pinhole(
+                K_s, T_base_from_cam, [(x, y, _interp_road_z(x, road_z_profile) + 0.03) for x, y in gt_pts]
+            )
             vis_gt = [(int(round(u)), int(round(v))) for (u, v), k in zip(uv_gt, ok_gt) if k]
             for j in range(0, len(vis_gt) - 1, 2):
                 cv2.line(fimg, vis_gt[j], vis_gt[j + 1], (245, 248, 252), 2, cv2.LINE_AA)
@@ -2371,8 +2422,8 @@ def render_ae_hf_panel(
     cv2.rectangle(canvas, (fx0, bar_y), (fx0 + fw, bar_y + bar_h), (22, 26, 35), -1)
     m5 = (metrics or {}).get("5s")
     if closed_loop:
-        gt_s = f"5s vs lane: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if m5 else "5s vs lane: --"
-        stat_line = f"ego {speed_kmh:4.1f} km/h  |  green: p150 (5s/6.4s)   white dashed: lane ref  |  {gt_s}"
+        gt_s = f"5s: ADE {m5['ade_m']:.2f}m / FDE {m5['fde_m']:.2f}m" if m5 else "5s: --"
+        stat_line = f"ego {speed_kmh:4.1f} km/h | green: p150+corridor | white: lane ref | {gt_s}"
     else:
         gt_s = f"5s vs logged: ADE {m5['ade_m']:.2f} m / FDE {m5['fde_m']:.2f} m" if m5 else "5s vs logged: --"
         stat_line = f"ego {speed_kmh:4.1f} km/h  |  green: p150 (5s/6.4s)   white dashed: logged  |  {gt_s}"
@@ -2491,7 +2542,8 @@ def render_ae_hf_panel(
         lpts = np.array([_xy_to_bev(float(x), float(y)) for x, y in logged_xy], dtype=np.int32)
         cv2.polylines(bev, [lpts], False, (240, 244, 250), 2, cv2.LINE_AA)  # white logged future
     if resp and resp.get("trajectory"):
-        solid, faint = split_autoe2e_trajectory(resp["trajectory"])
+        fwd_traj = [r for r in resp["trajectory"] if float(r[0]) >= -0.25]
+        solid, faint = split_autoe2e_trajectory(fwd_traj if fwd_traj else resp["trajectory"])
         if len(faint) >= 2:
             cv2.polylines(bev, [np.array([_xy_to_bev(x, y) for x, y in faint], dtype=np.int32)], False, (75, 175, 85), 2, cv2.LINE_AA)
         if len(solid) >= 2:

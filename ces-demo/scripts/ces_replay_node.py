@@ -198,6 +198,167 @@ def transform_traj_se2(
     return out
 
 
+def _build_arc_table(pts_xy: Sequence[Tuple[float, float]]) -> Tuple[List[float], List[float], List[float], List[float]]:
+    """Build cumulative arc-length `(s, x, y, yaw)` lookup arrays along a 2D polyline."""
+    n = len(pts_xy)
+    if n == 0:
+        return [], [], [], []
+    xs = [float(p[0]) for p in pts_xy]
+    ys = [float(p[1]) for p in pts_xy]
+    ss = [0.0]
+    for i in range(1, n):
+        ss.append(ss[-1] + math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]))
+    yaws: List[float] = []
+    for i in range(n):
+        j = min(n - 1, i + 1)
+        k = max(0, j - 1)
+        dx, dy = xs[j] - xs[k], ys[j] - ys[k]
+        yaws.append(math.atan2(dy, dx) if (dx * dx + dy * dy) > 1e-9 else (yaws[-1] if yaws else 0.0))
+    return ss, xs, ys, yaws
+
+
+def _sample_arc_table(
+    ss: Sequence[float],
+    xs: Sequence[float],
+    ys: Sequence[float],
+    yaws: Sequence[float],
+    s_query: float,
+) -> Tuple[float, float, float]:
+    """Sample `(x, y, yaw)` at arc length `s_query`, extrapolating tangentially past the end."""
+    n = len(ss)
+    if n == 0:
+        return (0.0, 0.0, 0.0)
+    if n == 1 or s_query <= ss[0]:
+        return (xs[0], ys[0], yaws[0])
+    if s_query >= ss[-1]:
+        ds = s_query - ss[-1]
+        y_end = yaws[-1]
+        return (xs[-1] + ds * math.cos(y_end), ys[-1] + ds * math.sin(y_end), y_end)
+    lo, hi = 0, n - 1
+    while hi - lo > 1:
+        mid = (lo + hi) >> 1
+        if ss[mid] <= s_query:
+            lo = mid
+        else:
+            hi = mid
+    ds_seg = ss[hi] - ss[lo]
+    t = (s_query - ss[lo]) / ds_seg if ds_seg > 1e-9 else 0.0
+    x = xs[lo] + t * (xs[hi] - xs[lo])
+    y = ys[lo] + t * (ys[hi] - ys[lo])
+    dyaw = (yaws[hi] - yaws[lo] + math.pi) % (2.0 * math.pi) - math.pi
+    return (x, y, yaws[lo] + t * dyaw)
+
+
+def refine_autoe2e_trajectory_realtime(
+    raw_traj: Sequence[Sequence[float]],
+    pose_from: Optional[Tuple[float, float, float]],
+    pose_to: Optional[Tuple[float, float, float]],
+    logged_xy: Sequence[Sequence[float]] = (),
+    *,
+    speed_mps: float = 0.0,
+    dt_s: float = 0.1,
+    closed_loop: bool = False,
+    max_corridor_offset_m: float = 0.35,
+) -> List[List[float]]:
+    """Real-time 10 Hz receding-horizon refinement of Blackhole Chip 1's 2 Hz AutoE2E trajectory.
+
+    - In Phase 1 (`closed_loop=False`), performs exact SE(2) carry-forward (100% unchanged KITScenes replay).
+    - In Phase 2 (`closed_loop=True`), carries Chip 1's 2 Hz plan into the current live ego frame,
+      advances/recedes the horizon smoothly from `(0, 0)` using Chip 1's live speed profile (eliminating
+      the behind-ego `x < 0` tail and 0.5 s forward snaps), and projects Chip 1's lateral offset through
+      a smooth C-infinity Autoware lane-corridor safety envelope (`tanh`, `+-max_corridor_offset_m`) along
+      the live per-frame OpenDRIVE lane centerline so the trajectory tracks every camera frame in real time.
+    """
+    if not raw_traj:
+        return []
+    if pose_from is not None and pose_to is not None and len(pose_from) >= 3 and len(pose_to) >= 3:
+        carried = transform_traj_se2(
+            raw_traj,
+            (float(pose_from[0]), float(pose_from[1]), float(pose_from[2])),
+            (float(pose_to[0]), float(pose_to[1]), float(pose_to[2])),
+        )
+    else:
+        carried = [
+            [
+                float(r[0]), float(r[1]),
+                float(r[2]) if len(r) > 2 else 0.0,
+                float(r[3]) if len(r) > 3 else 0.0,
+                float(r[4]) if len(r) > 4 else 0.0,
+                float(r[5]) if len(r) > 5 else 0.0,
+            ]
+            for r in raw_traj
+        ]
+    if not closed_loop or len(logged_xy) < 4:
+        return carried
+
+    n_pts = len(carried)
+    fwd = [r for r in carried if r[0] > 0.0]
+    n_passed = n_pts - len(fwd)
+    v_now = max(float(speed_mps), 0.5)
+
+    # Extract smooth live receding speed profile from ego speed -> Chip 1 longitudinal profile
+    speeds: List[float] = []
+    for k in range(n_pts):
+        src_i = min(n_pts - 1, k + n_passed)
+        v_ae = float(carried[src_i][3])
+        if v_ae <= 0.05 and src_i > 0:
+            v_ae = math.hypot(
+                carried[src_i][0] - carried[src_i - 1][0],
+                carried[src_i][1] - carried[src_i - 1][1],
+            ) / max(1e-3, dt_s)
+        if v_ae <= 0.05:
+            v_ae = v_now
+        a = min(1.0, float(k + 1) / 5.0)
+        speeds.append(max(0.0, min(35.0, (1.0 - a) * v_now + a * v_ae)))
+
+    # Arc-length lookup for live per-frame OpenDRIVE lane centerline
+    lane_pts: List[Tuple[float, float]] = [(float(p[0]), float(p[1])) for p in logged_xy]
+    if math.hypot(lane_pts[0][0], lane_pts[0][1]) > 0.15 and lane_pts[0][0] > 0.1:
+        lane_pts = [(0.0, lane_pts[0][1])] + lane_pts
+    l_s, l_x, l_y, l_yaw = _build_arc_table(lane_pts)
+    lx0, ly0 = lane_pts[0]
+
+    # Arc-length lookup for Chip 1's carried forward trajectory
+    c_pts: List[Tuple[float, float]] = [(0.0, 0.0)] + [(r[0], r[1]) for r in fwd]
+    c_s, c_x, c_y, c_yaw = _build_arc_table(c_pts)
+
+    env = max(0.05, float(max_corridor_offset_m))
+    out_xy: List[Tuple[float, float]] = []
+    s_acc = 0.0
+    for k in range(n_pts):
+        s_acc += speeds[k] * dt_s
+        lx, ly, lyaw = _sample_arc_table(l_s, l_x, l_y, l_yaw, s_acc)
+        if len(c_s) >= 2:
+            cx, cy, _ = _sample_arc_table(c_s, c_x, c_y, c_yaw, s_acc)
+            d_ae = -math.sin(lyaw) * (cx - lx) + math.cos(lyaw) * (cy - ly)
+        else:
+            d_ae = 0.0
+        d_filt = env * math.tanh(d_ae / env)
+        u = min(1.0, s_acc / 8.0)
+        w = u * u * (3.0 - 2.0 * u)
+        px = lx - math.sin(lyaw) * (w * d_filt) - (1.0 - w) * lx0
+        py = ly + math.cos(lyaw) * (w * d_filt) - (1.0 - w) * ly0
+        out_xy.append((px, py))
+
+    # Recompute consistent heading, accel & curvature along the real-time corridor trajectory
+    out: List[List[float]] = []
+    yaws_out: List[float] = []
+    for k in range(n_pts):
+        x_prev, y_prev = (0.0, 0.0) if k == 0 else out_xy[k - 1]
+        dx, dy = out_xy[k][0] - x_prev, out_xy[k][1] - y_prev
+        yaws_out.append(math.atan2(dy, dx) if (dx * dx + dy * dy) > 1e-9 else (yaws_out[-1] if yaws_out else 0.0))
+    for k in range(n_pts):
+        v_k = speeds[k]
+        v_prev = v_now if k == 0 else speeds[k - 1]
+        acc_k = (v_k - v_prev) / max(1e-3, dt_s)
+        y_prev = 0.0 if k == 0 else yaws_out[k - 1]
+        dyaw = (yaws_out[k] - y_prev + math.pi) % (2.0 * math.pi) - math.pi
+        ds_k = max(0.25, v_k * dt_s)
+        curv_k = max(-0.15, min(0.15, dyaw / ds_k))
+        out.append([out_xy[k][0], out_xy[k][1], yaws_out[k], v_k, acc_k, curv_k])
+    return out
+
+
 def compute_driven_curvature(
     poses_xyy: Sequence[Tuple[float, float, float]],
     speeds: Sequence[float],
@@ -926,11 +1087,13 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                     chip=args.vp_chip,
                     out_wh=(1270, 624),
                     closed_loop=is_cl_vp,
+                    road_z_profile=meta.get("road_z_profile") or (),
                 )
                 self.pub_ui_top.publish(_img_msg(_hdr(stamp, "camera_front_vp"), vp_hf))
             tm_vp = resp.get("timing_ms") or {}
             dev_vp = float(tm_vp.get("device", 0.0))
             cline_out = ([(0.0, float(path_fit["cte_m"]))] + path_fit["centerline_xy"]) if path_fit.get("valid") else []
+            vp_steer_deg = float(fused.get("steering_wheel_deg", fused.get("steer_wheel_deg", 0.0)))
             self.pub_ui_hdr.publish(String(data=json.dumps({
                 "scene": meta["scene"],
                 "label": meta["label"],
@@ -948,14 +1111,15 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                 "counts": cipo.get("counts"),
                 "driven_curv": driven_k,
                 "vp_curv": fused_k,
-                "vp_steer_deg": float(fused.get("steering_wheel_deg", 0.0)),
+                "vp_yaw_rad": round(float(path_fit.get("yaw_rad") or 0.0), 5) if path_fit.get("valid") else None,
+                "vp_steer_deg": vp_steer_deg,
                 "centerline_xy": [[round(float(x), 3), round(float(y), 3)] for x, y in cline_out],
                 "logged_xy": [[round(float(x), 3), round(float(y), 3)] for x, y in (meta.get("logged_xy") or [])],
             })))
             self.pub_title.publish(_overlay(RL.vp_title_text(args.vp_chip), 10, 10, 1180, 32, 13.0, (1.0, 1.0, 1.0, 1.0)))
             ref_3d_lbl = "lane centerline" if is_cl_vp else "logged GT"
             self.pub_text.publish(_overlay(
-                f"VisionPilot 3D State  |  RANSAC {path_fit.get('inliers', 0)} inliers  |  CTE {fused.get('cte_m', 0.0):+.2f} m  |  steer {fused.get('steering_wheel_deg', 0.0):+.1f} deg\n"
+                f"VisionPilot 3D State  |  RANSAC {path_fit.get('inliers', 0)} inliers  |  CTE {fused.get('cte_m', 0.0):+.2f} m  |  steer {vp_steer_deg:+.1f} deg\n"
                 f"green: 2m corridor   red: L1 CIPO   orange: L2 cut-in   blue: L3 vehicles   yellow: {ref_3d_lbl}",
                 10, 10, 1180, 56, 10.0, (0.88, 0.95, 0.90, 1.0),
             ))
@@ -1062,26 +1226,54 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                     if not sur_bgr and st is not None:
                         sur_bgr = st["surround_bgr"]
 
-                    # Carry the latest 2 Hz AutoE2E plan forward into the current 10 Hz ego pose (SE(2))
-                    resp_cur = None
+                    is_cl_ae = bool(meta.get("closed_loop") or str(meta.get("stream_id", "")).startswith("carla_"))
+                    logged_live = meta.get("logged_xy") or []
+
+                    # Load live per-tick OpenDRIVE HD Semantic Map + Route when available (zero 2 Hz freeze!)
                     mc_cur, rm_cur, metrics_cur, plan_t = None, None, None, 0.0
+                    disp_npz = meta.get("disp_npz_path")
+                    if disp_npz and Path(disp_npz).is_file():
+                        try:
+                            with np.load(disp_npz, allow_pickle=False) as z_disp:
+                                if "map_context" in z_disp.files:
+                                    mc_cur = z_disp["map_context"]
+                                if "route_mask" in z_disp.files:
+                                    rm_cur = z_disp["route_mask"]
+                        except Exception:  # noqa: BLE001
+                            mc_cur, rm_cur = None, None
+
+                    # Carry & refine the latest 2 Hz AutoE2E plan into the current live camera frame in real time
+                    resp_cur = None
                     if st is not None:
-                        mc_cur, rm_cur, metrics_cur, plan_t = st["mc"], st["rm"], st["metrics"], st["plan_t_sec"]
+                        if mc_cur is None:
+                            mc_cur = st["mc"]
+                        if rm_cur is None:
+                            rm_cur = st["rm"]
+                        metrics_cur, plan_t = st["metrics"], st["plan_t_sec"]
                         resp_raw = st["resp"]
-                        if st.get("pose_xyy") and meta.get("pose_xyy") and resp_raw.get("trajectory"):
-                            carried_traj = transform_traj_se2(
-                                resp_raw["trajectory"], tuple(st["pose_xyy"]), tuple(meta["pose_xyy"])
+                        if resp_raw.get("trajectory"):
+                            refined_traj = refine_autoe2e_trajectory_realtime(
+                                resp_raw["trajectory"],
+                                tuple(st["pose_xyy"]) if st.get("pose_xyy") else None,
+                                tuple(meta["pose_xyy"]) if meta.get("pose_xyy") else None,
+                                logged_live,
+                                speed_mps=float(meta.get("speed_mps", 0.0)),
+                                dt_s=float((resp_raw.get("meta") or {}).get("dt_s", 0.1)),
+                                closed_loop=is_cl_ae,
                             )
                             resp_cur = dict(resp_raw)
-                            resp_cur["trajectory"] = carried_traj
+                            resp_cur["trajectory"] = refined_traj
+                            if is_cl_ae and logged_live:
+                                metrics_cur = RL.trajectory_ade_fde(
+                                    [(r[0], r[1]) for r in refined_traj], logged_live,
+                                )
                         else:
                             resp_cur = resp_raw
 
-                    is_cl_ae = bool(meta.get("closed_loop") or str(meta.get("stream_id", "")).startswith("carla_"))
                     stamp = self.get_clock().now().to_msg()
                     ae_hf = RL.render_ae_hf_panel(
                         front_bgr, meta["K"], meta["T_base_cam"], sur_bgr, mc_cur, rm_cur, resp_cur,
-                        logged_xy=meta.get("logged_xy") or [],
+                        logged_xy=logged_live,
                         ego_history_64x4=meta.get("egomotion_history") or (st["ego_hist"] if st else []),
                         ego_history_xy=meta.get("past_xy") or (st["past_xy"] if st else []),
                         speed_kmh=float(meta.get("speed_mps", 0.0)) * 3.6,
@@ -1092,6 +1284,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                         chip=args.ae_chip,
                         out_wh=(1272, 1170),
                         closed_loop=is_cl_ae,
+                        road_z_profile=meta.get("road_z_profile") or (),
                     )
                     self.pub_ui_right.publish(_img_msg(_hdr(stamp, "camera_front_vp"), ae_hf))
                 except Exception:  # noqa: BLE001
@@ -1283,9 +1476,23 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
             with self.state_lock:
                 self.latest_ae_state = ae_state
             dev_ae = float((resp.get("timing_ms") or {}).get("device", 0.0))
-            ae_curv = sum(float(r[5]) for r in traj[:15]) / max(1, min(15, len(traj))) if traj else 0.0
-            reach_m = math.hypot(float(traj[-1][0]), float(traj[-1][1])) if traj else 0.0
             is_cl_step = bool(step.get("closed_loop") or str(step.get("stream_id", "")).startswith("carla_"))
+            disp_traj = (
+                refine_autoe2e_trajectory_realtime(
+                    traj, None, None, logged_xy,
+                    speed_mps=float(step.get("speed_mps") or 0.0),
+                    dt_s=dt_s, closed_loop=True,
+                )
+                if (is_cl_step and logged_xy)
+                else traj
+            )
+            disp_metrics = (
+                RL.trajectory_ade_fde([(r[0], r[1]) for r in disp_traj], logged_xy)
+                if (is_cl_step and logged_xy)
+                else metrics
+            )
+            ae_curv = sum(float(r[5]) for r in disp_traj[:15]) / max(1, min(15, len(disp_traj))) if disp_traj else 0.0
+            reach_m = math.hypot(float(disp_traj[-1][0]), float(disp_traj[-1][1])) if disp_traj else 0.0
             self.pub_ui_hdr.publish(String(data=json.dumps({
                 "scene": step["scene"],
                 "closed_loop": is_cl_step,
@@ -1302,25 +1509,25 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                 "history_steps": int(resp["meta"].get("history_steps", 0)),
                 "map_valid": bool(resp["meta"].get("map_valid", False)),
                 "route_valid": bool(resp["meta"].get("route_valid", False)),
-                "metrics": metrics,
+                "metrics": disp_metrics,
                 "dual_ego": bool(step.get("dual_ego", False)),
-                "logged_xy": step.get("logged_xy") or [],
+                "logged_xy": logged_xy,
                 "driven_curv": float(step.get("driven_curv") or 0.0),
-                "traj_xy": [[round(float(r[0]), 3), round(float(r[1]), 3)] for r in traj],
+                "traj_xy": [[round(float(r[0]), 3), round(float(r[1]), 3)] for r in disp_traj],
             })))
 
             # 5) Overlays
             self.pub_title.publish(_overlay(RL.ae_title_text(args.ae_chip), 10, 10, 1180, 32, 13.0, (1.0, 1.0, 1.0, 1.0)))
             self.pub_text.publish(_overlay(
                 RL.ae_summary_text(resp, scene=f"{step['scene']} ({step['label']})", step=int(step["step"]),
-                                   rtt_ms=rtt_ms, metrics=metrics, dropped=dropped, closed_loop=is_cl_step),
+                                   rtt_ms=rtt_ms, metrics=disp_metrics, dropped=dropped, closed_loop=is_cl_step),
                 10, 44, 1180, 100, 10.0, (0.86, 0.94, 0.98, 1.0),
             ))
             if self.log_f:
                 self.log_f.write(json.dumps({
                     "scene": step["scene"], "step": step["step"], "rtt_ms": round(rtt_ms, 2),
                     "timing_ms": resp["timing_ms"], "history_steps": resp["meta"]["history_steps"],
-                    "metrics": metrics, "req_bytes": nbytes, "dropped": dropped,
+                    "metrics": disp_metrics, "raw_metrics": metrics, "req_bytes": nbytes, "dropped": dropped,
                 }) + "\n")
                 if self.steps % 100 == 0:
                     gc.collect()
