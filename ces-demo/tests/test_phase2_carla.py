@@ -483,13 +483,13 @@ class TestClosedLoopController(unittest.TestCase):
         s70 = c70.compute_control(10.0, (0.0, 0.0, 0.0), now_s=5.05).steer
         self.assertAlmostEqual(s70 / s35, 0.5, places=2)
 
-        # Fast camera preset dimensions (True KITScenes aspect ratios: 1.882 front, 1.542 surround) & rig calibration
+        # Fast camera preset dimensions (True KITScenes aspect ratios: 1.882 front, 1.548 surround, max live FPS)
         vp_f, ae_f = CLP.camera_specs_for_preset("fast")
-        self.assertEqual((vp_f["width"], vp_f["height"]), (512, 256))
-        self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (512, 272))
-        self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (256, 166))
+        self.assertEqual((vp_f["width"], vp_f["height"]), (384, 192))
+        self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (384, 204))
+        self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (192, 124))
         self.assertAlmostEqual(ae_f["front"]["width"] / ae_f["front"]["height"], 1.882, places=2)
-        self.assertAlmostEqual(ae_f["front_left"]["width"] / ae_f["front_left"]["height"], 1.542, places=2)
+        self.assertAlmostEqual(ae_f["front_left"]["width"] / ae_f["front_left"]["height"], 1.548, places=2)
         cal_rig = CLP.build_carla_autoe2e_calibration(ae_f, rig_yaw_offset_rad=CLP.KITSCENES_RIG_YAW_OFFSET_RAD)
         T_fc = cal_rig["cameras"]["front"]["T_ref_from_camera"]
         self.assertAlmostEqual(T_fc[1][2], math.sin(-CLP.KITSCENES_RIG_YAW_OFFSET_RAD), places=4)

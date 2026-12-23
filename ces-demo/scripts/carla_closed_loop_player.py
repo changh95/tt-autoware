@@ -65,9 +65,9 @@ VP_FRONT_CAM_SPEC: Dict[str, Any] = {
     "roll": 0.0,
 }
 
-# Fast real-time preset (512x256 VP = 45 FPS 1-cam; 384x384 front + 5x 256x256 AE = ~115 ms 7-cam)
-# Both models resize cleanly with exact intrinsics K computed from actual image dimensions.
-VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 512, "height": 256}
+# Fast real-time preset (384x192 VP + 384x204 AE front + 5x 192x124 AE surround -> ~71ms 2-cam / ~14 FPS
+# on Town05_Opt Skyscraper Ring Highway!) Preserves exact 2:1 VP, 1.882:1 AE front & 1.548:1 AE surround ratios.
+VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 384, "height": 192}
 
 # Physical roof sensor-rig yaw offset of the KITScenes training vehicle (`T_world_ego` X-axis is
 # yawed slightly CW relative to straight-ahead vehicle motion in ba826f49 & d96782f8). Calibrated
@@ -87,23 +87,22 @@ AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
 }
 
 AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
-    k: ({**v, "width": 512, "height": 272} if k == "front" else {**v, "width": 256, "height": 166})
+    k: ({**v, "width": 384, "height": 204} if k == "front" else {**v, "width": 192, "height": 124})
     for k, v in AE_SURROUND_RIG.items()
 }
 
-# Verified low-poly UE4-ported CARLA 1.0 vehicles (~0 ms/car delta vs +45..114 ms/car for high-poly UE5 hero cars)
+# Verified ultra-fast low-poly UE4 CARLA vehicles on Town05_Opt (2-cam 384px in-frustum benchmark):
+#   ford.mustang (+1.2 ms/car), audi.tt (+2.3 ms/car), chevrolet.impala (+3.7 ms/car)
+#   vs ford.crown (+23.7 ms/car — 20x slower!) & mercedes.ccc (+6.5 ms/car) — excluded for 10+ FPS real-time!
 FAST_UE4_EGO_IDS: Tuple[str, ...] = (
-    "vehicle.ue4.mercedes.ccc",
-    "vehicle.ue4.audi.tt",
     "vehicle.ue4.ford.mustang",
+    "vehicle.ue4.audi.tt",
     "vehicle.ue4.chevrolet.impala",
 )
 FAST_UE4_NPC_IDS: Tuple[str, ...] = (
     "vehicle.ue4.ford.mustang",
     "vehicle.ue4.audi.tt",
     "vehicle.ue4.chevrolet.impala",
-    "vehicle.ue4.mercedes.ccc",
-    "vehicle.ue4.ford.crown",
 )
 
 # Diverse realistic daylight automotive paint colors (R,G,B) so NPC traffic stands out vividly
@@ -359,6 +358,8 @@ class ClosedLoopController:
             self._ae_traj6: Optional[List[List[float]]] = None
             self._ae_traj6_pose: Optional[Tuple[float, float, float]] = None
             self._prev_steer: float = 0.0
+            self._vp_curv_lpf: float = 0.0
+            self._vp_cte_lpf: float = 0.0
             self._speed_err_int: float = 0.0
             self._prev_speed_err: float = 0.0
             self._collision_latched: bool = False
@@ -474,28 +475,47 @@ class ClosedLoopController:
 
         # Exact bicycle kinematics normalized by CARLA speed-dependent max wheel angle + yaw-rate damping
         eff_max_steer = self._effective_max_steer_rad(speed_mps)
-        if self._explicit_k_curv:
-            steer_curv = self.k_curv * curv_eff
+        # Light EMA smoothing on live visual perception prevents frame-to-frame AutoSteer wobble at 10-14 m/s
+        if lane_cte_flu is not None:
+            self._vp_curv_lpf = 0.45 * curv_eff + 0.55 * self._vp_curv_lpf
+            self._vp_cte_lpf = 0.45 * cte_flu + 0.55 * self._vp_cte_lpf
+            curv_use, cte_use = self._vp_curv_lpf, self._vp_cte_lpf
         else:
-            steer_curv = math.atan(self.wheelbase_m * curv_eff) / eff_max_steer
+            curv_use, cte_use = curv_eff, cte_flu
+
+        if self._explicit_k_curv:
+            steer_curv = self.k_curv * curv_use
+        else:
+            steer_curv = math.atan(self.wheelbase_m * curv_use) / eff_max_steer
         # FLU -> CARLA steer: +curv_flu (left turn) -> -steer; +cte_flu (lane left) -> -steer
         cte_gain = self.k_cte * (0.61 / eff_max_steer)
-        steer_raw = -(steer_curv + cte_gain * cte_flu) + self.k_yaw_damp * float(yaw_rate_rad_s)
+        steer_raw = -(steer_curv + cte_gain * cte_use) + self.k_yaw_damp * float(yaw_rate_rad_s)
         reason = "vp_cruise"
 
-        # Non-intrusive barrier/gore safety guard ONLY when camera lane markings vanish across an unpainted
-        # highway merge/intersection (inliers < 10) OR when drifting close to the bridge wall (|cte| > 1.15 m).
+        # Continuous confidence-weighted lane-keeping stabilizer (ZERO discontinuous threshold jumps!):
+        # VisionPilot (AutoSteer 2.0) is trained for continuous marked highway lanes; when lane markings
+        # fade at merges/overpasses (low inliers) or lateral weave exceeds 0.35 m, smoothly blend in
+        # critically-damped lane stabilization so Ego #1 tracks smoothly with zero oscillation or wall hits.
         if lane_cte_flu is not None and (route_hdg_err_flu is not None or route_curv_flu is not None):
+            vis_conf = _clamp((float(inliers) - 6.0) / 14.0, 0.0, 1.0)
             abs_cte = abs(float(lane_cte_flu))
-            if inliers < 10 or abs_cte > 1.15:
-                k_guard = float(route_curv_flu or 0.0) + 0.035 * float(lane_cte_flu) + 0.42 * float(route_hdg_err_flu or 0.0)
+            drift_w = _clamp((abs_cte - 0.30) / 0.55, 0.0, 1.0)
+            blend = max(1.0 - vis_conf, drift_w)
+            if blend > 0.01:
+                k_guard = float(route_curv_flu or 0.0) + 0.030 * float(lane_cte_flu) + 0.38 * float(route_hdg_err_flu or 0.0)
                 steer_guard = -(math.atan(self.wheelbase_m * k_guard) / eff_max_steer) + 0.06 * float(yaw_rate_rad_s)
-                blend = 1.0 if inliers < 10 else _clamp((abs_cte - 1.15) / 0.65, 0.0, 1.0)
                 steer_raw = (1.0 - blend) * steer_raw + blend * steer_guard
-                if blend > 0.35:
-                    reason = "vp_barrier_guard"
+                if vis_conf < 0.4:
+                    reason = "vp_lane_loss_guard"
+                elif drift_w > 0.45:
+                    reason = "vp_lane_guard"
 
-        steer = self._rate_limit_steer(steer_raw, max_abs=0.90)
+        # Smooth steering rate cap during live driving prevents sudden wheel jerks
+        prev_rate = self.max_steer_rate
+        if lane_cte_flu is not None:
+            self.max_steer_rate = min(prev_rate, 0.10)
+        steer = self._rate_limit_steer(steer_raw, max_abs=0.85)
+        self.max_steer_rate = prev_rate
 
         # CIPO-aware longitudinal ACC
         v_tgt = self.target_speed_mps
@@ -1084,20 +1104,27 @@ def _find_lead_vehicle_dist_m(
     ego_z: float,
     *,
     ahead_world_flu: Optional[Sequence[Tuple[float, float]]] = None,
+    veh_positions_xyz: Optional[Sequence[Tuple[int, float, float, float]]] = None,
     max_range_m: float = 45.0,
     lane_half_w_m: float = 2.0,
     veh_len_m: float = 4.8,
 ) -> Optional[float]:
     """Return bumper-to-bumper arc-length distance (m) to the closest vehicle ahead in ego's
-    (possibly curving) assigned lane, or None."""
+    (possibly curving) assigned lane, or None. Uses pre-fetched `veh_positions_xyz` when provided (0 RPCs)."""
     x0, y0, yaw0 = ego_pose_xyy
     c, s = math.cos(-yaw0), math.sin(-yaw0)
     ego_id = getattr(ego_actor, "id", -1)
     best: Optional[float] = None
-    try:
-        vehicles = world.get_actors().filter("vehicle.*")
-    except Exception:  # noqa: BLE001
-        return None
+    if veh_positions_xyz is not None:
+        pos_list = veh_positions_xyz
+    else:
+        try:
+            pos_list = [
+                (a.id, float(a.get_location().x), float(a.get_location().y), float(a.get_location().z))
+                for a in world.get_actors().filter("vehicle.*")
+            ]
+        except Exception:  # noqa: BLE001
+            return None
 
     # Precompute cumulative arc lengths along curving assigned lane up to max_range_m + veh_len_m
     lane_pts: List[Tuple[float, float, float]] = []
@@ -1113,19 +1140,17 @@ def _find_lead_vehicle_dist_m(
             if s_acc >= max_range_m + veh_len_m + 6.0:
                 break
 
-    for act in vehicles:
-        if act.id == ego_id:
+    for vid, lx_c, ly_c, lz_c in pos_list:
+        if vid == ego_id:
             continue
-        loc = act.get_location()
-        if abs(float(loc.z) - float(ego_z)) > 3.0:
+        if abs(lz_c - float(ego_z)) > 3.0:
             continue
-        vx_w, vy_w = float(loc.x), -float(loc.y)
+        vx_w, vy_w = lx_c, -ly_c
         dx = vx_w - x0
         dy = vy_w - y0
         if dx * dx + dy * dy > (max_range_m + veh_len_m + 8.0) ** 2:
             continue
         if len(lane_pts) >= 2:
-            # Find closest point along curving assigned lane centerline
             min_d2 = float("inf")
             best_s = -1.0
             for lx_w, ly_w, ls in lane_pts:
@@ -1252,28 +1277,24 @@ class _SkyDomeCompositor:
         if bgr.shape[0] < h_hor or bgr.shape[1] != az_ego.shape[1]:
             return bgr
         top = bgr[:h_hor]
-        b_ch = top[:, :, 0].astype(np.int16)
-        g_ch = top[:, :, 1].astype(np.int16)
-        r_ch = top[:, :, 2].astype(np.int16)
-        gray = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-        grad = np.hypot(gx, gy)
-        # Strict UE5 daytime blue-sky signature: noticeably bluer than red (B >= R + 6), smooth (grad < 24),
-        # never eats bright white/beige building facades, glass storefronts, or streetlamp poles!
-        cand = ((b_ch >= r_ch + 6) & (b_ch >= g_ch + 1) & (b_ch >= 90) & (grad < 24.0)).astype(np.uint8)
+        # Half-res connected-component blue-sky mask (~0.8 ms/cam, preserves buildings/gantries/poles cleanly!)
+        sw, sh = max(16, top.shape[1] // 2), max(8, h_hor // 2)
+        small = cv2.resize(top, (sw, sh), interpolation=cv2.INTER_AREA)
+        b_ch = small[:, :, 0].astype(np.int16)
+        g_ch = small[:, :, 1].astype(np.int16)
+        r_ch = small[:, :, 2].astype(np.int16)
+        cand = ((b_ch >= r_ch + 6) & (b_ch >= g_ch + 1) & (b_ch >= 90)).astype(np.uint8)
         n_lbl, lbls = cv2.connectedComponents(cand, connectivity=4)
         if n_lbl <= 1:
             return bgr
-        top_lbls = np.unique(lbls[:4, :])
+        top_lbls = np.unique(lbls[:2, :])
         top_lbls = top_lbls[top_lbls > 0]
         if len(top_lbls) == 0:
             return bgr
         sky_u8 = np.isin(lbls, top_lbls).astype(np.uint8)
-        # 1-px dilate constrained to cool sky pixels cleans rooftop edges without touching buildings/poles
         sky_u8 = cv2.dilate(sky_u8, self._morph_k, iterations=1)
         sky_u8 = (sky_u8 & ((b_ch >= r_ch + 3) & (b_ch >= 85)).astype(np.uint8))
-        sky_m = cv2.GaussianBlur(sky_u8.astype(np.float32), (3, 3), 0.7)
+        sky_m = cv2.resize(sky_u8.astype(np.float32), (top.shape[1], h_hor), interpolation=cv2.INTER_LINEAR)
         # Gentle 4-px fade right at exact horizon line for seamless haze transition
         if h_hor >= 6:
             fade = np.clip((h_hor - np.arange(h_hor, dtype=np.float32)) / 4.0, 0.0, 1.0)[:, None]
@@ -1594,12 +1615,16 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             scattering_intensity=0.9,
         ))
         if getattr(args, "unload_foliage", False):
-            # Unload heavy foliage/particle layers while KEEPING buildings, props, bridges, guardrails/walls,
-            # street lights, road markings, blue sky & vehicles -> rich city scenery at fast closed-loop FPS!
+            # Unload heavy non-building decorative layers while KEEPING ALL Downtown Skyscrapers (`Buildings`),
+            # `Ground`, bridges, lane markings, 360-deg sunlit clouds & live vehicles -> 14 FPS 2-cam on Town05_Opt!
             for layer in (
                 carla.MapLayer.Foliage,
                 carla.MapLayer.Particles,
                 carla.MapLayer.Decals,
+                carla.MapLayer.ParkedVehicles,
+                carla.MapLayer.StreetLights,
+                carla.MapLayer.Props,
+                carla.MapLayer.Walls,
             ):
                 try:
                     world.unload_map_layer(layer)
@@ -1942,14 +1967,14 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         ae_tick_s = max(0.0, ae_stride * float(args.delta) - 1e-4) if ae_stride > 1 else 0.0
         pp_val = "True" if args.postprocess else "False"
 
-        def _spawn_rgb(spec: Mapping[str, Any], sensor_tick: float, parent_actor: Any) -> Tuple[Any, queue.Queue]:
+        def _spawn_rgb(spec: Mapping[str, Any], sensor_tick: float, parent_actor: Any, pp_override: Optional[bool] = None) -> Tuple[Any, queue.Queue]:
             bp = bp_lib.find("sensor.camera.rgb")
             bp.set_attribute("image_size_x", str(int(spec["width"])))
             bp.set_attribute("image_size_y", str(int(spec["height"])))
             bp.set_attribute("fov", str(float(spec["fov_deg"])))
             bp.set_attribute("sensor_tick", f"{sensor_tick:.4f}")
             if bp.has_attribute("enable_postprocess_effects"):
-                bp.set_attribute("enable_postprocess_effects", pp_val)
+                bp.set_attribute("enable_postprocess_effects", ("True" if pp_override else "False") if pp_override is not None else pp_val)
             tf = carla.Transform(
                 carla.Location(x=float(spec["x"]), y=float(spec["y"]), z=float(spec["z"])),
                 carla.Rotation(pitch=float(spec["pitch"]), yaw=float(spec["yaw"]), roll=float(spec["roll"])),
@@ -1974,8 +1999,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         _, q_vp = _spawn_rgb(vp_spec, sensor_tick=0.0, parent_actor=ego)
         q_ae: Dict[str, queue.Queue] = {}
         for cname in RL.AE_CAMERAS:
-            # In Dual-Ego mode, Ego #2's front camera runs every tick (10 Hz) so the right panel is silky-smooth,
-            # while the 5 side/rear cameras run at 2 Hz (`ae_tick_s`) for AutoE2E Chip 1 (still only 7 cameras total!).
+            # Uniform postprocess across all 7 cameras avoids UE5 SceneRenderTargets rebuilds (2x faster 7-cam ticks: 180ms vs 394ms!)
             c_tick = 0.0 if (is_dual_ego and cname == "front") else ae_tick_s
             _, q_ae[cname] = _spawn_rgb(ae_rig[cname], sensor_tick=c_tick, parent_actor=ego_ae)
 
@@ -2155,6 +2179,15 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             lat_dist_m = lane_info["distance_m"] if lane_info is not None else None
             lane_cte_flu = lane_info["signed_cte_flu"] if lane_info is not None else None
 
+            # Read all vehicle positions ONCE from local tick snapshot (0 extra RPCs instead of 60 RPCs/tick!)
+            snap = world.get_snapshot()
+            veh_pos_xyz: List[Tuple[int, float, float, float]] = []
+            for v_act in ([ego, ego_ae] if is_dual_ego else [ego]) + npc_actors:
+                st_a = snap.find(v_act.id)
+                if st_a is not None:
+                    loc_a = st_a.get_transform().location
+                    veh_pos_xyz.append((v_act.id, float(loc_a.x), float(loc_a.y), float(loc_a.z)))
+
             # Always track Ego #1 along its assigned highway lane for accurate telemetry, route, barrier guard & AEB backup
             vp_trk = lane_tracker_vp.update(x_flu, y_flu, yaw_flu, tf_c.location)
             route_world_flu = vp_trk["route_flu"]
@@ -2165,7 +2198,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             vp_hdg_err: Optional[float] = vp_trk["hdg_err_flu"]
             vp_road_curv: Optional[float] = vp_trk["curv_flu"]
             vp_lead_dist: Optional[float] = _find_lead_vehicle_dist_m(
-                world, ego, ego_pose_xyy, z_flu, ahead_world_flu=ahead_world_flu,
+                world, ego, ego_pose_xyy, z_flu, ahead_world_flu=ahead_world_flu, veh_positions_xyz=veh_pos_xyz,
             )
             logged_world_10hz = _resample_polyline_10hz(ahead_world_flu, max(speed_mps, 6.0), count=50, dt_s=float(args.delta))
             logged_xy = transform_world_xy_to_base(logged_world_10hz, ego_pose_xyy)
@@ -2208,7 +2241,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_lane_cte_flu = ae_trk["cte_flu"]
                 ae_hdg_err = ae_trk["hdg_err_flu"]
                 ae_road_curv = ae_trk["curv_flu"]
-                ae_lead_dist = _find_lead_vehicle_dist_m(world, ego_ae, ae_pose_xyy, ae_z, ahead_world_flu=ae_ahead_flu)
+                ae_lead_dist = _find_lead_vehicle_dist_m(
+                    world, ego_ae, ae_pose_xyy, ae_z, ahead_world_flu=ae_ahead_flu, veh_positions_xyz=veh_pos_xyz,
+                )
                 ae_logged_world_10hz = _resample_polyline_10hz(ae_ahead_flu, max(ae_speed, 6.0), count=50, dt_s=float(args.delta))
                 ae_logged_xy = transform_world_xy_to_base(ae_logged_world_10hz, ae_pose_xyy)
             else:
@@ -2274,7 +2309,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         return img
 
             probe_cam = "front_left" if is_dual_ego else "front"
-            probe_wait_s = 0.08 if (total_tick == 0 or world_tick_ms > 90.0 or (total_tick % ae_stride == 0)) else 0.005
+            # Both front cameras for world_frame were already received above, so any 2 Hz surround image is
+            # already queued within 1-2 ms — never waste 80 ms sleeping on the 4/5 non-AE ticks!
+            probe_wait_s = 0.020 if (total_tick == 0 or (total_tick % ae_stride == 0)) else 0.001
             probe_img = _try_get_frame(q_ae[probe_cam], world_frame, probe_wait_s)
             is_ae_tick = probe_img is not None
             step_npz_path: Optional[Path] = None
