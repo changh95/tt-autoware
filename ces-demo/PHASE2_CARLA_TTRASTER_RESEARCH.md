@@ -124,3 +124,29 @@
 - `Town04_Opt` (`vehicle.lincoln.mkz`, `role_name='hero'`, `ros2_ackermann_control='true'`) 스폰.
 - 좌측 VisionPilot (`/carla/hero/main_cam/image` → `:20000` → `/carla/hero/ackermann_control_cmd`) + 우측 AutoE2E (6서라운드 `sensor_tick=0.5` + `Town04_Opt.xodr` 기반 맵/경로 → `:20001`).
 - 초기 통합은 `fixed_delta_seconds=0.1` 동기 모드로 폐루프 정확성 검증 후 실측 FPS에 맞춰 실시간화.
+
+---
+
+## 5. `tt-raster` UE 5.8 Forward PBR 최적화 실측 결과 (2026-12-23, QuietBox2 Chip 2 & 3)
+
+`ces-demo/patches/tt-raster-ue58-blackhole.patch`에 통합된 12단계 핵심 최적화로 UE 5.8 Forward BasePass + Translucent BasePass 전체(도로, 3D PerlinNoise, 건물, 60대 차량, Octahedral SkyLightCubemap 반사, 차량 유리창)를 Blackhole Chip 2 & 3의 162–220개 Tensix 코어에서 **PSNR 54.02 dB (MAE 0.210/255)** 품질로 실시간 오프로드 달성:
+
+### 5.1 핵심 최적화 요약
+1. **비균일 깊이 타일 프리로드 (`TTR_OUT_PRELOAD_DEPTH`) + 읽기 전용 깊이 스킵 (`TTR_OUT_DEPTH_READONLY`) + 빈 타일 클리어 스킵 (`TTR_OUT_SKIP_EMPTY_FILL`)**: Z-Prepass 이후 `LOAD_OP_LOAD` Reverse-Z 깊이를 Blackhole Dest `kSlotZ`로 직접 프리로드하고 불필요한 깊이 PCIe 리드백(-33%) 및 빈 하늘 타일 재클리어 제거.
+2. **무제한 Chunked In-L1 Visibility Buffer (TBDR Early-Z, `kVisMaxPages=64`, `kVisMaxRecords=2048`) + `RGBA16F` VisBuf 활성화 (`TTR_OUT_VISBUF_OK`)**: 수평선 원거리 차량 타일(1,000+ 마이크로 삼각형)에서도 Pass 3 포워드 셰이딩 폴백 없이 전량 2-Pass Early-Z 처리 (13,623 레코드 프레임 **17× 가속**).
+3. **80 MiB Hybrid Persistent + Ephemeral GDDR6 텍스처 풀**: 정적 BCn/RGBA8/Cubemap/3D 텍스처는 64 MiB 영속 풀에 1회만 업로드, 동적 프레임 타겟(`cache_key==0`)은 16 MiB 임시 테일에 분리 → 멀티카메라 텍스처 업로드 **30× 가속** (`3.0 ms → 0.1 ms`).
+4. **LPT(Longest-Processing-Time-First) VisBuf 가중 2칩/코어 스케줄러 + 영속 워커 스레드 풀**: 162타일 기준 2칩 162코어에 완벽 1타일/코어 분산 (기존 77코어 편중 해소, 커널 **2.1× 가속**).
+5. **스파스 `__builtin_ctz` Active-Lane TMU + PoT Repeat 비트마스크 래핑 + 고속 Per-Vector Uniform-LOD Mipmap + `Rsq`/`Sqrt` JIT LREG 수정**: 죽은/가려진 픽셀의 GDDR6 NOC 읽기 및 Dest MMIO 완전 제거, 전 셰이더 100% 네이티브 `.ttinsn` JIT 달성 (Translucent 패스 **11× 가속**: `5.6 ms → 0.3–0.5 ms`, Opaque BasePass **5.4× 가속**: `31.7 ms → 5.9 ms`).
+6. **UE 5.8 NIR/TGSI 컴파일러 파이프라인**: 동적 UBO 간접 Bindless 디스크립터(`SRVDescriptorHeap` 링버퍼 인덱스 무전문화 → 셰이더 캐시 적중률 **99.995%**), 호스트 Flat-SSA `GPUScene` 평가기, `sqrtFast`/`rsqrtFast`/`rcpFast` 네이티브 SFPU 치환, 1px 패딩 2D 슬라이스 3D 텍스처 아틀라스(`PerlinNoise3D`), `Octahedral` 2D 밉맵 큐브맵, `MUL+ADD→MAD` 퓨전, 다전략 Sethi-Ullman + 2-op Rematerialization + Dead-Input Hole-Filling 레지스터 할당기, 프레임별 `register_shader` 캐시(**12× 가속**).
+
+### 5.2 `Town05_Opt` 60대 Dual-Ego 실측 벤치마크 (`TTR_ALLOW_ZPREPASS=0`, `TTR_IGNORE_WRITEONLY_STENCIL=1`)
+
+| 해상도 (VP Front / AE Front) | 픽셀 배율 | 2-Cam 평균 | 7-Cam 평균 | 종합 FPS | 비고 |
+| --- | :---: | :---: | :---: | :---: | --- |
+| `384×192` / `384×204` (`fast`) | 1.0× | 96.1 ms | 227.7 ms | **8.17 FPS** | 기존 대비 풀 Blackhole PBR 오프로드 |
+| `512×256` / `512×272` | 1.8× | 97.3 ms | 238.5 ms | **7.96 FPS** | +1.2 ms로 1.8× 화질 향상 |
+| **`640×320` / `640×340` (`sharp`, 기본)** | **2.8×** | **102.0 ms** | **248.7 ms** | **7.62 FPS** | **+5.9 ms로 2.8× 초선명 부스 기본값** |
+| `768×384` / `768×408` | 4.0× | 104.5 ms | 259.1 ms | **7.39 FPS** | Blackhole 커널 `5.9–6.5 ms` |
+| `1280×640` (`LP_NUM_THREADS=4` 부스 CPU 공유) | 11.1× | **168.0 ms** (vs CPU 181.4 ms) | 376.4 ms | **4.77 FPS** (vs CPU 4.55) | **CPU 단독 대비 역전, PSNR 54.02 dB** |
+| `1920×960` Full HD (`LP_NUM_THREADS=12`) | 25.0× | **189.9 ms** (vs CPU 190.1 ms) | 416.6 ms | 4.25 FPS | 12스레드 Ryzen 9700X AVX-512 대등 |
+

@@ -20,7 +20,7 @@
 #   --traffic N                   Number of CARLA Traffic Manager NPC vehicles (default: 12)
 #   --postprocess                 Enable UE5 camera postprocess effects (photorealistic sky + AutoExposure)
 #   --unload-foliage              Unload Foliage/Particles/Decals layers for max FPS (8+ FPS closed-loop)
-#   --cam-preset PRESET           Camera resolution preset: fast (default, 640x320 VP + 512/384 AE) | full (1024px)
+#   --cam-preset PRESET           Camera resolution preset: sharp (default, 640x320 VP + 640/320 AE) | fast (384px) | full (1024px)
 #   --quality-level TIER          CARLA quality tier: Low (default, max FPS) | Medium (+ 512px CSM sun shadows)
 #   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.1 = 10 Hz)
 #   --target-speed MPS            Cruise target speed in m/s (default: 14.0)
@@ -65,7 +65,7 @@ TT_METAL_HOME="${TT_METAL_HOME:-$EXPERIMENTS_DIR/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-$EXPERIMENTS_DIR/tt-raster/build/core/libttraster.so}"
 
 X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
-DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="60"; DELTA="0.1"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
+DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="60"; DELTA="0.1"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="sharp"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"
 
@@ -137,7 +137,7 @@ W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
 [[ "$MAX_DUR" =~ ^[0-9]+$ ]] || die "--max-duration must be an integer >= 0"
 case "$GL_MODE" in auto|dri|software) ;; *) die "--gl must be auto, dri, or software" ;; esac
 case "$QUALITY_LEVEL" in Low|Medium|High|Epic) ;; *) die "--quality-level must be Low, Medium, High, or Epic" ;; esac
-case "$CAM_PRESET" in fast|full) ;; *) die "--cam-preset must be fast or full" ;; esac
+case "$CAM_PRESET" in fast|sharp|full) ;; *) die "--cam-preset must be fast, sharp, or full" ;; esac
 [ "$X11" = 1 ] && [ "$RECORD" = 1 ] && die "--x11 and --record are mutually exclusive"
 
 CARLA_WHL="$CARLA_DIR/PythonAPI/carla/dist/carla-1.0-cp310-cp310-linux_x86_64.whl"
@@ -152,7 +152,7 @@ XODR_HOST_PATH="$CARLA_MAPS_DIR/${MAP_NAME}.xodr"
 RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
 
 CARLA_LP_THREADS="${CARLA_LP_THREADS:-12}"
-CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=1 LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
 CARLA_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_PORT}"
 
 if [ "$DRY" = 1 ]; then
@@ -281,8 +281,8 @@ if [ "$CARLA_EXT" = 0 ]; then
     TTR_VK_DEVICE_TYPE=discrete
     TTR_LP=tensix
     TTR_LP_CHIPS=2
-    TTR_ALLOW_ZPREPASS=1
-   
+    TTR_ALLOW_ZPREPASS=0
+    TTR_IGNORE_WRITEONLY_STENCIL=1
     "LP_NUM_THREADS=${CARLA_LP_THREADS}"
     "VK_ICD_FILENAMES=${MESA_ICD}"
     "$CARLA_DIR/CarlaUnreal.sh"

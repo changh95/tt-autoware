@@ -65,9 +65,13 @@ VP_FRONT_CAM_SPEC: Dict[str, Any] = {
     "roll": 0.0,
 }
 
-# Fast real-time preset (384x192 VP + 384x204 AE front + 5x 192x124 AE surround -> ~71ms 2-cam / ~14 FPS
-# on Town05_Opt Skyscraper Ring Highway!) Preserves exact 2:1 VP, 1.882:1 AE front & 1.548:1 AE surround ratios.
+# Fast real-time preset (384x192 VP + 384x204 AE front + 5x 192x124 AE surround -> ~96ms 2-cam / ~8.2 FPS
+# on Town05_Opt Skyscraper Ring Highway). Preserves exact 2:1 VP, 1.882:1 AE front & 1.548:1 AE surround ratios.
 VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 384, "height": 192}
+
+# Sharp Blackhole-offloaded preset (640x320 VP + 640x340 AE front + 5x 320x208 AE surround = 2.8x pixels
+# for only +5.9 ms on Blackhole Chip 2 & 3 -> ~102ms 2-cam / ~7.6 FPS on 60-car Town05_Opt!).
+VP_FRONT_CAM_SPEC_SHARP: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 640, "height": 320}
 
 # Physical roof sensor-rig yaw offset of the KITScenes training vehicle (`T_world_ego` X-axis is
 # yawed slightly CW relative to straight-ahead vehicle motion in ba826f49 & d96782f8). Calibrated
@@ -88,6 +92,11 @@ AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
 
 AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
     k: ({**v, "width": 384, "height": 204} if k == "front" else {**v, "width": 192, "height": 124})
+    for k, v in AE_SURROUND_RIG.items()
+}
+
+AE_SURROUND_RIG_SHARP: Dict[str, Dict[str, Any]] = {
+    k: ({**v, "width": 640, "height": 340} if k == "front" else {**v, "width": 320, "height": 208})
     for k, v in AE_SURROUND_RIG.items()
 }
 
@@ -125,9 +134,11 @@ VIVID_NPC_COLORS: Tuple[str, ...] = (
 
 
 def camera_specs_for_preset(preset: str = "fast") -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
-    """Return `(vp_spec, ae_rig)` for `'fast'` (real-time CES booth) or `'full'` (native 1024px)."""
+    """Return `(vp_spec, ae_rig)` for `'fast'` (384px), `'sharp'` (640px Blackhole booth), or `'full'` (1024px)."""
     if preset == "full":
         return dict(VP_FRONT_CAM_SPEC), {k: dict(v) for k, v in AE_SURROUND_RIG.items()}
+    if preset == "sharp":
+        return dict(VP_FRONT_CAM_SPEC_SHARP), {k: dict(v) for k, v in AE_SURROUND_RIG_SHARP.items()}
     return dict(VP_FRONT_CAM_SPEC_FAST), {k: dict(v) for k, v in AE_SURROUND_RIG_FAST.items()}
 
 
@@ -2758,8 +2769,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--postprocess", action="store_true", help="Enable UE5 camera postprocess effects")
     ap.add_argument("--unload-foliage", action="store_true", help="Unload Foliage/Particles/Decals layers for max FPS (keeps buildings/walls/streetlights)")
     ap.add_argument("--no-sky-dome", action="store_true", help="Disable 360-deg sunlit cloud sky dome compositing")
-    ap.add_argument("--cam-preset", choices=("fast", "full"), default="fast",
-                    help="Camera resolution preset: fast (640x320 VP + 512/384 AE, ~8 FPS) or full (1024x512 + 1024/512)")
+    ap.add_argument("--cam-preset", choices=("fast", "sharp", "full"), default="sharp",
+                    help="Camera resolution preset: fast (384x192), sharp (640x320 Blackhole default), or full (1024x512)")
     ap.add_argument("--ram-dir", default="/tmp/ces_carla_ram", help="Ring-buffer directory for live JPEGs/NPZ")
     ap.add_argument("--ego-mesh", default=RN.DEFAULT_EGO_MESH, help="Ego vehicle mesh resource for RViz2")
     ap.add_argument("--log-dir", default="", help="Directory for carla_closed_loop.jsonl telemetry")

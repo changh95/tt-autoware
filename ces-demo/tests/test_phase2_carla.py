@@ -489,6 +489,10 @@ class TestClosedLoopController(unittest.TestCase):
         self.assertEqual((vp_f["width"], vp_f["height"]), (384, 192))
         self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (384, 204))
         self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (192, 124))
+        vp_s, ae_s = CLP.camera_specs_for_preset("sharp")
+        self.assertEqual((vp_s["width"], vp_s["height"]), (640, 320))
+        self.assertEqual((ae_s["front"]["width"], ae_s["front"]["height"]), (640, 340))
+        self.assertEqual((ae_s["front_left"]["width"], ae_s["front_left"]["height"]), (320, 208))
         self.assertAlmostEqual(ae_f["front"]["width"] / ae_f["front"]["height"], 1.882, places=2)
         self.assertAlmostEqual(ae_f["front_left"]["width"] / ae_f["front_left"]["height"], 1.548, places=2)
         cal_rig = CLP.build_carla_autoe2e_calibration(ae_f, rig_yaw_offset_rad=CLP.KITSCENES_RIG_YAW_OFFSET_RAD)
@@ -657,7 +661,8 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
             "TTR_VK_DEVICE_TYPE=discrete",
             "TTR_LP=tensix",
             "TTR_LP_CHIPS=2",
-            "TTR_ALLOW_ZPREPASS=1",
+            "TTR_ALLOW_ZPREPASS=0",
+            "TTR_IGNORE_WRITEONLY_STENCIL=1",
             "-ansimalloc -ResX=64 -ResY=64 -windowed",
             "--add-host=host.docker.internal:host-gateway",
             "ces_unified.rviz",
