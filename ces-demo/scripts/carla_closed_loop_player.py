@@ -1652,10 +1652,11 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         # Build OpenDRIVE rasterizer
         xodr_path = Path(args.xodr) if args.xodr else None
         if xodr_path is None:
+            exp_root = Path(os.environ.get("EXPERIMENTS_DIR", str(Path.home() / "experiments")))
             for cand in (
                 Path(f"/ces_carla_maps/{args.map}.xodr"),
-                Path(f"/home/ttuser/experiments/carla-1.0-src/carla/Build/Package/Carla-1.0-Linux-Shipping/CarlaUnreal/Content/Carla/Maps/OpenDrive/{args.map}.xodr"),
-                Path(f"/home/ttuser/experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive/{args.map}.xodr"),
+                exp_root / f"carla-1.0-src/carla/Build/Package/Carla-1.0-Linux-Shipping/CarlaUnreal/Content/Carla/Maps/OpenDrive/{args.map}.xodr",
+                exp_root / f"carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive/{args.map}.xodr",
             ):
                 if cand.is_file():
                     xodr_path = cand

@@ -1,6 +1,6 @@
 # Phase 2 Research: CARLA 1.0 + `tt-raster` on QuietBox2 (Blackhole Chip 2 & Chip 3)
 
-> **Status**: Research complete and archived (2026-12-16). Execution is held until Phase 1 (KITScenes MultiModal Playback on Chip 0 + Chip 1) is signed off.
+> **Status (Updated 2026-12-23)**: **Phase 2 implementation COMPLETE & VERIFIED** on QuietBox2 (All 4 Blackhole Chips: Chip 0 VisionPilot + Chip 1 AutoE2E + Chip 2 & 3 CARLA 1.0 Forward-Shading Shipping `Town05_Opt` 60-car Dual-Ego @ ~5.0 FPS). See [README.md](README.md), [SETUP_QB2.md](SETUP_QB2.md), and `ces-demo/patches/` for the reproducible build & patches. The sections below are preserved as the original 2026-12-16 pre-implementation research archive.
 > **Verified Chip Allocation**:
 > - **Board 0 (`p300c` #0)**: Chip 0 = VisionPilot 3-in-1 (`:20000`), Chip 1 = AutoE2E Reactive v1.0 (`:20001`) — *already verified running concurrently in Phase 1*
 > - **Board 1 (`p300c` #1)**: Chip 2 & Chip 3 = **CARLA 1.0 + `/home/ttuser/experiments/tt-raster`** (100% On-Box, no external PC)

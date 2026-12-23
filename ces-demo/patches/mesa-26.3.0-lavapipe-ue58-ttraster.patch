@@ -1,0 +1,761 @@
+diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
+index d40223f..ec99d25 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -48,6 +48,8 @@
+ #include "util/timespec.h"
+ #include "util/ptralloc.h"
+ #include "nir.h"
++#include <stdlib.h>
++#include <string.h>
+ #include "nir_builder.h"
+ 
+ #ifdef HAVE_MALLINFO2
+@@ -979,6 +981,11 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+    struct lvp_instance *instance = (struct lvp_instance *)device->vk.instance;
+ 
+    int texel_buffer_alignment = device->pscreen->caps.texture_buffer_offset_alignment;
++   const char *ttr_vk_device_type = getenv("TTR_VK_DEVICE_TYPE");
++   VkPhysicalDeviceType dev_type =
++      (ttr_vk_device_type && strcmp(ttr_vk_device_type, "discrete") == 0)
++         ? VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
++         : VK_PHYSICAL_DEVICE_TYPE_CPU;
+ 
+    *p = (struct vk_properties) {
+       /* Vulkan 1.0 */
+@@ -986,7 +993,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .driverVersion = vk_get_driver_version(),
+       .vendorID = VK_VENDOR_ID_MESA,
+       .deviceID = 0,
+-      .deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU,
++      .deviceType = dev_type,
+       .maxImageDimension1D                      = device->pscreen->caps.max_texture_2d_size,
+       .maxImageDimension2D                      = device->pscreen->caps.max_texture_2d_size,
+       .maxImageDimension3D                      = (1 << device->pscreen->caps.max_texture_3d_levels),
+@@ -994,7 +1001,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
+       .maxImageArrayLayers                      = device->pscreen->caps.max_texture_array_layers,
+       .maxTexelBufferElements                   = device->pscreen->caps.max_texel_buffer_elements,
+       .maxUniformBufferRange                    = MIN_SHADER_CAP(device->pscreen, max_const_buffer0_size),
+-      .maxStorageBufferRange                    = device->pscreen->caps.max_shader_buffer_size,
++      .maxStorageBufferRange                    = (1u << 31),
+       .maxPushConstantsSize                     = MAX_PUSH_CONSTANTS_SIZE,
+       .maxMemoryAllocationCount                 = UINT32_MAX,
+       .maxSamplerAllocationCount                = 32 * 1024,
+@@ -1792,8 +1799,19 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice                            physicalDevice,
+    VkPhysicalDeviceMemoryProperties*           pMemoryProperties)
+ {
+-   pMemoryProperties->memoryTypeCount = 1;
++   pMemoryProperties->memoryTypeCount = 3;
+    pMemoryProperties->memoryTypes[0] = (VkMemoryType) {
++      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++      .heapIndex = 0,
++   };
++   pMemoryProperties->memoryTypes[1] = (VkMemoryType) {
++      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++      .heapIndex = 0,
++   };
++   pMemoryProperties->memoryTypes[2] = (VkMemoryType) {
+       .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+@@ -1855,7 +1873,7 @@ lvp_GetMemoryHostPointerPropertiesEXT(
+ {
+    switch (handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: {
+-      pMemoryHostPointerProperties->memoryTypeBits = 1;
++      pMemoryHostPointerProperties->memoryTypeBits = 0x7;
+       return VK_SUCCESS;
+    }
+    default:
+@@ -2416,7 +2434,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDeviceBufferMemoryRequirements(
+     const VkDeviceBufferMemoryRequirements*     pInfo,
+     VkMemoryRequirements2*                      pMemoryRequirements)
+ {
+-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x7;
+    pMemoryRequirements->memoryRequirements.alignment = 64;
+ 
+    if (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
+@@ -2444,7 +2462,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDeviceImageMemoryRequirements(
+     const VkDeviceImageMemoryRequirements*     pInfo,
+     VkMemoryRequirements2*                      pMemoryRequirements)
+ {
+-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x7;
+    pMemoryRequirements->memoryRequirements.alignment = 0;
+    pMemoryRequirements->memoryRequirements.size = 0;
+ 
+@@ -2491,9 +2509,9 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetBufferMemoryRequirements(
+     *    only if the memory type `i` in the VkPhysicalDeviceMemoryProperties
+     *    structure for the physical device is supported.
+     *
+-    * We support exactly one memory type.
++    * We support all three memory types backed by heap 0.
+     */
+-   pMemoryRequirements->memoryTypeBits = 1;
++   pMemoryRequirements->memoryTypeBits = 0x7;
+ 
+    pMemoryRequirements->size = buffer->total_size;
+ }
+@@ -2526,7 +2544,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetImageMemoryRequirements(
+    VkMemoryRequirements*                       pMemoryRequirements)
+ {
+    VK_FROM_HANDLE(lvp_image, image, _image);
+-   pMemoryRequirements->memoryTypeBits = 1;
++   pMemoryRequirements->memoryTypeBits = 0x7;
+ 
+    pMemoryRequirements->size = image->size;
+    pMemoryRequirements->alignment = image->alignment;
+@@ -2701,8 +2719,8 @@ lvp_GetMemoryFdPropertiesKHR(VkDevice _device,
+    assert(pMemoryFdProperties->sType == VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR);
+ 
+    if (assert_memhandle_type(handleType)) {
+-      // There is only one memoryType so select this one
+-      pMemoryFdProperties->memoryTypeBits = 1;
++      // All three memoryTypes share heap 0
++      pMemoryFdProperties->memoryTypeBits = 0x7;
+    }
+    else {
+       const struct lvp_physical_device *pdev = lvp_device_physical(device);
+diff --git a/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c b/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c
+index e56a348..689cb4d 100644
+--- a/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c
++++ b/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c
+@@ -324,7 +324,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetGeneratedCommandsMemoryRequirementsEXT(
+ 
+    size *= pInfo->maxSequenceCount;
+ 
+-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x7;
+    pMemoryRequirements->memoryRequirements.alignment = 4;
+    pMemoryRequirements->memoryRequirements.size = align(size, pMemoryRequirements->memoryRequirements.alignment);
+ }
+diff --git a/src/gallium/frontends/lavapipe/lvp_execute.c b/src/gallium/frontends/lavapipe/lvp_execute.c
+index 9fba115..3b4d326 100644
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -55,9 +55,252 @@
+ #include "vk_util.h"
+ #include "vk_enum_to_str.h"
+ 
++#include <pthread.h>
++#include <time.h>
++
+ #define VK_PROTOTYPES
+ #include <vulkan/vulkan.h>
+ 
++/* ---- Lightweight env-gated lavapipe profiler (TTR_LVP_PROF=1|2) ------------------------------------------ */
++struct lvp_prof_rp {
++   char key[256];
++   uint32_t passes;
++   uint32_t draws;
++   double submit_ms;
++   double wait_ms;
++};
++
++struct lvp_prof_cs {
++   const void *cso;
++   uint16_t wg[3];
++   bool indirect;
++   uint32_t sample_grid[3];
++   uint32_t dispatches;
++   uint64_t total_wgs;
++   double ms;
++};
++
++static struct {
++   pthread_mutex_t mu;
++   int mode;           /* 0=off, 1=non-intrusive, 2=fence-at-end-rendering */
++   bool initialized;
++   uint32_t frame_no;
++   uint32_t cmdbufs;
++   double total_exec_ms;
++   struct lvp_prof_rp rps[128];
++   uint32_t n_rps;
++   struct lvp_prof_cs css[256];
++   uint32_t n_css;
++   uint32_t cs_dispatches;
++   double cs_total_ms;
++   uint32_t copy_i2b_cnt;
++   uint64_t copy_i2b_bytes;
++   double copy_i2b_ms;
++   uint32_t copy_other_cnt;
++   double copy_other_ms;
++   uint32_t blit_cnt;
++   double blit_ms;
++   uint32_t clear_cnt;
++   double clear_ms;
++   uint32_t other_barrier_cnt;
++   double other_barrier_ms;
++   double unattrib_wait_ms;
++} g_lvp_prof = { .mu = PTHREAD_MUTEX_INITIALIZER };
++
++static inline double
++lvp_prof_now_ms(void)
++{
++   struct timespec ts;
++   clock_gettime(CLOCK_MONOTONIC, &ts);
++   return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
++}
++
++static void lvp_prof_dump_locked(const char *trigger);
++
++static void
++lvp_prof_atexit(void)
++{
++   pthread_mutex_lock(&g_lvp_prof.mu);
++   if (g_lvp_prof.total_exec_ms > 0.1 || g_lvp_prof.n_rps > 0 || g_lvp_prof.cs_dispatches > 0)
++      lvp_prof_dump_locked("atexit");
++   pthread_mutex_unlock(&g_lvp_prof.mu);
++}
++
++static inline int
++lvp_prof_mode(void)
++{
++   if (unlikely(!g_lvp_prof.initialized)) {
++      pthread_mutex_lock(&g_lvp_prof.mu);
++      if (!g_lvp_prof.initialized) {
++         const char *e = getenv("TTR_LVP_PROF");
++         g_lvp_prof.mode = (e && *e) ? atoi(e) : 0;
++         g_lvp_prof.initialized = true;
++         if (g_lvp_prof.mode > 0) {
++            fprintf(stderr, "[LVP_PROF] enabled (mode=%d)\n", g_lvp_prof.mode);
++            atexit(lvp_prof_atexit);
++         }
++      }
++      pthread_mutex_unlock(&g_lvp_prof.mu);
++   }
++   return g_lvp_prof.mode;
++}
++
++static const char *
++lvp_prof_short_fmt(enum pipe_format f)
++{
++   const char *n = util_format_name(f);
++   if (strncmp(n, "PIPE_FORMAT_", 12) == 0)
++      return n + 12;
++   return n;
++}
++
++static int
++lvp_prof_find_or_add_rp_locked(const struct pipe_framebuffer_state *fb)
++{
++   char key[256];
++   int pos = snprintf(key, sizeof key, "%ux%u nr=%u [", fb->width, fb->height, fb->nr_cbufs);
++   for (unsigned i = 0; i < fb->nr_cbufs && pos < (int)sizeof(key) - 48; i++) {
++      if (i > 0) key[pos++] = ',';
++      const char *fn = fb->cbufs[i].texture ? lvp_prof_short_fmt(fb->cbufs[i].format) : "null";
++      pos += snprintf(key + pos, sizeof(key) - (size_t)pos, "%s", fn);
++   }
++   snprintf(key + pos, sizeof(key) - (size_t)pos, "] z=%s",
++            fb->zsbuf.texture ? lvp_prof_short_fmt(fb->zsbuf.format) : "none");
++   for (uint32_t i = 0; i < g_lvp_prof.n_rps; i++) {
++      if (strcmp(g_lvp_prof.rps[i].key, key) == 0)
++         return (int)i;
++   }
++   if (g_lvp_prof.n_rps < ARRAY_SIZE(g_lvp_prof.rps)) {
++      uint32_t idx = g_lvp_prof.n_rps++;
++      memset(&g_lvp_prof.rps[idx], 0, sizeof g_lvp_prof.rps[idx]);
++      snprintf(g_lvp_prof.rps[idx].key, sizeof g_lvp_prof.rps[idx].key, "%s", key);
++      return (int)idx;
++   }
++   return -1;
++}
++
++static void
++lvp_prof_record_cs_locked(const void *cso, const uint16_t wg[3], bool indirect,
++                          uint32_t gx, uint32_t gy, uint32_t gz, double dt_ms)
++{
++   g_lvp_prof.cs_dispatches++;
++   g_lvp_prof.cs_total_ms += dt_ms;
++   for (uint32_t i = 0; i < g_lvp_prof.n_css; i++) {
++      struct lvp_prof_cs *e = &g_lvp_prof.css[i];
++      if (e->cso == cso && e->indirect == indirect) {
++         e->dispatches++;
++         e->total_wgs += indirect ? 0ull : (uint64_t)gx * gy * gz;
++         e->ms += dt_ms;
++         return;
++      }
++   }
++   if (g_lvp_prof.n_css < ARRAY_SIZE(g_lvp_prof.css)) {
++      struct lvp_prof_cs *e = &g_lvp_prof.css[g_lvp_prof.n_css++];
++      e->cso = cso;
++      e->wg[0] = wg[0]; e->wg[1] = wg[1]; e->wg[2] = wg[2];
++      e->indirect = indirect;
++      e->sample_grid[0] = gx; e->sample_grid[1] = gy; e->sample_grid[2] = gz;
++      e->dispatches = 1;
++      e->total_wgs = indirect ? 0ull : (uint64_t)gx * gy * gz;
++      e->ms = dt_ms;
++   }
++}
++
++static int
++lvp_prof_cmp_rp(const void *a, const void *b)
++{
++   const struct lvp_prof_rp *ra = (const struct lvp_prof_rp *)a;
++   const struct lvp_prof_rp *rb = (const struct lvp_prof_rp *)b;
++   double ta = ra->submit_ms + ra->wait_ms;
++   double tb = rb->submit_ms + rb->wait_ms;
++   return (tb > ta) - (tb < ta);
++}
++
++static int
++lvp_prof_cmp_cs(const void *a, const void *b)
++{
++   const struct lvp_prof_cs *ca = (const struct lvp_prof_cs *)a;
++   const struct lvp_prof_cs *cb = (const struct lvp_prof_cs *)b;
++   return (cb->ms > ca->ms) - (cb->ms < ca->ms);
++}
++
++static void
++lvp_prof_dump_locked(const char *trigger)
++{
++   g_lvp_prof.frame_no++;
++   double rp_submit_sum = 0.0, rp_wait_sum = 0.0;
++   uint32_t rp_passes_sum = 0, rp_draws_sum = 0;
++   for (uint32_t i = 0; i < g_lvp_prof.n_rps; i++) {
++      rp_submit_sum += g_lvp_prof.rps[i].submit_ms;
++      rp_wait_sum += g_lvp_prof.rps[i].wait_ms;
++      rp_passes_sum += g_lvp_prof.rps[i].passes;
++      rp_draws_sum += g_lvp_prof.rps[i].draws;
++   }
++   double accounted = rp_submit_sum + rp_wait_sum + g_lvp_prof.cs_total_ms +
++                      g_lvp_prof.copy_i2b_ms + g_lvp_prof.copy_other_ms +
++                      g_lvp_prof.blit_ms + g_lvp_prof.clear_ms +
++                      g_lvp_prof.other_barrier_ms + g_lvp_prof.unattrib_wait_ms;
++   double other_ms = g_lvp_prof.total_exec_ms - accounted;
++   fprintf(stderr,
++           "\n[LVP_PROF] === Frame #%u (%s) mode=%d | cmdbufs=%u | total_exec=%.2f ms ===\n"
++           "[LVP_PROF]   Graphics Passes: %.2f ms (submit=%.2f wait=%.2f | %u passes, %u draws)\n"
++           "[LVP_PROF]   Compute:         %.2f ms (%u dispatches, %u unique shaders)\n"
++           "[LVP_PROF]   CopyImgToBuf:    %.2f ms (%u copies, %.2f MB)\n"
++           "[LVP_PROF]   Other Copies:    %.2f ms (%u ops) | Blits: %.2f ms (%u) | Clears: %.2f ms (%u)\n"
++           "[LVP_PROF]   Other Barriers:  %.2f ms (%u) | EndFence(unattrib): %.2f ms | CmdOverhead: %.2f ms\n",
++           g_lvp_prof.frame_no, trigger, g_lvp_prof.mode, g_lvp_prof.cmdbufs, g_lvp_prof.total_exec_ms,
++           rp_submit_sum + rp_wait_sum, rp_submit_sum, rp_wait_sum, rp_passes_sum, rp_draws_sum,
++           g_lvp_prof.cs_total_ms, g_lvp_prof.cs_dispatches, g_lvp_prof.n_css,
++           g_lvp_prof.copy_i2b_ms, g_lvp_prof.copy_i2b_cnt, (double)g_lvp_prof.copy_i2b_bytes / (1024.0 * 1024.0),
++           g_lvp_prof.copy_other_ms, g_lvp_prof.copy_other_cnt, g_lvp_prof.blit_ms, g_lvp_prof.blit_cnt,
++           g_lvp_prof.clear_ms, g_lvp_prof.clear_cnt,
++           g_lvp_prof.other_barrier_ms, g_lvp_prof.other_barrier_cnt, g_lvp_prof.unattrib_wait_ms, other_ms);
++
++   if (g_lvp_prof.n_rps > 0) {
++      qsort(g_lvp_prof.rps, g_lvp_prof.n_rps, sizeof(g_lvp_prof.rps[0]), lvp_prof_cmp_rp);
++      fprintf(stderr, "[LVP_PROF]   -- Top Graphics Render Passes --\n");
++      uint32_t lim = g_lvp_prof.n_rps < 25 ? g_lvp_prof.n_rps : 25;
++      for (uint32_t i = 0; i < lim; i++) {
++         const struct lvp_prof_rp *r = &g_lvp_prof.rps[i];
++         fprintf(stderr, "[LVP_PROF]     %7.2f ms (sub=%6.2f wait=%6.2f) | p=%3u d=%5u | %s\n",
++                 r->submit_ms + r->wait_ms, r->submit_ms, r->wait_ms, r->passes, r->draws, r->key);
++      }
++   }
++   if (g_lvp_prof.n_css > 0) {
++      qsort(g_lvp_prof.css, g_lvp_prof.n_css, sizeof(g_lvp_prof.css[0]), lvp_prof_cmp_cs);
++      fprintf(stderr, "[LVP_PROF]   -- Top Compute Shaders --\n");
++      uint32_t lim = g_lvp_prof.n_css < 15 ? g_lvp_prof.n_css : 15;
++      for (uint32_t i = 0; i < lim; i++) {
++         const struct lvp_prof_cs *c = &g_lvp_prof.css[i];
++         fprintf(stderr, "[LVP_PROF]     %7.2f ms | disp=%4u | wg=%ux%ux%u | %s grid=%ux%ux%u (tot_wg=%llu) | cso=%p\n",
++                 c->ms, c->dispatches, c->wg[0], c->wg[1], c->wg[2],
++                 c->indirect ? "INDIRECT" : "direct  ",
++                 c->sample_grid[0], c->sample_grid[1], c->sample_grid[2],
++                 (unsigned long long)c->total_wgs, c->cso);
++      }
++   }
++   fflush(stderr);
++
++   g_lvp_prof.cmdbufs = 0;
++   g_lvp_prof.total_exec_ms = 0.0;
++   g_lvp_prof.n_rps = 0;
++   g_lvp_prof.n_css = 0;
++   g_lvp_prof.cs_dispatches = 0;
++   g_lvp_prof.cs_total_ms = 0.0;
++   g_lvp_prof.copy_i2b_cnt = 0;
++   g_lvp_prof.copy_i2b_bytes = 0;
++   g_lvp_prof.copy_i2b_ms = 0.0;
++   g_lvp_prof.copy_other_cnt = 0;
++   g_lvp_prof.copy_other_ms = 0.0;
++   g_lvp_prof.blit_cnt = 0;
++   g_lvp_prof.blit_ms = 0.0;
++   g_lvp_prof.clear_cnt = 0;
++   g_lvp_prof.clear_ms = 0.0;
++   g_lvp_prof.other_barrier_cnt = 0;
++   g_lvp_prof.other_barrier_ms = 0.0;
++   g_lvp_prof.unattrib_wait_ms = 0.0;
++}
++
+ #define DOUBLE_EQ(a, b) (fabs((a) - (b)) < DBL_EPSILON)
+ 
+ enum gs_output {
+@@ -120,6 +363,11 @@ struct rendering_state {
+    bool sample_locations_dirty;
+    bool poison_mem;
+    bool noop_fs_bound;
++   int prof_cur_rp;
++   int prof_last_rp;
++   double prof_rp_t0;
++   double prof_exec_t0;
++   uint32_t prof_rp_draws;
+    struct pipe_draw_indirect_info indirect_info;
+    struct pipe_draw_info info;
+ 
+@@ -5615,54 +5863,153 @@ static void lvp_execute_cmd_buffer(struct list_head *cmds,
+       case VK_CMD_DRAW:
+          emit_state(state);
+          handle_draw(cmd, state);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_MULTI_EXT:
+          emit_state(state);
+          handle_draw_multi(cmd, state);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_INDEXED:
+          emit_state(state);
+          handle_draw_indexed(cmd, state);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_INDIRECT:
+          emit_state(state);
+          handle_draw_indirect(cmd, state, false);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_INDEXED_INDIRECT:
+          emit_state(state);
+          handle_draw_indirect(cmd, state, true);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_MULTI_INDEXED_EXT:
+          emit_state(state);
+          handle_draw_multi_indexed(cmd, state);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DISPATCH:
+-         emit_compute_state(state);
+-         handle_dispatch(cmd, state);
+-         break;
+       case VK_CMD_DISPATCH_BASE:
++      case VK_CMD_DISPATCH_INDIRECT: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          emit_compute_state(state);
+-         handle_dispatch_base(cmd, state);
+-         break;
+-      case VK_CMD_DISPATCH_INDIRECT:
+-         emit_compute_state(state);
+-         handle_dispatch_indirect(cmd, state);
++         if (cmd->type == VK_CMD_DISPATCH)
++            handle_dispatch(cmd, state);
++         else if (cmd->type == VK_CMD_DISPATCH_BASE)
++            handle_dispatch_base(cmd, state);
++         else
++            handle_dispatch_indirect(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            const struct lvp_shader *cs = state->shaders[MESA_SHADER_COMPUTE];
++            const void *cso = cs ? cs->shader_cso : NULL;
++            uint16_t wg[3] = {0, 0, 0};
++            if (cs && cs->pipeline_nir && cs->pipeline_nir->nir) {
++               wg[0] = cs->pipeline_nir->nir->info.workgroup_size[0];
++               wg[1] = cs->pipeline_nir->nir->info.workgroup_size[1];
++               wg[2] = cs->pipeline_nir->nir->info.workgroup_size[2];
++            }
++            const bool ind = (cmd->type == VK_CMD_DISPATCH_INDIRECT);
++            const uint32_t gx = ind ? 0 : state->dispatch_info.grid[0];
++            const uint32_t gy = ind ? 0 : state->dispatch_info.grid[1];
++            const uint32_t gz = ind ? 0 : state->dispatch_info.grid[2];
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            lvp_prof_record_cs_locked(cso, wg, ind, gx, gy, gz, dt);
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++            state->prof_last_rp = -1;
++         }
+          break;
+-      case VK_CMD_COPY_BUFFER2:
++      }
++      case VK_CMD_COPY_BUFFER2: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          handle_copy_buffer(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            g_lvp_prof.copy_other_cnt++;
++            g_lvp_prof.copy_other_ms += dt;
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++         }
+          break;
+-      case VK_CMD_COPY_IMAGE2:
++      }
++      case VK_CMD_COPY_IMAGE2: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          handle_copy_image(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            g_lvp_prof.copy_other_cnt++;
++            g_lvp_prof.copy_other_ms += dt;
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++         }
+          break;
+-      case VK_CMD_BLIT_IMAGE2:
++      }
++      case VK_CMD_BLIT_IMAGE2: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          handle_blit_image(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            g_lvp_prof.blit_cnt++;
++            g_lvp_prof.blit_ms += dt;
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++         }
+          break;
+-      case VK_CMD_COPY_BUFFER_TO_IMAGE2:
++      }
++      case VK_CMD_COPY_BUFFER_TO_IMAGE2: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          handle_copy_buffer_to_image(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            g_lvp_prof.copy_other_cnt++;
++            g_lvp_prof.copy_other_ms += dt;
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++         }
+          break;
+-      case VK_CMD_COPY_IMAGE_TO_BUFFER2:
++      }
++      case VK_CMD_COPY_IMAGE_TO_BUFFER2: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          handle_copy_image_to_buffer2(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double t1 = lvp_prof_now_ms();
++            const double dt = t1 - t0;
++            const struct VkCopyImageToBufferInfo2 *ci = cmd->u.copy_image_to_buffer2.copy_image_to_buffer_info;
++            VK_FROM_HANDLE(lvp_image, src_img, ci->srcImage);
++            uint64_t bytes = 0;
++            bool trigger_dump = false;
++            char trig[128] = "";
++            for (uint32_t r = 0; r < ci->regionCount; r++) {
++               const VkExtent3D ex = ci->pRegions[r].imageExtent;
++               const enum pipe_format pf = src_img->planes[0].bo->format;
++               bytes += (uint64_t)ex.width * ex.height * ex.depth * util_format_get_blocksize(pf);
++               if (ex.width >= 256 && ex.height >= 128) {
++                  trigger_dump = true;
++                  snprintf(trig, sizeof trig, "readback %ux%u %s", ex.width, ex.height, lvp_prof_short_fmt(pf));
++               }
++            }
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            g_lvp_prof.copy_i2b_cnt++;
++            g_lvp_prof.copy_i2b_bytes += bytes;
++            g_lvp_prof.copy_i2b_ms += dt;
++            if (trigger_dump) {
++               g_lvp_prof.total_exec_ms += (t1 - state->prof_exec_t0);
++               state->prof_exec_t0 = t1;
++               lvp_prof_dump_locked(trig);
++               state->prof_last_rp = -1;
++            }
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++         }
+          break;
++      }
+       case VK_CMD_UPDATE_BUFFER:
+          handle_update_buffer(cmd, state);
+          break;
+@@ -5670,24 +6017,50 @@ static void lvp_execute_cmd_buffer(struct list_head *cmds,
+          handle_fill_buffer(cmd, state);
+          break;
+       case VK_CMD_CLEAR_COLOR_IMAGE:
+-         handle_clear_color_image(cmd, state);
+-         break;
+       case VK_CMD_CLEAR_DEPTH_STENCIL_IMAGE:
+-         handle_clear_ds_image(cmd, state);
+-         break;
+-      case VK_CMD_CLEAR_ATTACHMENTS:
+-         handle_clear_attachments(cmd, state);
++      case VK_CMD_CLEAR_ATTACHMENTS: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
++         if (cmd->type == VK_CMD_CLEAR_COLOR_IMAGE)
++            handle_clear_color_image(cmd, state);
++         else if (cmd->type == VK_CMD_CLEAR_DEPTH_STENCIL_IMAGE)
++            handle_clear_ds_image(cmd, state);
++         else
++            handle_clear_attachments(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            g_lvp_prof.clear_cnt++;
++            g_lvp_prof.clear_ms += dt;
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++         }
+          break;
++      }
+       case VK_CMD_RESOLVE_IMAGE2:
+          handle_resolve_image(cmd, state);
+          break;
+-      case VK_CMD_PIPELINE_BARRIER2:
++      case VK_CMD_PIPELINE_BARRIER2: {
+          /* flushes are actually stalls, so multiple flushes are redundant */
+          if (did_flush)
+             continue;
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          handle_pipeline_barrier(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            if (state->prof_last_rp >= 0 && (uint32_t)state->prof_last_rp < g_lvp_prof.n_rps) {
++               g_lvp_prof.rps[state->prof_last_rp].wait_ms += dt;
++               state->prof_last_rp = -1;
++            } else {
++               g_lvp_prof.other_barrier_cnt++;
++               g_lvp_prof.other_barrier_ms += dt;
++            }
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++         }
+          did_flush = true;
+          continue;
++      }
+       case VK_CMD_BEGIN_QUERY_INDEXED_EXT:
+          handle_begin_query_indexed_ext(cmd, state);
+          break;
+@@ -5797,12 +6170,47 @@ static void lvp_execute_cmd_buffer(struct list_head *cmds,
+       case VK_CMD_SET_COLOR_WRITE_ENABLE_EXT:
+          handle_set_color_write_enable(cmd, state);
+          break;
+-      case VK_CMD_BEGIN_RENDERING:
++      case VK_CMD_BEGIN_RENDERING: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          handle_begin_rendering(cmd, state);
++         if (unlikely(pmode > 0)) {
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            state->prof_cur_rp = lvp_prof_find_or_add_rp_locked(&state->framebuffer);
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++            state->prof_rp_t0 = t0;
++            state->prof_rp_draws = 0;
++            state->prof_last_rp = -1;
++         }
+          break;
+-      case VK_CMD_END_RENDERING2_KHR:
++      }
++      case VK_CMD_END_RENDERING2_KHR: {
++         const int pmode = lvp_prof_mode();
+          handle_end_rendering(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double t_sub_end = lvp_prof_now_ms();
++            double wait_dt = 0.0;
++            if (pmode >= 2) {
++               finish_fence(state);
++               wait_dt = lvp_prof_now_ms() - t_sub_end;
++            }
++            const double sub_dt = t_sub_end - state->prof_rp_t0;
++            if (state->prof_cur_rp >= 0) {
++               pthread_mutex_lock(&g_lvp_prof.mu);
++               if ((uint32_t)state->prof_cur_rp < g_lvp_prof.n_rps) {
++                  g_lvp_prof.rps[state->prof_cur_rp].passes++;
++                  g_lvp_prof.rps[state->prof_cur_rp].draws += state->prof_rp_draws;
++                  g_lvp_prof.rps[state->prof_cur_rp].submit_ms += sub_dt;
++                  g_lvp_prof.rps[state->prof_cur_rp].wait_ms += wait_dt;
++               }
++               pthread_mutex_unlock(&g_lvp_prof.mu);
++               state->prof_last_rp = (pmode >= 2) ? -1 : state->prof_cur_rp;
++            }
++            state->prof_cur_rp = -1;
++            state->prof_rp_draws = 0;
++         }
+          break;
++      }
+       case VK_CMD_BIND_INDEX_BUFFER3_KHR:
+          handle_index_buffer3(cmd, state);
+          break;
+@@ -5812,23 +6220,45 @@ static void lvp_execute_cmd_buffer(struct list_head *cmds,
+       case VK_CMD_DRAW_INDIRECT2_KHR:
+          emit_state(state);
+          handle_draw_indirect2(cmd, state, false);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_INDEXED_INDIRECT2_KHR:
+          emit_state(state);
+          handle_draw_indirect2(cmd, state, true);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_INDIRECT_COUNT2_KHR:
+          emit_state(state);
+          handle_draw_indirect_count2(cmd, state, false);
++         state->prof_rp_draws++;
+          break;
+       case VK_CMD_DRAW_INDEXED_INDIRECT_COUNT2_KHR:
+          emit_state(state);
+          handle_draw_indirect_count2(cmd, state, true);
++         state->prof_rp_draws++;
+          break;
+-      case VK_CMD_DISPATCH_INDIRECT2_KHR:
++      case VK_CMD_DISPATCH_INDIRECT2_KHR: {
++         const int pmode = lvp_prof_mode();
++         const double t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+          emit_compute_state(state);
+          handle_dispatch_indirect2(cmd, state);
++         if (unlikely(pmode > 0)) {
++            const double dt = lvp_prof_now_ms() - t0;
++            const struct lvp_shader *cs = state->shaders[MESA_SHADER_COMPUTE];
++            const void *cso = cs ? cs->shader_cso : NULL;
++            uint16_t wg[3] = {0, 0, 0};
++            if (cs && cs->pipeline_nir && cs->pipeline_nir->nir) {
++               wg[0] = cs->pipeline_nir->nir->info.workgroup_size[0];
++               wg[1] = cs->pipeline_nir->nir->info.workgroup_size[1];
++               wg[2] = cs->pipeline_nir->nir->info.workgroup_size[2];
++            }
++            pthread_mutex_lock(&g_lvp_prof.mu);
++            lvp_prof_record_cs_locked(cso, wg, true, 0, 0, 0, dt);
++            pthread_mutex_unlock(&g_lvp_prof.mu);
++            state->prof_last_rp = -1;
++         }
+          break;
++      }
+       case VK_CMD_DRAW_MESH_TASKS_INDIRECT2_EXT:
+          emit_state(state);
+          handle_draw_mesh_tasks_indirect2(cmd, state);
+@@ -6089,6 +6519,10 @@ VkResult lvp_execute_cmds(struct lvp_device *device,
+    state->index_size = 4;
+    state->index_buffer_size = sizeof(uint32_t);
+    state->index_buffer = state->device->zero_buffer;
++   state->prof_cur_rp = -1;
++   state->prof_last_rp = -1;
++   const int pmode = lvp_prof_mode();
++   state->prof_exec_t0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+ 
+    /* create a gallium context */
+    lvp_execute_cmd_buffer(&cmd_buffer->vk.cmd_queue.cmds, state, device->print_cmds);
+@@ -6103,7 +6537,22 @@ VkResult lvp_execute_cmds(struct lvp_device *device,
+       }
+    }
+ 
++   const double t_f0 = unlikely(pmode > 0) ? lvp_prof_now_ms() : 0.0;
+    finish_fence(state);
++   if (unlikely(pmode > 0)) {
++      const double t_end = lvp_prof_now_ms();
++      const double f_dt = t_end - t_f0;
++      pthread_mutex_lock(&g_lvp_prof.mu);
++      g_lvp_prof.cmdbufs++;
++      g_lvp_prof.total_exec_ms += (t_end - state->prof_exec_t0);
++      if (state->prof_last_rp >= 0 && (uint32_t)state->prof_last_rp < g_lvp_prof.n_rps) {
++         g_lvp_prof.rps[state->prof_last_rp].wait_ms += f_dt;
++         state->prof_last_rp = -1;
++      } else {
++         g_lvp_prof.unattrib_wait_ms += f_dt;
++      }
++      pthread_mutex_unlock(&g_lvp_prof.mu);
++   }
+ 
+    util_dynarray_foreach (&state->push_desc_sets, struct lvp_descriptor_set *, set)
+       lvp_descriptor_set_destroy(device, *set);

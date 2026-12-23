@@ -46,8 +46,8 @@ try:
 except ImportError:  # pragma: no cover
     carla = None
 
-TOWN04_XODR = Path(
-    "/home/ttuser/experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive/Town04_Opt.xodr"
+TOWN04_XODR = (
+    Path.home() / "experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive/Town04_Opt.xodr"
 )
 
 
@@ -707,6 +707,55 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
             self.assertEqual(info["xodr"]["roads"], 276)
             self.assertEqual(info["xodr"]["map_context_shape"], [14, 450, 300])
             self.assertEqual(info["xodr"]["route_mask_shape"], [2, 450, 300])
+
+    def test_setup_qb2_patches_and_streaming_scripts(self) -> None:
+        setup_sh = SCRIPTS_DIR / "setup_qb2.sh"
+        r_syn = subprocess.run(["bash", "-n", str(setup_sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(r_syn.returncode, 0, r_syn.stderr)
+
+        r_chk = subprocess.run(["bash", str(setup_sh), "--check"], capture_output=True, text=True, check=False)
+        self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+        self.assertIn("Audit complete", r_chk.stdout)
+
+        r_dry = subprocess.run(
+            ["bash", str(setup_sh), "--phase2-fwd", "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        for token in (
+            "tt-raster-ue58-blackhole.patch",
+            "mesa-26.3.0-lavapipe-ue58-ttraster.patch",
+            "carla-1.0-forward-shading-ttraster.patch",
+            "changh95/vision_pilot-p150",
+            "changh95/auto_e2e-p150",
+            "Town04_Opt+/Game/Carla/Maps/Town05_Opt",
+        ):
+            self.assertIn(token, r_dry.stdout, f"missing {token!r} in setup_qb2.sh --dry-run")
+
+        # Verify all 3 upstream patches exist, are non-empty, and contain no hardcoded /home/ paths
+        patch_dir = CES_ROOT / "patches"
+        for pf in (
+            "tt-raster-ue58-blackhole.patch",
+            "mesa-26.3.0-lavapipe-ue58-ttraster.patch",
+            "carla-1.0-forward-shading-ttraster.patch",
+        ):
+            p = patch_dir / pf
+            self.assertTrue(p.is_file(), f"missing patch {p}")
+            txt = p.read_text(encoding="utf-8")
+            self.assertGreater(len(txt), 1000)
+            self.assertNotIn("/home/", txt, f"hardcoded /home/ path found in {pf}")
+
+        # Verify live streaming helper scripts compile cleanly
+        for sname in ("live_stream_node.py", "serve_tailscale.py"):
+            rc = subprocess.run(
+                [sys.executable, "-m", "py_compile", str(SCRIPTS_DIR / sname)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(rc.returncode, 0, f"{sname}: {rc.stderr}")
+
+        # Verify key CES docs exist
+        for dname in ("README.md", "SETUP_QB2.md", "PLAN.md", "PHASE2_CARLA_TTRASTER_RESEARCH.md"):
+            self.assertTrue((CES_ROOT / dname).is_file(), f"missing doc {dname}")
 
 
 if __name__ == "__main__":

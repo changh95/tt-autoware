@@ -1,0 +1,295 @@
+diff --git a/CMake/Dependencies.cmake b/CMake/Dependencies.cmake
+index af1c477..e4ac056 100644
+--- a/CMake/Dependencies.cmake
++++ b/CMake/Dependencies.cmake
+@@ -150,13 +150,15 @@ set (
+   BOOST_INCLUDED_PROJECTS
+   asio
+   iterator
+-  python
+   date_time
+   geometry
+   container
+   variant2
+   gil
+ )
++if (BUILD_PYTHON_API)
++  list (APPEND BOOST_INCLUDED_PROJECTS python)
++endif ()
+ set (
+   BOOST_EXCLUDED_PROJECTS
+   # filesystem # <- Boost.GIL links with Boost.filesystem, so we can't remove the dependency yet.
+diff --git a/Unreal/CarlaUnreal/Config/DefaultEngine.ini b/Unreal/CarlaUnreal/Config/DefaultEngine.ini
+index a6fb4e8..5129692 100644
+--- a/Unreal/CarlaUnreal/Config/DefaultEngine.ini
++++ b/Unreal/CarlaUnreal/Config/DefaultEngine.ini
+@@ -10,39 +10,38 @@ DefaultGraphicsPerformance=Maximum
+ AppliedDefaultGraphicsPerformance=Maximum
+ 
+ [/Script/EngineSettings.GameMapsSettings]
+-EditorStartupMap=/Game/Carla/Maps/Town10HD_Opt.Town10HD_Opt
+-GameDefaultMap=/Game/Carla/Maps/Town10HD_Opt.Town10HD_Opt
+-ServerDefaultMap=/Game/Carla/Maps/Town10HD_Opt.Town10HD_Opt
++EditorStartupMap=/Game/Carla/Maps/Town04_Opt.Town04_Opt
++GameDefaultMap=/Game/Carla/Maps/Town04_Opt.Town04_Opt
++ServerDefaultMap=/Game/Carla/Maps/Town04_Opt.Town04_Opt
+ GlobalDefaultGameMode=/Game/Carla/Blueprints/Game/CarlaGameMode.CarlaGameMode_C
+ GameInstanceClass=/Script/Carla.CarlaGameInstance
+-TransitionMap=/Game/Carla/Maps/Town10HD_Opt.Town10HD_Opt
++TransitionMap=/Game/Carla/Maps/Town04_Opt.Town04_Opt
+ GlobalDefaultServerGameMode=/Game/Carla/Blueprints/Game/CarlaGameMode.CarlaGameMode_C
+ 
+ [/Script/Engine.RendererSettings]
+-r.DefaultFeature.MotionBlur=True
+-r.VelocityOutputPass=True
++; Forward-Shading + tt-raster (Tenstorrent Blackhole Chip 2 & 3) QuietBox2 preset:
++; Single color RT + depth maps directly onto tt-raster's hardware rasterizer while
++; eliminating Deferred 7-MRT, Lumen, VSM, Nanite, Volumetric Clouds, and Ray Tracing.
++r.ForwardShading=True
++r.DBuffer=False
++r.Nanite.ProjectEnabled=False
++r.DefaultFeature.MotionBlur=False
++r.VelocityOutputPass=2
+ r.AllowStaticLighting=True
+ r.DiscardUnusedQuality=True
+ r.DefaultFeature.Bloom=False
+ r.DefaultFeature.AmbientOcclusion=False
+ r.DefaultFeature.AmbientOcclusionStaticFraction=False
+-r.DefaultFeature.AutoExposure=False
+-; UE5 CARLA uses SetCustomPrimitiveDataVector4 for semantic tagging, not
+-; CustomDepth+Stencil. 3 (depth+stencil) is the Epic value; the Low tier drops
+-; it to 1 to skip the stencil target (~40-80 MB at 1080p) through
+-; CarlaDeviceProfileSelectorModule.
+-r.CustomDepth=3
+-r.Streaming.PoolSize=4000
++r.DefaultFeature.AutoExposure=True
++r.DefaultFeature.AntiAliasing=0
++r.CustomDepth=0
++r.Streaming.PoolSize=2000
+ r.Streaming.LimitPoolSizeToVRAM=1
+ r.Vulkan.EnableDefragmentation=1
+ r.TextureStreaming=True
+-r.GenerateMeshDistanceFields=True
++r.GenerateMeshDistanceFields=False
+ r.DistanceFieldBuild.EightBit=False
+ r.DistanceFieldBuild.Compress=False
+-; Mesh distance field atlas. Must stay at UE5.5 engine defaults (1024/2048):
+-; large Nanite meshes such as palm trees don't fit in a 512 XY atlas, which
+-; made their DistanceFieldShadowing shadows pop in only at short range on
+-; the High/Epic tiers. Lumen SDF tracing shares this atlas too.
+ r.DistanceFields.AtlasSizeXY=1024
+ r.DistanceFields.AtlasSizeZ=2048
+ r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange=True
+@@ -51,75 +50,53 @@ r.GPUSkin.Support16BitBoneIndex=True
+ r.GPUSkin.UnlimitedBoneInfluences=True
+ r.SkinCache.CompileShaders=True
+ SkeletalMesh.UseExperimentalChunking=1
+-r.Lumen.TraceMeshSDFs=1
+-r.ReflectionMethod=1
+-r.DynamicGlobalIlluminationMethod=1
+-; r.RayTracing is ECVF_ReadOnly: it can ONLY be set at engine init from this
+-; ini. Runtime `GEngine->Exec("r.RayTracing 1")` is a silent no-op, so the RT
+-; subsystem must be initialized True here for Epic tier HW-RT to work at all.
+-; Non-Epic tiers keep HW-RT effectively off via
+-; `r.RayTracing.ForceAllRayTracingEffects 0` (runtime-settable in their tier
+-; launch commands); Epic tier then flips the per-effect switches on. Users can
+-; still launch with `-execcmds="r.RayTracing.ForceAllRayTracingEffects 1"` to
+-; override without switching tiers.
+-r.RayTracing=True
+-; Lumen tracing backend toggle: True = hardware ray tracing (better quality,
+-; some GPU cost), False = software SDF tracing (r.Lumen.TraceMeshSDFs path).
+-; Pairs with r.RayTracing.Shadows below: True = ray-traced direct shadows,
+-; False = virtual shadow maps.
+-;
+-; BOTH MUST STAY False WHILE PATH-TRACED SENSORS ARE IN USE. UE keeps a single
+-; per-scene cache of ray tracing mesh commands, typed either RayTracing (Lumen
+-; HW-RT / RT shadows) or PathTracing (rt_lens). If the viewport renders with
+-; any hardware RT effect while a path-traced sensor streams, the two renders
+-; alternate the cache type every frame and each flip re-caches every primitive
+-; in the scene (~85 ms for the ~34k streamed primitives of a large World
+-; Partition town -- this was the flat, resolution- and spp-independent
+-; ~270 ms/frame rt_lens cost on Town12). The engine-side gate (see
+-; RayTracing::OnRenderBegin in the UE fork) skips the flip only for renders
+-; with NO ray tracing work, which is what these two False values guarantee.
++r.Lumen.TraceMeshSDFs=0
++r.ReflectionMethod=0
++r.DynamicGlobalIlluminationMethod=0
++r.RayTracing=False
+ r.Lumen.HardwareRayTracing=False
+ r.Lumen.HardwareRayTracing.LightingMode=3
+-r.Lumen.HardwareRayTracing.HitLighting.Skylight=1
+-; Bring reflection captures into HW-RT hit lighting and use VSM-resolution
+-; shadow samples inside reflections. Inert when r.Lumen.HardwareRayTracing
+-; is 0 (Low/Medium tiers), so safe to set globally.
+-r.Lumen.HardwareRayTracing.HitLighting.ReflectionCaptures=1
+-r.Lumen.HardwareRayTracing.HitLighting.ShadowMode=1
+-r.Lumen.TranslucencyReflections.FrontLayer.EnableForProject=True
++r.Lumen.HardwareRayTracing.HitLighting.Skylight=0
++r.Lumen.HardwareRayTracing.HitLighting.ReflectionCaptures=0
++r.Lumen.HardwareRayTracing.HitLighting.ShadowMode=0
++r.Lumen.TranslucencyReflections.FrontLayer.EnableForProject=False
+ r.RayTracing.Shadows=False
+ r.RayTracing.UseTextureLod=True
+-r.PathTracing=True
+-; The path tracer's on-screen progress bar renders into sensor captures.
++r.PathTracing=False
+ r.PathTracing.ProgressDisplay=False
+-; Path-tracer denoiser selection lives in [SystemSettings] below: the
+-; r.PathTracing.*.Name cvars are not URendererSettings UPROPERTYs, so this
+-; section would silently drop them.
+-; NOTE: r.AllowOcclusionQueries and r.Vulkan.Submission.* moved to the
+-; [SystemSettings] section below. This section ([/Script/Engine.RendererSettings])
+-; only applies keys backed by a URendererSettings UPROPERTY, so ECVF_ReadOnly
+-; cvars like r.Vulkan.Submission.UseInterruptThread were being SILENTLY IGNORED
+-; here. [SystemSettings] is applied early enough at init to honour ReadOnly cvars.
+-r.Shadow.Virtual.Enable=1
++r.Shadow.Virtual.Enable=0
+ r.RayTracing.Shadows.AvoidSelfIntersectionTraceDistance=6
+-r.ReflectionCaptureResolution=512
+-r.CARLA.EnableSegmentationRendering=1
++r.ReflectionCaptureResolution=64
++r.CARLA.EnableSegmentationRendering=0
+ 
+ r.Lumen.ScreenProbeGather.ShortRangeAO.ScreenSpace.FoliageOcclusionStrength=0.0
+ r.Lumen.ScreenProbeGather.ShortRangeAO.ScreenSpace.SlopeCompareToleranceScale=0.5
+ r.Lumen.TraceDistanceScale=1.0
+ 
+-r.Shadow.Virtual.TranslucentQuality=1
+-# r.Lumen.ScreenProbeGather.DownsampleFactor=8
+-r.MegaLights.EnableForProject=True
++r.Shadow.Virtual.TranslucentQuality=0
++r.MegaLights.EnableForProject=False
+ 
+ [SystemSettings]
+-; Epic values of CVars that are not ECVF_Scalability, so DefaultScalability.ini
+-; cannot carry them. CarlaDeviceProfileSelectorModule lowers them per tier.
+-r.Shadow.DistanceScale=2
+-r.Shadow.Virtual.UseFarShadowCulling=0
++; Forward-Shading + tt-raster baked ReadOnly/System CVars
++r.ForwardShading=1
++r.VelocityOutputPass=2
++r.MSAACount=1
++r.Nanite=0
++r.CARLA.EnableSegmentationRendering=0
++r.VolumetricCloud=0
++r.VolumetricFog=0
++r.SkyLight.RealTimeReflectionCapture=0
++r.ReflectionMethod=0
++r.DynamicGlobalIlluminationMethod=0
++r.AntiAliasingMethod=0
++r.Shadow.Virtual.Enable=0
++r.Shadow.CSM.MaxCascades=1
++r.Shadow.MaxResolution=512
++r.Shadow.MaxCSMResolution=512
++r.Shadow.DistanceScale=1
++r.Shadow.Virtual.UseFarShadowCulling=1
+ r.Lumen.Reflections.MaxRoughnessToTrace=0.2
+-foliage.DitheredLOD=1
++foliage.DitheredLOD=0
+ 
+ ; Reduce temporal shimmer on subpixel building edges and foliage in TSR.
+ ; Keep more history and detect thin geometry instead of rejecting its history.
+@@ -292,6 +269,7 @@ LevelStreaming.ShouldReuseUnloadedButStillAroundLevels=0
+ ; between the two materials; this keeps the plain MI_Clouds master (with its
+ ; BaseNoiseExp formula extended through 100) for the whole 0-100 range.
+ carla.Weather.EnableOvercastClouds=0
++carla.Camera.ExposureMotionBlur=0
+ 
+ [/Script/AIModule.AISense_Sight]
+ bAutoRegisterAllPawnsAsSources=False
+diff --git a/Unreal/CarlaUnreal/Config/DefaultScalability.ini b/Unreal/CarlaUnreal/Config/DefaultScalability.ini
+index c05f4ab..7de7d6a 100644
+--- a/Unreal/CarlaUnreal/Config/DefaultScalability.ini
++++ b/Unreal/CarlaUnreal/Config/DefaultScalability.ini
+@@ -71,7 +71,7 @@ r.TSR.RejectionAntiAliasingQuality=3
+ [ShadowQuality@0]
+ r.LightMaxDrawDistanceScale=1.0
+ r.LightFunctionQuality=0
+-r.ShadowQuality=1
++r.ShadowQuality=0
+ r.Shadow.CSM.MaxCascades=1
+ r.Shadow.MaxResolution=512
+ r.Shadow.MaxCSMResolution=512
+@@ -85,11 +85,11 @@ r.DistanceFieldAO=0
+ 
+ [ShadowQuality@1]
+ r.LightMaxDrawDistanceScale=1.0
+-r.LightFunctionQuality=1
+-r.ShadowQuality=3
++r.LightFunctionQuality=0
++r.ShadowQuality=1
+ r.Shadow.CSM.MaxCascades=1
+-r.Shadow.MaxResolution=1024
+-r.Shadow.MaxCSMResolution=1024
++r.Shadow.MaxResolution=512
++r.Shadow.MaxCSMResolution=512
+ r.Shadow.Virtual.MaxPhysicalPages=4096
+ r.Shadow.Virtual.ResolutionLodBiasDirectional=1.0
+ r.Shadow.Virtual.ResolutionLodBiasDirectionalMoving=1.0
+diff --git a/Unreal/CarlaUnreal/Source/CarlaDeviceProfileSelector/Private/CarlaDeviceProfileSelectorModule.cpp b/Unreal/CarlaUnreal/Source/CarlaDeviceProfileSelector/Private/CarlaDeviceProfileSelectorModule.cpp
+index 7ab3b55..bc1c996 100644
+--- a/Unreal/CarlaUnreal/Source/CarlaDeviceProfileSelector/Private/CarlaDeviceProfileSelectorModule.cpp
++++ b/Unreal/CarlaUnreal/Source/CarlaDeviceProfileSelector/Private/CarlaDeviceProfileSelectorModule.cpp
+@@ -29,7 +29,7 @@ enum class QualityTier {
+ };
+ 
+ // Tier selected when `-quality-level=` is absent on the command line.
+-inline constexpr std::string_view kDefaultQualityLevel{"Epic"};
++inline constexpr std::string_view kDefaultQualityLevel{"Low"};
+ 
+ // Case-sensitive lookup. Valid inputs are exactly the PascalCase strings
+ // "Low", "Medium", "High", "Epic". Any other input (different casing,
+@@ -79,26 +79,44 @@ struct CVarOverride {
+ // be lowered here, at ECVF_SetByDeviceProfile.
+ constexpr CVarOverride kLowOverrides[] = {
+     {TEXT("r.DynamicGlobalIlluminationMethod"), TEXT("0")},
+-    {TEXT("r.ReflectionMethod"), TEXT("2")},
++    {TEXT("r.ReflectionMethod"), TEXT("0")},
+     {TEXT("r.Streaming.PoolSize"), TEXT("2000")},
++    {TEXT("r.Nanite"), TEXT("0")},
+     {TEXT("r.Nanite.Streaming.StreamingPoolSize"), TEXT("768")},
+-    {TEXT("r.ReflectionCaptureResolution"), TEXT("128")},
+-    {TEXT("r.CustomDepth"), TEXT("1")},
++    {TEXT("r.ReflectionCaptureResolution"), TEXT("64")},
++    {TEXT("r.CustomDepth"), TEXT("0")},
+     {TEXT("r.DefaultFeature.MotionBlur"), TEXT("0")},
+-    {TEXT("r.AntiAliasingMethod"), TEXT("2")},
++    {TEXT("r.AntiAliasingMethod"), TEXT("0")},
++    {TEXT("r.MSAACount"), TEXT("1")},
++    {TEXT("r.VolumetricCloud"), TEXT("0")},
++    {TEXT("r.VolumetricFog"), TEXT("0")},
++    {TEXT("r.SkyLight.RealTimeReflectionCapture"), TEXT("0")},
++    {TEXT("r.Shadow.Virtual.Enable"), TEXT("0")},
+     {TEXT("r.Shadow.DistanceScale"), TEXT("1")},
+     {TEXT("r.Shadow.Virtual.UseFarShadowCulling"), TEXT("1")},
++    {TEXT("r.CARLA.EnableSegmentationRendering"), TEXT("0")},
++    {TEXT("carla.Camera.ExposureMotionBlur"), TEXT("0")},
+     {TEXT("carla.Camera.UseRayTracing"), TEXT("0")},
+ };
+ 
+ constexpr CVarOverride kMediumOverrides[] = {
+     {TEXT("r.DynamicGlobalIlluminationMethod"), TEXT("0")},
+-    {TEXT("r.ReflectionMethod"), TEXT("2")},
+-    {TEXT("r.Streaming.PoolSize"), TEXT("3000")},
+-    {TEXT("r.ReflectionCaptureResolution"), TEXT("256")},
+-    {TEXT("r.AntiAliasingMethod"), TEXT("2")},
+-    {TEXT("r.Shadow.DistanceScale"), TEXT("1.5")},
++    {TEXT("r.ReflectionMethod"), TEXT("0")},
++    {TEXT("r.Streaming.PoolSize"), TEXT("2000")},
++    {TEXT("r.Nanite"), TEXT("0")},
++    {TEXT("r.ReflectionCaptureResolution"), TEXT("64")},
++    {TEXT("r.CustomDepth"), TEXT("0")},
++    {TEXT("r.DefaultFeature.MotionBlur"), TEXT("0")},
++    {TEXT("r.AntiAliasingMethod"), TEXT("0")},
++    {TEXT("r.MSAACount"), TEXT("1")},
++    {TEXT("r.VolumetricCloud"), TEXT("0")},
++    {TEXT("r.VolumetricFog"), TEXT("0")},
++    {TEXT("r.SkyLight.RealTimeReflectionCapture"), TEXT("0")},
++    {TEXT("r.Shadow.Virtual.Enable"), TEXT("0")},
++    {TEXT("r.Shadow.DistanceScale"), TEXT("1")},
+     {TEXT("r.Shadow.Virtual.UseFarShadowCulling"), TEXT("1")},
++    {TEXT("r.CARLA.EnableSegmentationRendering"), TEXT("0")},
++    {TEXT("carla.Camera.ExposureMotionBlur"), TEXT("0")},
+     {TEXT("carla.Camera.UseRayTracing"), TEXT("0")},
+ };
+ 

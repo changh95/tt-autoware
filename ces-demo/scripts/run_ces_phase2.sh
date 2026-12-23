@@ -51,17 +51,18 @@ RVIZ_LIB="$SCRIPT_DIR/ces_rviz_lib.py"
 CONFIG_FILE="${CES_DEMO_CONFIG:-$CES_ROOT/config/ces_demo.ini}"
 
 CES_HOME="${CES_HOME:-${TTAW_HOME:-$HOME/ttaw-phase0}/ces-demo}"
-_FWD_CARLA_DIR="/home/ttuser/experiments/carla-1.0-src/carla/Build/Package/Carla-1.0-Linux-Shipping"
+EXPERIMENTS_DIR="${EXPERIMENTS_DIR:-$HOME/experiments}"
+_FWD_CARLA_DIR="$EXPERIMENTS_DIR/carla-1.0-src/carla/Build/Package/Carla-1.0-Linux-Shipping"
 if [ -z "${CARLA_DIR:-}" ]; then
   if [ -x "$_FWD_CARLA_DIR/CarlaUnreal.sh" ]; then
     CARLA_DIR="$_FWD_CARLA_DIR"
   else
-    CARLA_DIR="/home/ttuser/experiments/carla-1.0/server"
+    CARLA_DIR="$EXPERIMENTS_DIR/carla-1.0/server"
   fi
 fi
-MESA_ICD="${MESA_ICD:-/home/ttuser/experiments/mesa-install-llvm/share/vulkan/icd.d/lvp_icd.x86_64.json}"
-TT_METAL_HOME="${TT_METAL_HOME:-/home/ttuser/experiments/tt-metal}"
-TTRASTER_LIB="${TTRASTER_LIB:-/home/ttuser/experiments/tt-raster/build/core/libttraster.so}"
+MESA_ICD="${MESA_ICD:-$EXPERIMENTS_DIR/mesa-install-llvm/share/vulkan/icd.d/lvp_icd.x86_64.json}"
+TT_METAL_HOME="${TT_METAL_HOME:-$EXPERIMENTS_DIR/tt-metal}"
+TTRASTER_LIB="${TTRASTER_LIB:-$EXPERIMENTS_DIR/tt-raster/build/core/libttraster.so}"
 
 X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
 DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="60"; DELTA="0.1"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
@@ -145,7 +146,7 @@ if [ -d "$CARLA_DIR/CarlaUnreal/Content/Carla/Maps/OpenDrive" ]; then
 elif [ -d "$CARLA_DIR/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive" ]; then
   CARLA_MAPS_DIR="$CARLA_DIR/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive"
 else
-  CARLA_MAPS_DIR="/home/ttuser/experiments/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive"
+  CARLA_MAPS_DIR="$EXPERIMENTS_DIR/carla-1.0/server/CarlaUnreal/Packs/AdditionalMaps/Content/Maps/OpenDrive"
 fi
 XODR_HOST_PATH="$CARLA_MAPS_DIR/${MAP_NAME}.xodr"
 RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
