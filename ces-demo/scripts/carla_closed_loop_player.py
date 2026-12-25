@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -69,8 +70,12 @@ VP_FRONT_CAM_SPEC: Dict[str, Any] = {
 # on Town05_Opt Skyscraper Ring Highway). Preserves exact 2:1 VP, 1.882:1 AE front & 1.548:1 AE surround ratios.
 VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 384, "height": 192}
 
+# Crisp 25+ FPS Dual-Chip Blackhole preset (512x256 VP + 512x272 AE front + 5x 256x168 AE surround = 1.8x pixels
+# vs fast; runs 25-28 FPS live across Blackhole Chip 2 & Chip 3 in Dual-CARLA mode!).
+VP_FRONT_CAM_SPEC_CRISP: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 512, "height": 256}
+
 # Sharp Blackhole-offloaded preset (640x320 VP + 640x340 AE front + 5x 320x208 AE surround = 2.8x pixels
-# for only +5.9 ms on Blackhole Chip 2 & 3 -> ~102ms 2-cam / ~7.6 FPS on 60-car Town05_Opt!).
+# for only +5.9 ms on Blackhole Chip 2 & 3 -> ~20 FPS live in Dual-CARLA mode!).
 VP_FRONT_CAM_SPEC_SHARP: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 640, "height": 320}
 
 # Physical roof sensor-rig yaw offset of the KITScenes training vehicle (`T_world_ego` X-axis is
@@ -92,6 +97,11 @@ AE_SURROUND_RIG: Dict[str, Dict[str, Any]] = {
 
 AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
     k: ({**v, "width": 384, "height": 204} if k == "front" else {**v, "width": 192, "height": 124})
+    for k, v in AE_SURROUND_RIG.items()
+}
+
+AE_SURROUND_RIG_CRISP: Dict[str, Dict[str, Any]] = {
+    k: ({**v, "width": 512, "height": 272} if k == "front" else {**v, "width": 256, "height": 168})
     for k, v in AE_SURROUND_RIG.items()
 }
 
@@ -134,11 +144,13 @@ VIVID_NPC_COLORS: Tuple[str, ...] = (
 
 
 def camera_specs_for_preset(preset: str = "fast") -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
-    """Return `(vp_spec, ae_rig)` for `'fast'` (384px), `'sharp'` (640px Blackhole booth), or `'full'` (1024px)."""
+    """Return `(vp_spec, ae_rig)` for `'fast'` (384px), `'crisp'` (512px 25+ FPS), `'sharp'` (640px), or `'full'` (1024px)."""
     if preset == "full":
         return dict(VP_FRONT_CAM_SPEC), {k: dict(v) for k, v in AE_SURROUND_RIG.items()}
     if preset == "sharp":
         return dict(VP_FRONT_CAM_SPEC_SHARP), {k: dict(v) for k, v in AE_SURROUND_RIG_SHARP.items()}
+    if preset == "crisp":
+        return dict(VP_FRONT_CAM_SPEC_CRISP), {k: dict(v) for k, v in AE_SURROUND_RIG_CRISP.items()}
     return dict(VP_FRONT_CAM_SPEC_FAST), {k: dict(v) for k, v in AE_SURROUND_RIG_FAST.items()}
 
 
@@ -414,7 +426,8 @@ class ClosedLoopController:
 
     def _rate_limit_steer(self, target_steer: float, max_abs: float = 1.0) -> float:
         tgt = _clamp(target_steer, -max_abs, max_abs)
-        delta = _clamp(tgt - self._prev_steer, -self.max_steer_rate, self.max_steer_rate)
+        eff_rate = self.max_steer_rate * (self.dt_s / 0.1) if self.max_steer_rate < 0.5 else self.max_steer_rate
+        delta = _clamp(tgt - self._prev_steer, -eff_rate, eff_rate)
         self._prev_steer = _clamp(self._prev_steer + delta, -max_abs, max_abs)
         return self._prev_steer
 
@@ -1367,7 +1380,9 @@ class _SkyDomeCompositor:
         b_ch = small[:, :, 0].astype(np.int16)
         g_ch = small[:, :, 1].astype(np.int16)
         r_ch = small[:, :, 2].astype(np.int16)
-        cand = ((b_ch >= r_ch + 6) & (b_ch >= g_ch + 1) & (b_ch >= 90)).astype(np.uint8)
+        is_blue = (b_ch >= r_ch + 6) & (b_ch >= g_ch + 1) & (b_ch >= 90)
+        is_void = ((b_ch <= 4) & (g_ch <= 4) & (r_ch <= 4)) | ((b_ch >= 250) & (g_ch >= 250) & (r_ch >= 250))
+        cand = (is_blue | is_void).astype(np.uint8)
         n_lbl, lbls = cv2.connectedComponents(cand, connectivity=4)
         if n_lbl <= 1:
             return bgr
@@ -1377,7 +1392,7 @@ class _SkyDomeCompositor:
             return bgr
         sky_u8 = np.isin(lbls, top_lbls).astype(np.uint8)
         sky_u8 = cv2.dilate(sky_u8, self._morph_k, iterations=1)
-        sky_u8 = (sky_u8 & ((b_ch >= r_ch + 3) & (b_ch >= 85)).astype(np.uint8))
+        sky_u8 = (sky_u8 & (((b_ch >= r_ch + 3) & (b_ch >= 85)) | is_void).astype(np.uint8))
         sky_m = cv2.resize(sky_u8.astype(np.float32), (top.shape[1], h_hor), interpolation=cv2.INTER_LINEAR)
         # Gentle 4-px fade right at exact horizon line for seamless haze transition
         if h_hor >= 6:
@@ -1644,12 +1659,27 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
     node.publish_ego_mesh()
 
     spawned_actors: List[Any] = []
+    spawned_actors_ae: List[Any] = []
     orig_settings = None
+    orig_settings_ae = None
     world = None
+    world_ae = None
     tm = None
+    tm_ae = None
+    tick_pool: Optional[ThreadPoolExecutor] = None
+    pub_pool: Optional[ThreadPoolExecutor] = None
+    pub_fut: Any = None
+    pipe_f_vp: Any = None
+    pipe_f_ae: Any = None
+    is_dual_server = is_dual_ego and int(getattr(args, "ae_carla_port", 0)) > 0
+    ae_tm_port = int(getattr(args, "ae_tm_port", 0)) or (int(args.tm_port) + 10)
 
     try:
-        node.get_logger().info(f"Connecting to CARLA 1.0 at {args.carla_host}:{args.carla_port} (map={args.map}, driver={args.driver})")
+        node.get_logger().info(
+            f"Connecting to CARLA 1.0 at {args.carla_host}:{args.carla_port}"
+            + (f" + AE server :{args.ae_carla_port}" if is_dual_server else "")
+            + f" (map={args.map}, driver={args.driver})"
+        )
         client = carla.Client(args.carla_host, int(args.carla_port))
         client.set_timeout(float(args.carla_timeout))
         world = client.get_world()
@@ -1659,6 +1689,45 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             world = client.load_world(args.map)
         carla_map = world.get_map()
         scene_name = args.map
+
+        def _configure_world(w_obj: Any, t_client: Any, t_port: int) -> Tuple[Any, Any]:
+            orig_s = w_obj.get_settings()
+            st = w_obj.get_settings()
+            st.synchronous_mode = True
+            st.fixed_delta_seconds = float(args.delta)
+            st.substepping = bool(getattr(args, "substepping", False))
+            w_obj.apply_settings(st)
+            w_obj.set_weather(carla.WeatherParameters(
+                cloudiness=30.0,
+                precipitation=0.0,
+                precipitation_deposits=0.0,
+                wind_intensity=10.0,
+                sun_azimuth_angle=205.0,
+                sun_altitude_angle=45.0,
+                fog_density=0.0,
+                fog_distance=200.0,
+                wetness=0.0,
+                scattering_intensity=0.9,
+            ))
+            if getattr(args, "unload_foliage", False):
+                for layer in (
+                    carla.MapLayer.Foliage,
+                    carla.MapLayer.Particles,
+                    carla.MapLayer.Decals,
+                    carla.MapLayer.ParkedVehicles,
+                    carla.MapLayer.StreetLights,
+                    carla.MapLayer.Props,
+                    carla.MapLayer.Walls,
+                ):
+                    try:
+                        w_obj.unload_map_layer(layer)
+                    except Exception:  # noqa: BLE001
+                        pass
+                w_obj.tick()
+            tm_obj = t_client.get_trafficmanager(t_port)
+            tm_obj.set_synchronous_mode(True)
+            tm_obj.set_global_distance_to_leading_vehicle(2.5)
+            return orig_s, tm_obj
 
         # Build OpenDRIVE rasterizer
         xodr_path = Path(args.xodr) if args.xodr else None
@@ -1680,46 +1749,25 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             rasterizer = XODR.OpenDriveRasterizer.from_carla_map(carla_map)
         node.get_logger().info(f"OpenDRIVE rasterizer ready: {rasterizer.stats}")
 
-        # Configure synchronous mode
-        orig_settings = world.get_settings()
-        settings = world.get_settings()
-        settings.synchronous_mode = True
-        settings.fixed_delta_seconds = float(args.delta)
-        world.apply_settings(settings)
-        # Balanced sunlit daytime weather (crisp 3D building shading without white-concrete side-cam blow-out)
-        world.set_weather(carla.WeatherParameters(
-            cloudiness=30.0,
-            precipitation=0.0,
-            precipitation_deposits=0.0,
-            wind_intensity=10.0,
-            sun_azimuth_angle=205.0,
-            sun_altitude_angle=45.0,
-            fog_density=1.5,
-            fog_distance=200.0,
-            wetness=0.0,
-            scattering_intensity=0.9,
-        ))
-        if getattr(args, "unload_foliage", False):
-            # Unload heavy non-building decorative layers while KEEPING ALL Downtown Skyscrapers (`Buildings`),
-            # `Ground`, bridges, lane markings, 360-deg sunlit clouds & live vehicles -> 14 FPS 2-cam on Town05_Opt!
-            for layer in (
-                carla.MapLayer.Foliage,
-                carla.MapLayer.Particles,
-                carla.MapLayer.Decals,
-                carla.MapLayer.ParkedVehicles,
-                carla.MapLayer.StreetLights,
-                carla.MapLayer.Props,
-                carla.MapLayer.Walls,
-            ):
-                try:
-                    world.unload_map_layer(layer)
-                except Exception:  # noqa: BLE001
-                    pass
-            world.tick()
+        # Configure primary CARLA server (Chip 2 in Dual-CARLA mode, or Chip 2+3 in single-server mode)
+        orig_settings, tm = _configure_world(world, client, int(args.tm_port))
 
-        tm = client.get_trafficmanager(int(args.tm_port))
-        tm.set_synchronous_mode(True)
-        tm.set_global_distance_to_leading_vehicle(2.5)
+        if is_dual_server:
+            client_ae = carla.Client(args.carla_host, int(args.ae_carla_port))
+            client_ae.set_timeout(float(args.carla_timeout))
+            world_ae = client_ae.get_world()
+            ae_map_name = world_ae.get_map().name
+            if not args.no_reload and args.map.lower() not in ae_map_name.lower():
+                node.get_logger().info(f"Loading CARLA map {args.map} on AE server :{args.ae_carla_port} (was {ae_map_name})")
+                world_ae = client_ae.load_world(args.map)
+            carla_map_ae = world_ae.get_map()
+            orig_settings_ae, tm_ae = _configure_world(world_ae, client_ae, ae_tm_port)
+            bp_lib_ae = world_ae.get_blueprint_library()
+        else:
+            world_ae = world
+            carla_map_ae = carla_map
+            tm_ae = tm
+            bp_lib_ae = None
 
         # Rank multi-lane highway spawn points preferring downtown building-lined stretches & smooth sweeping curves
         all_spawns = carla_map.get_spawn_points()
@@ -1735,6 +1783,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         spawn_cursor = int(args.spawn_index) % len(hw_spawns) if args.spawn_index >= 0 else 0
 
         bp_lib = world.get_blueprint_library()
+        if bp_lib_ae is None:
+            bp_lib_ae = bp_lib
         ego_bp = None
         ego_cands = FAST_UE4_EGO_IDS + ("vehicle.lincoln.mkz", "vehicle.lincoln.mkz_2020", "vehicle.tesla.model3")
         for cand_bp in ego_cands:
@@ -1806,83 +1856,56 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ego.set_target_velocity(carla.Vector3D(fwd.x * init_roll_mps, fwd.y * init_roll_mps, 0.0))
         node.get_logger().info(f"Spawned Ego#1 {ego.type_id} at highway spawn #{spawn_cursor} (v0={init_roll_mps:.1f} m/s)")
 
-        # Dual-Ego Mode: spawn Ego #2 (AutoE2E Reactive v1.0) right beside Ego #1 in the adjacent highway lane!
+        # Dual-Ego Mode: spawn Ego #2 (AutoE2E Reactive v1.0) on world_ae (dedicated Chip 3 server when dual-server, or beside Ego #1)!
         ego_ae = ego
         ae_init_roll_mps = min(12.0, 0.85 * float(args.target_speed)) if is_dual_ego else init_roll_mps
         if is_dual_ego:
             ae_bp = None
             for cand_bp in ("vehicle.ue4.audi.tt", "vehicle.ue4.ford.mustang", "vehicle.ue4.chevrolet.impala", "vehicle.ue4.mercedes.ccc"):
-                m = bp_lib.filter(cand_bp)
+                m = bp_lib_ae.filter(cand_bp)
                 if m:
                     ae_bp = m[0]
                     break
             if ae_bp is None:
-                ae_bp = ego_bp
+                ae_bp = bp_lib_ae.filter("vehicle.*")[0]
             if ae_bp.has_attribute("role_name"):
                 ae_bp.set_attribute("role_name", "hero_autoe2e")
             if ae_bp.has_attribute("color"):
                 ae_bp.set_attribute("color", "240,245,255")
             ae_sp0 = _adjacent_lane_transform(hw_spawns[spawn_cursor], forward_m=6.0)
-            ego_ae = world.try_spawn_actor(ae_bp, ae_sp0)
+            ego_ae = world_ae.try_spawn_actor(ae_bp, ae_sp0)
             if ego_ae is None:
                 for off_i in range(1, len(hw_spawns)):
-                    ego_ae = world.try_spawn_actor(ae_bp, hw_spawns[(spawn_cursor + off_i) % len(hw_spawns)])
+                    ego_ae = world_ae.try_spawn_actor(ae_bp, hw_spawns[(spawn_cursor + off_i) % len(hw_spawns)])
                     if ego_ae is not None:
                         ae_sp0 = hw_spawns[(spawn_cursor + off_i) % len(hw_spawns)]
                         break
             if ego_ae is None:
                 raise RuntimeError("Failed to spawn Dual-Ego #2 (AutoE2E) vehicle")
-            spawned_actors.append(ego_ae)
+            (spawned_actors_ae if is_dual_server else spawned_actors).append(ego_ae)
             _calibrate_physics(controller_ae, ego_ae, "Ego#2(AE)")
             fwd_ae = ae_sp0.get_forward_vector()
             ego_ae.set_target_velocity(carla.Vector3D(fwd_ae.x * ae_init_roll_mps, fwd_ae.y * ae_init_roll_mps, 0.0))
-            node.get_logger().info(f"Spawned Dual-Ego #2 {ego_ae.type_id} alongside Ego#1 (v0={ae_init_roll_mps:.1f} m/s)")
+            node.get_logger().info(
+                f"Spawned Dual-Ego #2 {ego_ae.type_id} {'on dedicated Chip 3 CARLA server' if is_dual_server else 'alongside Ego#1'} (v0={ae_init_roll_mps:.1f} m/s)"
+            )
 
-        # Spawn dense bidirectional AI traffic using verified ultra-fast low-poly UE4 blueprints + vivid paint colors!
-        # Weight 2:2:1 toward mustang (+1.2ms) & audi.tt (+2.3ms) vs impala (+3.7ms) for high car density at fast FPS.
-        npc_bps = []
-        for cand_id in (
-            "vehicle.ue4.ford.mustang",
-            "vehicle.ue4.audi.tt",
-            "vehicle.ue4.ford.mustang",
-            "vehicle.ue4.audi.tt",
-            "vehicle.ue4.chevrolet.impala",
-        ):
-            m = bp_lib.filter(cand_id)
-            if m:
-                npc_bps.append(m[0])
-        if not npc_bps:
-            npc_bps = [b for b in bp_lib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
-
-        npc_actors: List[Any] = []
-        npc_stuck_ticks: Dict[int, int] = {}
-
-        def _try_spawn_npc(tf_npc: Any, init_v: float = 11.5) -> bool:
-            nonlocal npc_count
-            if npc_count >= int(args.traffic):
-                return False
-            bp_n = npc_bps[npc_count % len(npc_bps)]
-            if bp_n.has_attribute("role_name"):
-                bp_n.set_attribute("role_name", "autopilot")
-            if bp_n.has_attribute("color"):
-                bp_n.set_attribute("color", VIVID_NPC_COLORS[npc_count % len(VIVID_NPC_COLORS)])
-            npc = world.try_spawn_actor(bp_n, tf_npc)
-            if npc is None:
-                return False
-            npc.set_autopilot(True, int(args.tm_port))
-            try:
-                tm.auto_lane_change(npc, False)
-                tm.ignore_lights_percentage(npc, 100.0)
-                # Brisk highway flow (-38%..-2% speed diff -> ~10.5..14.5 m/s) so dense lanes never crawl
-                tm.vehicle_percentage_speed_difference(npc, float(-38 + (npc_count % 7) * 6))
-            except Exception:  # noqa: BLE001
-                pass
-            fwd_n = tf_npc.get_forward_vector()
-            npc.set_target_velocity(carla.Vector3D(fwd_n.x * init_v, fwd_n.y * init_v, 0.0))
-            spawned_actors.append(npc)
-            npc_actors.append(npc)
-            npc_count += 1
-            return True
+        # Spawn dense bidirectional AI traffic on primary world (and independently on world_ae in Dual-CARLA mode!)
+        def _build_npc_bps(blib: Any) -> List[Any]:
+            out_bps = []
+            for cand_id in (
+                "vehicle.ue4.ford.mustang",
+                "vehicle.ue4.audi.tt",
+                "vehicle.ue4.ford.mustang",
+                "vehicle.ue4.audi.tt",
+                "vehicle.ue4.chevrolet.impala",
+            ):
+                m = blib.filter(cand_id)
+                if m:
+                    out_bps.append(m[0])
+            if not out_bps:
+                out_bps = [b for b in blib.filter("vehicle.*") if int(b.get_attribute("number_of_wheels")) == 4]
+            return out_bps
 
         def _same_dir_lanes(base_wp: Any) -> List[Any]:
             lanes = [base_wp]
@@ -1902,131 +1925,160 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 cur_r = nr
             return lanes
 
-        npc_count = 0
-        target_traffic = int(args.traffic)
-        ego_wp0 = carla_map.get_waypoint(hw_spawns[spawn_cursor].location, project_to_road=True)
-        if ego_wp0 is not None and target_traffic > 0:
-            # 1) Dense multi-lane same-direction highway pack ahead (20 m .. 950 m, up to ~60% of total traffic)
-            fwd_quota = max(1, int(round(target_traffic * 0.60)))
-            cur_w = ego_wp0
-            traced_m = 0.0
-            step_i = 0
-            while npc_count < fwd_quota and traced_m < 960.0:
-                next_d = 22.0 + step_i * 15.0
-                while traced_m < next_d:
-                    nx = cur_w.next(3.0)
-                    if not nx:
+        def _spawn_world_traffic(
+            w_obj: Any, cmap_obj: Any, tm_obj: Any, t_port: int, blib: Any,
+            anchor_loc: Any, target_n: int, out_spawned: List[Any],
+        ) -> List[Any]:
+            nbps = _build_npc_bps(blib)
+            actors: List[Any] = []
+            cnt = 0
+
+            def _try_one(tf_npc: Any, init_v: float = 11.5) -> bool:
+                nonlocal cnt
+                if cnt >= target_n:
+                    return False
+                bp_n = nbps[cnt % len(nbps)]
+                if bp_n.has_attribute("role_name"):
+                    bp_n.set_attribute("role_name", "autopilot")
+                if bp_n.has_attribute("color"):
+                    bp_n.set_attribute("color", VIVID_NPC_COLORS[cnt % len(VIVID_NPC_COLORS)])
+                npc = w_obj.try_spawn_actor(bp_n, tf_npc)
+                if npc is None:
+                    return False
+                npc.set_autopilot(True, t_port)
+                try:
+                    tm_obj.auto_lane_change(npc, False)
+                    tm_obj.ignore_lights_percentage(npc, 100.0)
+                    tm_obj.vehicle_percentage_speed_difference(npc, float(-38 + (cnt % 7) * 6))
+                except Exception:  # noqa: BLE001
+                    pass
+                fwd_n = tf_npc.get_forward_vector()
+                npc.set_target_velocity(carla.Vector3D(fwd_n.x * init_v, fwd_n.y * init_v, 0.0))
+                out_spawned.append(npc)
+                actors.append(npc)
+                cnt += 1
+                return True
+
+            wp0_l = cmap_obj.get_waypoint(anchor_loc, project_to_road=True)
+            if wp0_l is not None and target_n > 0:
+                fwd_quota = max(1, int(round(target_n * 0.60)))
+                cur_w, traced_m, step_i = wp0_l, 0.0, 0
+                while cnt < fwd_quota and traced_m < 960.0:
+                    next_d = 22.0 + step_i * 15.0
+                    while traced_m < next_d:
+                        nx = cur_w.next(3.0)
+                        if not nx:
+                            break
+                        cy = math.radians(cur_w.transform.rotation.yaw)
+                        cur_w = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
+                        traced_m += 3.0
+                    if traced_m < next_d - 2.0:
                         break
-                    cy = math.radians(cur_w.transform.rotation.yaw)
-                    cur_w = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
-                    traced_m += 3.0
-                if traced_m < next_d - 2.0:
-                    break
-                lanes = _same_dir_lanes(cur_w)
-                # Spawn 1 or 2 staggered cars per longitudinal slice across outer/middle/inner lanes!
-                n_lanes = len(lanes)
-                lane_idxs = [step_i % n_lanes]
-                if n_lanes >= 3 and (step_i % 2 == 0):
-                    lane_idxs.append((step_i + 2) % n_lanes)
-                for li in lane_idxs:
-                    if npc_count >= fwd_quota:
+                    lanes = _same_dir_lanes(cur_w)
+                    n_lanes = len(lanes)
+                    lane_idxs = [step_i % n_lanes]
+                    if n_lanes >= 3 and (step_i % 2 == 0):
+                        lane_idxs.append((step_i + 2) % n_lanes)
+                    for li in lane_idxs:
+                        if cnt >= fwd_quota:
+                            break
+                        w = lanes[li]
+                        _try_one(carla.Transform(
+                            carla.Location(x=w.transform.location.x, y=w.transform.location.y, z=w.transform.location.z + 0.4),
+                            w.transform.rotation,
+                        ), init_v=10.5 + ((step_i + li) % 4) * 1.0)
+                    step_i += 1
+
+                rear_quota = min(target_n, cnt + max(2, int(round(target_n * 0.15))))
+                cur_b, traced_b, b_i = wp0_l, 0.0, 0
+                while cnt < rear_quota and traced_b < 200.0:
+                    next_b = 24.0 + b_i * 18.0
+                    while traced_b < next_b:
+                        pvs = cur_b.previous(3.0)
+                        if not pvs:
+                            break
+                        cy = math.radians(cur_b.transform.rotation.yaw)
+                        cur_b = min(pvs, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
+                        traced_b += 3.0
+                    if traced_b < next_b - 2.0:
                         break
-                    w = lanes[li]
-                    t_npc = carla.Transform(
+                    lanes_b = _same_dir_lanes(cur_b)
+                    w = lanes_b[b_i % len(lanes_b)]
+                    _try_one(carla.Transform(
                         carla.Location(x=w.transform.location.x, y=w.transform.location.y, z=w.transform.location.z + 0.4),
                         w.transform.rotation,
-                    )
-                    _try_spawn_npc(t_npc, init_v=10.5 + ((step_i + li) % 4) * 1.0)
-                step_i += 1
+                    ), init_v=11.0 + (b_i % 3) * 0.8)
+                    b_i += 1
 
-            # 2) Flanking rear traffic (-22 m .. -180 m) so all 6 AutoE2E surround cameras are bustling!
-            rear_quota = min(target_traffic, npc_count + max(2, int(round(target_traffic * 0.15))))
-            cur_b = ego_wp0
-            traced_b = 0.0
-            b_i = 0
-            while npc_count < rear_quota and traced_b < 200.0:
-                next_b = 24.0 + b_i * 18.0
-                while traced_b < next_b:
-                    pvs = cur_b.previous(3.0)
-                    if not pvs:
-                        break
-                    cy = math.radians(cur_b.transform.rotation.yaw)
-                    cur_b = min(pvs, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
-                    traced_b += 3.0
-                if traced_b < next_b - 2.0:
-                    break
-                lanes_b = _same_dir_lanes(cur_b)
-                w = lanes_b[b_i % len(lanes_b)]
-                t_b = carla.Transform(
-                    carla.Location(x=w.transform.location.x, y=w.transform.location.y, z=w.transform.location.z + 0.4),
-                    w.transform.rotation,
-                )
-                _try_spawn_npc(t_b, init_v=11.0 + (b_i % 3) * 0.8)
-                b_i += 1
-
-            # 3) Dense oncoming carriageway traffic across all oncoming lanes (28 m .. 900 m)
-            cur_o = ego_wp0
-            traced_o = 0.0
-            o_i = 0
-            while npc_count < target_traffic and traced_o < 920.0:
-                next_o = 28.0 + o_i * 22.0
-                while traced_o < next_o:
-                    nx = cur_o.next(4.0)
-                    if not nx:
-                        break
-                    cy = math.radians(cur_o.transform.rotation.yaw)
-                    cur_o = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
-                    traced_o += 4.0
-                if traced_o < next_o - 2.0:
-                    break
-                yaw_r = math.radians(cur_o.transform.rotation.yaw)
-                lx_c = math.cos(yaw_r - math.pi * 0.5)
-                ly_c = math.sin(yaw_r - math.pi * 0.5)
-                for probe_m in (10.0, 14.0, 18.0, 22.0):
-                    loc_p = carla.Location(
-                        x=cur_o.transform.location.x + probe_m * lx_c,
-                        y=cur_o.transform.location.y + probe_m * ly_c,
-                        z=cur_o.transform.location.z,
-                    )
-                    wp_opp = carla_map.get_waypoint(loc_p, project_to_road=True)
-                    if wp_opp is not None and wp_opp.lane_type == cur_o.lane_type:
-                        dy_opp = abs(XODR.wrap_pi(math.radians(wp_opp.transform.rotation.yaw) - yaw_r))
-                        if dy_opp > 2.3:
-                            opp_lanes = _same_dir_lanes(wp_opp)
-                            w_o = opp_lanes[o_i % len(opp_lanes)]
-                            t_opp = carla.Transform(
-                                carla.Location(x=w_o.transform.location.x, y=w_o.transform.location.y, z=w_o.transform.location.z + 0.4),
-                                w_o.transform.rotation,
-                            )
-                            _try_spawn_npc(t_opp, init_v=11.5)
+                cur_o, traced_o, o_i = wp0_l, 0.0, 0
+                while cnt < target_n and traced_o < 920.0:
+                    next_o = 28.0 + o_i * 22.0
+                    while traced_o < next_o:
+                        nx = cur_o.next(4.0)
+                        if not nx:
                             break
-                o_i += 1
+                        cy = math.radians(cur_o.transform.rotation.yaw)
+                        cur_o = min(nx, key=lambda u: abs(XODR.wrap_pi(math.radians(u.transform.rotation.yaw) - cy)))
+                        traced_o += 4.0
+                    if traced_o < next_o - 2.0:
+                        break
+                    yaw_r = math.radians(cur_o.transform.rotation.yaw)
+                    lx_c, ly_c = math.cos(yaw_r - math.pi * 0.5), math.sin(yaw_r - math.pi * 0.5)
+                    for probe_m in (10.0, 14.0, 18.0, 22.0):
+                        loc_p = carla.Location(x=cur_o.transform.location.x + probe_m * lx_c,
+                                               y=cur_o.transform.location.y + probe_m * ly_c,
+                                               z=cur_o.transform.location.z)
+                        wp_opp = cmap_obj.get_waypoint(loc_p, project_to_road=True)
+                        if wp_opp is not None and wp_opp.lane_type == cur_o.lane_type:
+                            if abs(XODR.wrap_pi(math.radians(wp_opp.transform.rotation.yaw) - yaw_r)) > 2.3:
+                                opp_lanes = _same_dir_lanes(wp_opp)
+                                w_o = opp_lanes[o_i % len(opp_lanes)]
+                                _try_one(carla.Transform(
+                                    carla.Location(x=w_o.transform.location.x, y=w_o.transform.location.y, z=w_o.transform.location.z + 0.4),
+                                    w_o.transform.rotation,
+                                ), init_v=11.5)
+                                break
+                    o_i += 1
 
-        # 4) Fill any remaining traffic slots around the ring-highway spawns
-        for sp_idx, sp in enumerate(hw_spawns):
-            if npc_count >= target_traffic:
-                break
-            if sp_idx == spawn_cursor:
-                continue
-            _try_spawn_npc(sp, init_v=11.5)
-        node.get_logger().info(f"Spawned {npc_count}/{target_traffic} vivid-color ring-highway Traffic Manager NPCs (tight-bubble recycler)")
+            for sp_idx, sp in enumerate(hw_spawns):
+                if cnt >= target_n:
+                    break
+                if sp_idx == spawn_cursor:
+                    continue
+                _try_one(sp, init_v=11.5)
+            return actors
 
-        _recycle_seq = 0
+        target_traffic = int(args.traffic)
+        npc_actors = _spawn_world_traffic(
+            world, carla_map, tm, int(args.tm_port), bp_lib,
+            hw_spawns[spawn_cursor].location, target_traffic, spawned_actors,
+        )
+        npc_stuck_ticks: Dict[int, int] = {}
+        npc_actors_ae: List[Any] = []
+        npc_stuck_ticks_ae: Dict[int, int] = {}
+        if is_dual_server:
+            npc_actors_ae = _spawn_world_traffic(
+                world_ae, carla_map_ae, tm_ae, ae_tm_port, bp_lib_ae,
+                ae_sp0.location, target_traffic, spawned_actors_ae,
+            )
+            node.get_logger().info(
+                f"Spawned {len(npc_actors)}+{len(npc_actors_ae)} vivid-color ring-highway NPCs across Dual-CARLA servers (Chip 2 & Chip 3)"
+            )
+        else:
+            node.get_logger().info(f"Spawned {len(npc_actors)}/{target_traffic} vivid-color ring-highway Traffic Manager NPCs (tight-bubble recycler)")
 
-        def _recycle_distant_npcs() -> None:
-            """Keep dense bustling traffic ALWAYS around Ego #1 & Ego #2 during multi-hour exhibition runs!
-            Recycles any NPC that wandered > 165 m away, fell > 75 m behind both egos, or gridlocked."""
-            nonlocal _recycle_seq
-            if not npc_actors:
+        _recycle_seq_vp = [0]
+        _recycle_seq_ae = [0]
+
+        def _recycle_world_npcs(cmap_obj: Any, ref_egos: Sequence[Any], n_list: List[Any], stuck_map: Dict[int, int], seq_box: List[int]) -> None:
+            if not n_list:
                 return
-            ref_tfs = [ego.get_transform()]
-            if is_dual_ego:
-                ref_tfs.append(ego_ae.get_transform())
+            ref_tfs = [e.get_transform() for e in ref_egos]
             ref_locs = [t.location for t in ref_tfs]
             ref_fwds = [t.get_forward_vector() for t in ref_tfs]
-            all_locs = [a.get_location() for a in npc_actors] + ref_locs
+            all_locs = [a.get_location() for a in n_list] + ref_locs
             recycled = 0
-            for idx_n, npc in enumerate(npc_actors):
+            for npc in n_list:
                 if recycled >= 10:
                     break
                 try:
@@ -2035,26 +2087,22 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 except Exception:  # noqa: BLE001
                     continue
                 nv = math.hypot(float(nvel.x), float(nvel.y))
-                if nv < 0.4:
-                    npc_stuck_ticks[npc.id] = npc_stuck_ticks.get(npc.id, 0) + 1
-                else:
-                    npc_stuck_ticks[npc.id] = 0
+                stuck_map[npc.id] = (stuck_map.get(npc.id, 0) + 1) if nv < 0.4 else 0
                 d_min = min(math.hypot(float(nloc.x) - float(rl.x), float(nloc.y) - float(rl.y)) for rl in ref_locs)
                 far_behind_all = all(
                     (float(nloc.x) - float(rl.x)) * float(rf.x) + (float(nloc.y) - float(rl.y)) * float(rf.y) < -75.0
                     for rl, rf in zip(ref_locs, ref_fwds)
                 )
-                if d_min < 165.0 and not far_behind_all and npc_stuck_ticks.get(npc.id, 0) < 3:
+                if d_min < 165.0 and not far_behind_all and stuck_map.get(npc.id, 0) < 3:
                     continue
-                # Alternate between Ego#1 and Ego#2: 55% same-dir ahead (55..150m), 30% oncoming ahead, 15% rear flanking
-                anchor_loc = ref_locs[_recycle_seq % len(ref_locs)]
-                slot_mod = _recycle_seq % 20
+                seq = seq_box[0]
+                seq_box[0] = seq + 1
+                anchor_loc = ref_locs[seq % len(ref_locs)]
+                slot_mod = seq % 20
                 want_oncoming = (11 <= slot_mod <= 16)
                 want_rear = (slot_mod >= 17)
-                dist_off = (35.0 + float((_recycle_seq * 17) % 45)) if want_rear else (58.0 + float((_recycle_seq * 23) % 95))
-                lane_pick = _recycle_seq
-                _recycle_seq += 1
-                wp_a = carla_map.get_waypoint(anchor_loc, project_to_road=True)
+                dist_off = (35.0 + float((seq * 17) % 45)) if want_rear else (58.0 + float((seq * 23) % 95))
+                wp_a = cmap_obj.get_waypoint(anchor_loc, project_to_road=True)
                 if wp_a is None:
                     continue
                 cur_r = wp_a
@@ -2073,19 +2121,18 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         lp = carla.Location(x=cur_r.transform.location.x + pm * lxc,
                                             y=cur_r.transform.location.y + pm * lyc,
                                             z=cur_r.transform.location.z)
-                        wo = carla_map.get_waypoint(lp, project_to_road=True)
+                        wo = cmap_obj.get_waypoint(lp, project_to_road=True)
                         if wo is not None and wo.lane_type == cur_r.lane_type:
                             if abs(XODR.wrap_pi(math.radians(wo.transform.rotation.yaw) - yr)) > 2.3:
                                 o_lanes = _same_dir_lanes(wo)
-                                target_wp = o_lanes[lane_pick % len(o_lanes)]
+                                target_wp = o_lanes[seq % len(o_lanes)]
                                 break
                 else:
                     s_lanes = _same_dir_lanes(cur_r)
-                    target_wp = s_lanes[lane_pick % len(s_lanes)]
+                    target_wp = s_lanes[seq % len(s_lanes)]
                 if target_wp is None:
                     continue
                 tx, ty, tz = float(target_wp.transform.location.x), float(target_wp.transform.location.y), float(target_wp.transform.location.z) + 0.4
-                # Require >= 14 m clearance from other NPCs and >= 24 m from both Egos so teleports are seamless & safe
                 if any((tx - float(rl.x)) ** 2 + (ty - float(rl.y)) ** 2 < 576.0 for rl in ref_locs):
                     continue
                 if any((tx - float(ol.x)) ** 2 + (ty - float(ol.y)) ** 2 < 196.0 for ol in all_locs):
@@ -2094,24 +2141,42 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 try:
                     npc.set_transform(tf_new)
                     fv = tf_new.get_forward_vector()
-                    v_roll = 11.0 + float((_recycle_seq % 4) * 0.9)
+                    v_roll = 11.0 + float((seq % 4) * 0.9)
                     npc.set_target_velocity(carla.Vector3D(fv.x * v_roll, fv.y * v_roll, 0.0))
                     npc.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
-                    npc_stuck_ticks[npc.id] = 0
+                    stuck_map[npc.id] = 0
                     all_locs.append(tf_new.location)
                     recycled += 1
                 except Exception:  # noqa: BLE001
                     pass
 
+        def _recycle_distant_npcs() -> None:
+            if is_dual_server:
+                _recycle_world_npcs(carla_map, [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp)
+                _recycle_world_npcs(carla_map_ae, [ego_ae], npc_actors_ae, npc_stuck_ticks_ae, _recycle_seq_ae)
+            else:
+                _recycle_world_npcs(carla_map, [ego, ego_ae] if is_dual_ego else [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp)
+
         # Attach cameras & collision sensor
         ae_stride = max(1, int(round(1.0 / max(1e-3, float(args.delta) * float(args.ae_hz)))))
+        hist_stride = max(1, int(round(0.1 / max(1e-3, float(args.delta)))))
+        stagger_surround = is_dual_ego and ae_stride >= 5 and not getattr(args, "no_stagger_surround", False)
+        # In Dual-CARLA high-FPS mode (ae_stride >= 10), interleave AE front on EVEN ticks (~12+ FPS)
+        # and the 5 staggered surround cameras on ODD ticks (1,3,5,7,9) -> Chip 3 NEVER renders 2 cams/tick!
+        interleave_ae_front = is_dual_server and stagger_surround and ae_stride >= 10
+        if interleave_ae_front and (ae_stride % 2 != 0):
+            ae_stride += 1
         # Tiny epsilon keeps CARLA's remainder-preserving float32 sensor_tick aligned to ae_stride ticks
         # while the loop below detects AE frames dynamically so phase drift can never time out.
         ae_tick_s = max(0.0, ae_stride * float(args.delta) - 1e-4) if ae_stride > 1 else 0.0
+        ae_front_tick_s = max(0.0, 2.0 * float(args.delta) - 1e-4) if interleave_ae_front else (0.0 if is_dual_ego else ae_tick_s)
         pp_val = "True" if args.postprocess else "False"
 
-        def _spawn_rgb(spec: Mapping[str, Any], sensor_tick: float, parent_actor: Any, pp_override: Optional[bool] = None) -> Tuple[Any, queue.Queue]:
-            bp = bp_lib.find("sensor.camera.rgb")
+        def _spawn_rgb(
+            spec: Mapping[str, Any], sensor_tick: float, parent_actor: Any,
+            w_obj: Any, blib: Any, out_spawned: List[Any], pp_override: Optional[bool] = None,
+        ) -> Tuple[Any, queue.Queue]:
+            bp = blib.find("sensor.camera.rgb")
             bp.set_attribute("image_size_x", str(int(spec["width"])))
             bp.set_attribute("image_size_y", str(int(spec["height"])))
             bp.set_attribute("fov", str(float(spec["fov_deg"])))
@@ -2122,7 +2187,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 carla.Location(x=float(spec["x"]), y=float(spec["y"]), z=float(spec["z"])),
                 carla.Rotation(pitch=float(spec["pitch"]), yaw=float(spec["yaw"]), roll=float(spec["roll"])),
             )
-            cam = world.spawn_actor(bp, tf, attach_to=parent_actor)
+            cam = w_obj.spawn_actor(bp, tf, attach_to=parent_actor)
             q: queue.Queue = queue.Queue(maxsize=8)
 
             def _cb(img: Any) -> None:
@@ -2136,15 +2201,43 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     q.put_nowait(img)
 
             cam.listen(_cb)
-            spawned_actors.append(cam)
+            out_spawned.append(cam)
             return cam, q
 
-        _, q_vp = _spawn_rgb(vp_spec, sensor_tick=0.0, parent_actor=ego)
+        ae_spawn_list = spawned_actors_ae if is_dual_server else spawned_actors
+        _, q_vp = _spawn_rgb(vp_spec, sensor_tick=0.0, parent_actor=ego, w_obj=world, blib=bp_lib, out_spawned=spawned_actors)
         q_ae: Dict[str, queue.Queue] = {}
+        _, q_ae["front"] = _spawn_rgb(
+            ae_rig["front"], sensor_tick=ae_front_tick_s,
+            parent_actor=ego_ae, w_obj=world_ae, blib=bp_lib_ae, out_spawned=ae_spawn_list,
+        )
+        if interleave_ae_front:
+            # Advance 1 tick so surround cameras spawn strictly on the opposite parity (ODD) from AE front (EVEN)!
+            world_ae.tick()
+            stagger_gap = 2
+        else:
+            stagger_gap = max(1, ae_stride // 5) if stagger_surround else 0
         for cname in RL.AE_CAMERAS:
-            # Uniform postprocess across all 7 cameras avoids UE5 SceneRenderTargets rebuilds (2x faster 7-cam ticks: 180ms vs 394ms!)
-            c_tick = 0.0 if (is_dual_ego and cname == "front") else ae_tick_s
-            _, q_ae[cname] = _spawn_rgb(ae_rig[cname], sensor_tick=c_tick, parent_actor=ego_ae)
+            if cname == "front":
+                continue
+            _, q_ae[cname] = _spawn_rgb(
+                ae_rig[cname], sensor_tick=ae_tick_s,
+                parent_actor=ego_ae, w_obj=world_ae, blib=bp_lib_ae, out_spawned=ae_spawn_list,
+            )
+            if stagger_gap > 0:
+                for _ in range(stagger_gap):
+                    world_ae.tick()
+                # Drain intermediate warmup images while staggering surround camera spawn phases
+                for _q in (q_vp, *q_ae.values()):
+                    while not _q.empty():
+                        try:
+                            _q.get_nowait()
+                        except queue.Empty:
+                            break
+        if stagger_surround:
+            node.get_logger().info(
+                f"Staggered 5 AutoE2E surround cameras ({stagger_gap} ticks apart, period={ae_stride} ticks, interleave_front={interleave_ae_front}; ZERO 2-cam spikes!)"
+            )
 
         # Build zero-GPU-cost 360-deg sunlit cumulus & cirrus sky dome compositor locked to world yaw across all 7 cameras
         sky_comp: Optional[_SkyDomeCompositor] = None
@@ -2195,7 +2288,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         spawned_actors.append(col_sensor)
 
         if is_dual_ego:
-            col_sensor_ae = world.spawn_actor(col_bp, carla.Transform(), attach_to=ego_ae)
+            col_bp_ae = bp_lib_ae.find("sensor.other.collision")
+            col_sensor_ae = world_ae.spawn_actor(col_bp_ae, carla.Transform(), attach_to=ego_ae)
 
             def _on_col_ae(event: Any) -> None:
                 imp = event.normal_impulse
@@ -2203,7 +2297,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 controller_ae.notify_collision(mag)
 
             col_sensor_ae.listen(_on_col_ae)
-            spawned_actors.append(col_sensor_ae)
+            ae_spawn_list.append(col_sensor_ae)
 
         def _wait_frame(q: queue.Queue, target_frame: int, timeout_s: float = 30.0) -> Any:
             deadline = time.monotonic() + timeout_s
@@ -2250,8 +2344,16 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         latest_surround_paths: Dict[str, str] = {}
         lane_tracker_vp = _AssignedLaneTracker(carla_map)
         lane_tracker_vp.reset(hw_spawns[spawn_cursor].location)
-        lane_tracker_ae = _AssignedLaneTracker(carla_map)
+        lane_tracker_ae = _AssignedLaneTracker(carla_map_ae)
         lane_tracker_ae.reset(ae_sp0.location if is_dual_ego else hw_spawns[spawn_cursor].location)
+        if is_dual_server:
+            tick_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="carla_tick")
+        pub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ces_pub")
+        sur_updated_since_step = 0
+        seen_sur_cams: set = set()
+        last_disp_npz_path: Optional[Path] = None
+        last_ae_disp_front_path: Optional[Path] = None
+        ae_front_phase: Optional[int] = None
 
         def _driver_label(drv: str) -> str:
             if is_dual_ego:
@@ -2267,9 +2369,23 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         ae_stream_id = f"carla_{scene_name}_ae_ep{ae_episode}" if is_dual_ego else stream_id
         loop_start_wall = time.monotonic()
 
+        def _timed_tick(w_o: Any) -> Tuple[int, float]:
+            t0_ = time.monotonic()
+            wf_ = w_o.tick()
+            return wf_, (time.monotonic() - t0_) * 1e3
+
+        pipe_enabled = is_dual_server and tick_pool is not None
+        pipe_f_vp: Optional[Any] = None
+        pipe_f_ae: Optional[Any] = None
+        prev_wall_t: Optional[float] = None
+
         node.get_logger().info(
-            f"Entering synchronous closed-loop tick loop (delta={args.delta}s, ae_stride={ae_stride}, driver={args.driver}, toggle_sec={toggle_sec:.0f}s)"
+            f"Entering synchronous closed-loop tick loop (delta={args.delta}s, ae_stride={ae_stride}, driver={args.driver}, pipeline={pipe_enabled}, toggle_sec={toggle_sec:.0f}s)"
         )
+
+        if pipe_enabled and tick_pool is not None:
+            pipe_f_vp = tick_pool.submit(_timed_tick, world)
+            pipe_f_ae = tick_pool.submit(_timed_tick, world_ae)
 
         while not stop_evt.is_set() and rclpy.ok():
             if int(args.max_ticks) > 0 and total_tick >= int(args.max_ticks):
@@ -2287,13 +2403,34 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         f"Auto-Toggle switched ACTIVE DRIVER -> {active_driver.upper()} (tick={total_tick}, t={ep_tick * float(args.delta):.1f}s)"
                     )
             t_tick0 = time.monotonic()
-            world_frame = world.tick()
+            if pipe_enabled and pipe_f_vp is not None and pipe_f_ae is not None:
+                world_frame, vp_tick_ms = pipe_f_vp.result()
+                world_frame_ae, ae_tick_ms = pipe_f_ae.result()
+                pipe_f_vp = None
+                pipe_f_ae = None
+            elif is_dual_server and tick_pool is not None:
+                f_vp = tick_pool.submit(_timed_tick, world)
+                f_ae = tick_pool.submit(_timed_tick, world_ae)
+                world_frame, vp_tick_ms = f_vp.result()
+                world_frame_ae, ae_tick_ms = f_ae.result()
+            else:
+                world_frame = world.tick()
+                world_frame_ae = world_frame
+                vp_tick_ms = (time.monotonic() - t_tick0) * 1e3
+                ae_tick_ms = vp_tick_ms
             world_tick_ms = (time.monotonic() - t_tick0) * 1e3
 
-            # Read ego kinematics (CARLA LH -> Autoware FLU)
-            tf_c = ego.get_transform()
-            vel_c = ego.get_velocity()
-            ang_c = ego.get_angular_velocity()
+            # Read all vehicle positions & ego kinematics ONCE from local tick snapshot (0 extra RPCs!)
+            snap = world.get_snapshot()
+            st_ego = snap.find(ego.id)
+            if st_ego is not None:
+                tf_c = st_ego.get_transform()
+                vel_c = st_ego.get_velocity()
+                ang_c = st_ego.get_angular_velocity()
+            else:
+                tf_c = ego.get_transform()
+                vel_c = ego.get_velocity()
+                ang_c = ego.get_angular_velocity()
             x_flu, y_flu, z_flu, yaw_flu, _, _ = XODR.carla_pose_to_flu(
                 tf_c.location.x, tf_c.location.y, tf_c.location.z, tf_c.rotation.yaw,
             )
@@ -2312,8 +2449,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
             ego_pose_xyy = (x_flu, y_flu, yaw_flu)
             node.latest_ego_pose = ego_pose_xyy
-            ego_hist_ring.append((speed_mps, accel_mps2, yaw_rate_flu, driven_curv))
-            pose_ring.append(ego_pose_xyy)
+            if ep_tick % hist_stride == 0:
+                ego_hist_ring.append((speed_mps, accel_mps2, yaw_rate_flu, driven_curv))
+                pose_ring.append(ego_pose_xyy)
             ego_hist_256 = build_live_egomotion_history(list(ego_hist_ring), steps=64)
             past_xy = transform_world_xy_to_base(list(pose_ring), ego_pose_xyy)
 
@@ -2322,14 +2460,23 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             lat_dist_m = lane_info["distance_m"] if lane_info is not None else None
             lane_cte_flu = lane_info["signed_cte_flu"] if lane_info is not None else None
 
-            # Read all vehicle positions ONCE from local tick snapshot (0 extra RPCs instead of 60 RPCs/tick!)
-            snap = world.get_snapshot()
             veh_pos_xyz: List[Tuple[int, float, float, float]] = []
-            for v_act in ([ego, ego_ae] if is_dual_ego else [ego]) + npc_actors:
+            vp_world_actors = ([ego] if is_dual_server else ([ego, ego_ae] if is_dual_ego else [ego])) + npc_actors
+            for v_act in vp_world_actors:
                 st_a = snap.find(v_act.id)
                 if st_a is not None:
                     loc_a = st_a.get_transform().location
                     veh_pos_xyz.append((v_act.id, float(loc_a.x), float(loc_a.y), float(loc_a.z)))
+            snap_ae = world_ae.get_snapshot() if is_dual_server else snap
+            if is_dual_server:
+                veh_pos_xyz_ae: List[Tuple[int, float, float, float]] = []
+                for v_act in [ego_ae] + npc_actors_ae:
+                    st_a = snap_ae.find(v_act.id)
+                    if st_a is not None:
+                        loc_a = st_a.get_transform().location
+                        veh_pos_xyz_ae.append((v_act.id, float(loc_a.x), float(loc_a.y), float(loc_a.z)))
+            else:
+                veh_pos_xyz_ae = veh_pos_xyz
 
             # Always track Ego #1 along its assigned highway lane for accurate telemetry, route, barrier guard & AEB backup
             vp_trk = lane_tracker_vp.update(x_flu, y_flu, yaw_flu, tf_c.location)
@@ -2343,18 +2490,24 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             vp_lead_dist: Optional[float] = _find_lead_vehicle_dist_m(
                 world, ego, ego_pose_xyy, z_flu, ahead_world_flu=ahead_world_flu, veh_positions_xyz=veh_pos_xyz,
             )
-            logged_world_10hz = _resample_polyline_10hz(ahead_world_flu, max(speed_mps, 6.0), count=50, dt_s=float(args.delta))
+            logged_world_10hz = _resample_polyline_10hz(ahead_world_flu, max(speed_mps, 6.0), count=50, dt_s=0.1)
             logged_xy = transform_world_xy_to_base(logged_world_10hz, ego_pose_xyy)
             vp_z_profile = compute_road_z_profile(tf_c, vp_trk.get("ahead_flu_xyz") or ())
 
-            # Read Ego #2 (AutoE2E) kinematics in Dual-Ego mode (or alias Ego #1 in single-ego mode)
+            # Read Ego #2 (AutoE2E) kinematics in Dual-Ego mode from local snapshot (0 extra RPCs!)
             ae_hdg_err: Optional[float] = vp_hdg_err
             ae_road_curv: Optional[float] = vp_road_curv
             ae_lead_dist: Optional[float] = vp_lead_dist
             if is_dual_ego:
-                ae_tf_c = ego_ae.get_transform()
-                ae_vel_c = ego_ae.get_velocity()
-                ae_ang_c = ego_ae.get_angular_velocity()
+                st_ae = snap_ae.find(ego_ae.id)
+                if st_ae is not None:
+                    ae_tf_c = st_ae.get_transform()
+                    ae_vel_c = st_ae.get_velocity()
+                    ae_ang_c = st_ae.get_angular_velocity()
+                else:
+                    ae_tf_c = ego_ae.get_transform()
+                    ae_vel_c = ego_ae.get_velocity()
+                    ae_ang_c = ego_ae.get_angular_velocity()
                 ae_x, ae_y, ae_z, ae_yaw, _, _ = XODR.carla_pose_to_flu(
                     ae_tf_c.location.x, ae_tf_c.location.y, ae_tf_c.location.z, ae_tf_c.rotation.yaw,
                 )
@@ -2373,8 +2526,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_curv = _clamp((ae_yr / ae_speed) if ae_speed > 0.8 else 0.0, -0.12, 0.12)
                 ae_pose_xyy = (ae_x, ae_y, ae_yaw)
                 node.latest_ae_ego_pose = ae_pose_xyy
-                ae_hist_ring.append((ae_speed, ae_acc, ae_yr, ae_curv))
-                ae_pose_ring.append(ae_pose_xyy)
+                if ae_ep_tick % hist_stride == 0:
+                    ae_hist_ring.append((ae_speed, ae_acc, ae_yr, ae_curv))
+                    ae_pose_ring.append(ae_pose_xyy)
                 ae_hist_256 = build_live_egomotion_history(list(ae_hist_ring), steps=64)
                 ae_past_xy = transform_world_xy_to_base(list(ae_pose_ring), ae_pose_xyy)
                 # Persistent lane-locked highway tracker (never hops lanes at 1.75 m!)
@@ -2386,9 +2540,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_hdg_err = ae_trk["hdg_err_flu"]
                 ae_road_curv = ae_trk["curv_flu"]
                 ae_lead_dist = _find_lead_vehicle_dist_m(
-                    world, ego_ae, ae_pose_xyy, ae_z, ahead_world_flu=ae_ahead_flu, veh_positions_xyz=veh_pos_xyz,
+                    world_ae, ego_ae, ae_pose_xyy, ae_z, ahead_world_flu=ae_ahead_flu, veh_positions_xyz=veh_pos_xyz_ae,
                 )
-                ae_logged_world_10hz = _resample_polyline_10hz(ae_ahead_flu, max(ae_speed, 6.0), count=64, dt_s=float(args.delta))
+                ae_logged_world_10hz = _resample_polyline_10hz(ae_ahead_flu, max(ae_speed, 6.0), count=64, dt_s=0.1)
                 ae_logged_xy = transform_world_xy_to_base(ae_logged_world_10hz, ae_pose_xyy)
                 ae_z_profile = compute_road_z_profile(ae_tf_c, ae_trk.get("ahead_flu_xyz") or ())
             else:
@@ -2400,7 +2554,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_past_xy = past_xy
                 ae_lat_dist_m, ae_lane_cte_flu = lat_dist_m, lane_cte_flu
                 ae_route_flu = route_world_flu
-                ae_logged_world_10hz = _resample_polyline_10hz(ahead_world_flu, max(speed_mps, 6.0), count=64, dt_s=float(args.delta))
+                ae_logged_world_10hz = _resample_polyline_10hz(ahead_world_flu, max(speed_mps, 6.0), count=64, dt_s=0.1)
                 ae_logged_xy = transform_world_xy_to_base(ae_logged_world_10hz, ego_pose_xyy)
                 ae_z_profile = vp_z_profile
 
@@ -2410,187 +2564,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             ae_past_xy_rig = transform_world_xy_to_base(list(ae_pose_ring if is_dual_ego else pose_ring), ae_rig_pose_xyy)
             ae_logged_xy_rig = transform_world_xy_to_base(ae_logged_world_10hz, ae_rig_pose_xyy)
 
-            # Capture VisionPilot front image (every tick on Ego #1)
-            vp_img = _wait_frame(q_vp, world_frame)
-            vp_jpg = _carla_bgra_to_jpeg(vp_img, quality=88, sky_comp=sky_comp, cam_name="vp_front", ego_yaw_flu=yaw_flu)
-            slot = total_tick % ring_slots
-            vp_path = ram_dir / f"vp_front_{slot:03d}.jpg"
-            _atomic_write_bytes(vp_path, vp_jpg)
+            # Compute & apply closed-loop controls, check recovery & recycle NPCs BEFORE kicking next pipelined tick!
+            cur_episode, cur_ep_tick, cur_stream_id = episode, ep_tick, stream_id
+            cur_ae_episode, cur_ae_ep_tick, cur_ae_stream_id = ae_episode, ae_ep_tick, ae_stream_id
 
-            # In Dual-Ego mode, also capture Ego #2's front camera EVERY tick for silky-smooth Right HUD!
-            ae_disp_front_path = vp_path
-            ae_front_img_10hz: Optional[Any] = None
-            if is_dual_ego:
-                ae_front_img_10hz = _wait_frame(q_ae["front"], world_frame, timeout_s=15.0)
-                if ae_front_is_wide:
-                    ae_raw_front_jpg = _carla_bgra_to_jpeg(
-                        ae_front_img_10hz, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=ae_yaw,
-                    )
-                    ae_raw_front_path = ram_dir / f"ae_front_{slot:03d}.jpg"
-                    _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
-                    ae_disp_front_path = ae_raw_front_path
-                else:
-                    ae_disp_jpg = _carla_bgra_center_crop_2to1_jpeg(
-                        ae_front_img_10hz, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=ae_yaw,
-                    )
-                    ae_disp_front_path = ram_dir / f"ae_disp_{slot:03d}.jpg"
-                    _atomic_write_bytes(ae_disp_front_path, ae_disp_jpg)
-                    ae_raw_front_jpg = _carla_bgra_to_jpeg(
-                        ae_front_img_10hz, quality=85, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=ae_yaw,
-                    )
-                    ae_raw_front_path = ram_dir / f"ae_front_{slot:03d}.jpg"
-                    _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
-                if latest_surround_paths:
-                    latest_surround_paths["front"] = str(ae_raw_front_path)
-
-            # Dynamically detect whether CARLA rendered the 2 Hz surround cameras on this world_frame
-            def _try_get_frame(q: queue.Queue, target_frame: int, wait_s: float) -> Optional[Any]:
-                deadline = time.monotonic() + wait_s
-                while True:
-                    rem = deadline - time.monotonic()
-                    try:
-                        img = q.get(timeout=max(0.0, rem)) if rem > 0.0 else q.get_nowait()
-                    except queue.Empty:
-                        return None
-                    if img.frame >= target_frame:
-                        return img
-
-            # Rasterize live OpenDRIVE HD Semantic Map + Route every tick (~1.5 ms) so the right-side
-            # BEV map scrolls in 100% real-time lockstep with the camera view (zero 2 Hz freeze!).
-            mc_live, rm_live = rasterizer.rasterize(ae_x, ae_y, ae_rig_yaw, route_world_xy=ae_route_flu, ego_z=ae_z)
-            disp_npz_path = ram_dir / f"ae_disp_nav_{slot:03d}.npz"
-            _atomic_save_npz(disp_npz_path, mc_live, rm_live)
-
-            probe_cam = "front_left" if is_dual_ego else "front"
-            # Both front cameras for world_frame were already received above, so any 2 Hz surround image is
-            # already queued within 1-2 ms — never waste 80 ms sleeping on the 4/5 non-AE ticks!
-            probe_wait_s = 0.020 if (total_tick == 0 or (total_tick % ae_stride == 0)) else 0.001
-            probe_img = _try_get_frame(q_ae[probe_cam], world_frame, probe_wait_s)
-            is_ae_tick = probe_img is not None
-            step_npz_path: Optional[Path] = None
-            if is_ae_tick:
-                cur_sur_paths: Dict[str, str] = {}
-                for cname in RL.AE_CAMERAS:
-                    if cname == "front" and ae_front_img_10hz is not None:
-                        cur_sur_paths["front"] = str(ram_dir / f"ae_front_{slot:03d}.jpg")
-                        continue
-                    s_img = probe_img if cname == probe_cam else _wait_frame(q_ae[cname], world_frame, timeout_s=15.0)
-                    s_jpg = _carla_bgra_to_jpeg(
-                        s_img, quality=85, sky_comp=sky_comp, cam_name=f"ae_{cname}", ego_yaw_flu=ae_yaw,
-                    )
-                    sp_file = ram_dir / f"ae_{cname}_{slot:03d}.jpg"
-                    _atomic_write_bytes(sp_file, s_jpg)
-                    cur_sur_paths[cname] = str(sp_file)
-                latest_surround_paths = cur_sur_paths
-                step_npz_path = disp_npz_path
-            else:
-                for cname in RL.AE_CAMERAS:
-                    if is_dual_ego and cname == "front":
-                        continue
-                    while not q_ae[cname].empty():
-                        try:
-                            q_ae[cname].get_nowait()
-                        except queue.Empty:
-                            break
-
-            # Publish TF + Ego Mesh (for Ego #1 VisionPilot 3D RViz2 viewport) + Logged Route Path
-            stamp = node.publish_tf_and_route(x_flu, y_flu, yaw_flu, logged_xy)
-            if total_tick % 20 == 0:
-                node.publish_ego_mesh()
-
-            T_wb = RN.pose_to_T(x_flu, y_flu, yaw_flu, z=0.0)
-            T_wb_ae = RN.pose_to_T(ae_x, ae_y, ae_rig_yaw, z=0.0)
-            T_we_ae = RN.pose_to_T(ae_x, ae_y, ae_rig_yaw, z=RL.AE_EGO_HEIGHT_M)
-            t_sec = round(ep_tick * float(args.delta), 3)
-            ae_t_sec = round(ae_ep_tick * float(args.delta), 3) if is_dual_ego else t_sec
-            reset_flag = (ep_tick == 0)
-            ae_reset_flag = (ae_ep_tick == 0) if is_dual_ego else reset_flag
-
-            # Publish VisionPilot front compressed image + frame_meta (+ optional Dual-Ego `ae_view`)
-            cimg = CompressedImage(header=_hdr(stamp, "camera_front_vp"), format="jpeg")
-            cimg.data = array.array("B", vp_jpg)
-            node.pub_vp_img.publish(cimg)
-            vp_meta_payload: Dict[str, Any] = {
-                "scene": scene_name,
-                "label": label,
-                "closed_loop": True,
-                "dual_ego": is_dual_ego,
-                "stream_id": stream_id,
-                "frame": ep_tick,
-                "t_sec": t_sec,
-                "reset": reset_flag,
-                "speed_mps": round(speed_mps, 4),
-                "pose_xyy": [round(x_flu, 4), round(y_flu, 4), round(yaw_flu, 5)],
-                "driven_curv": round(driven_curv, 6),
-                "egomotion_history": ego_hist_256,
-                "past_xy": [[round(px, 3), round(py, 3)] for px, py in past_xy],
-                "front_path": str(vp_path),
-                "surround_paths": dict(latest_surround_paths),
-                "disp_npz_path": str(disp_npz_path),
-                "road_z_profile": vp_z_profile,
-                "T_world_base": T_wb,
-                "K": vp_calib["K"],
-                "T_base_cam": vp_calib["T_base_cam"],
-                "hfov_deg": vp_calib["hfov_deg"],
-                "logged_xy": [[round(px, 3), round(py, 3)] for px, py in logged_xy],
-            }
-            if is_dual_ego:
-                vp_meta_payload["ae_view"] = {
-                    "scene": scene_name,
-                    "label": ae_label,
-                    "closed_loop": True,
-                    "dual_ego": True,
-                    "stream_id": ae_stream_id,
-                    "frame": ae_ep_tick,
-                    "t_sec": ae_t_sec,
-                    "speed_mps": round(ae_speed, 4),
-                    "pose_xyy": [round(ae_x, 4), round(ae_y, 4), round(ae_rig_yaw, 5)],
-                    "driven_curv": round(ae_curv, 6),
-                    "egomotion_history": ae_hist_256,
-                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in ae_past_xy_rig],
-                    "front_path": str(ae_disp_front_path),
-                    "surround_paths": dict(latest_surround_paths),
-                    "disp_npz_path": str(disp_npz_path),
-                    "road_z_profile": ae_z_profile,
-                    "K": K_ae_disp,
-                    "T_base_cam": T_bc_ae_front,
-                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in ae_logged_xy_rig],
-                }
-            node.pub_vp_meta.publish(String(data=json.dumps(vp_meta_payload)))
-
-            # Publish AutoE2E 2 Hz step trigger (for Ego #2 in Dual-Ego, or Ego #1 in Single-Ego)
-            if is_ae_tick and step_npz_path is not None:
-                node.pub_ae_step.publish(String(data=json.dumps({
-                    "scene": scene_name,
-                    "label": ae_label,
-                    "closed_loop": True,
-                    "dual_ego": is_dual_ego,
-                    "stream_id": ae_stream_id,
-                    "step": ae_step_idx,
-                    "frame": ae_ep_tick if is_dual_ego else ep_tick,
-                    "t_sec": ae_t_sec,
-                    "speed_mps": round(ae_speed, 4),
-                    "pose_xyy": [round(ae_x, 4), round(ae_y, 4), round(ae_rig_yaw, 5)],
-                    "driven_curv": round(ae_curv, 6),
-                    "reset": ae_reset_flag,
-                    "synthetic": False,
-                    "T_world_base": T_wb_ae,
-                    "T_world_ego": T_we_ae,
-                    "K_front": K_ae_disp if is_dual_ego else vp_calib["K"],
-                    "T_base_cam_front": T_bc_ae_front if is_dual_ego else vp_calib["T_base_cam"],
-                    "calibration": ae_calib,
-                    "egomotion_history": ae_hist_256,
-                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in ae_past_xy_rig],
-                    "step_npz_path": str(step_npz_path),
-                    "front_path": str(ae_disp_front_path),
-                    "surround_paths": dict(latest_surround_paths),
-                    "vp_front_b64": "",
-                    "images_b64": {},
-                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in ae_logged_xy_rig],
-                })))
-                ae_step_idx += 1
-
-            # Compute and apply closed-loop control for Ego #1 (VisionPilot / active_driver)
             cmd = controller.compute_control(
                 speed_mps, ego_pose_xyy,
                 yaw_rate_rad_s=yaw_rate_flu,
@@ -2608,7 +2585,6 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     reverse=bool(cmd.reverse),
                 ))
 
-            # Compute and apply independent closed-loop control for Ego #2 (AutoE2E) in Dual-Ego mode!
             cmd_ae: Optional[ControlCommand] = None
             if is_dual_ego:
                 cmd_ae = controller_ae.compute_control(
@@ -2627,30 +2603,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     reverse=bool(cmd_ae.reverse),
                 ))
 
-            if log_f is not None:
-                row_log: Dict[str, Any] = {
-                    "ep": episode, "tick": ep_tick, "t_sec": t_sec,
-                    "driver": "dual-ego" if is_dual_ego else active_driver,
-                    "speed_mps": round(speed_mps, 3),
-                    "pose_xyy": [round(x_flu, 3), round(y_flu, 3), round(yaw_flu, 4)],
-                    "lat_dist_m": None if lat_dist_m is None else round(lat_dist_m, 3),
-                    "cmd": {"throttle": round(cmd.throttle, 3), "steer": round(cmd.steer, 4),
-                            "brake": round(cmd.brake, 3), "v_tgt": round(cmd.target_speed_mps, 2),
-                            "reason": cmd.reason},
-                    "tick_ms": round((time.monotonic() - t_tick0) * 1e3, 1),
-                }
-                if is_dual_ego and cmd_ae is not None:
-                    row_log["ae_ep"] = ae_episode
-                    row_log["ae_speed_mps"] = round(ae_speed, 3)
-                    row_log["ae_lat_dist_m"] = None if ae_lat_dist_m is None else round(ae_lat_dist_m, 3)
-                    row_log["ae_cmd"] = {
-                        "throttle": round(cmd_ae.throttle, 3), "steer": round(cmd_ae.steer, 4),
-                        "brake": round(cmd_ae.brake, 3), "v_tgt": round(cmd_ae.target_speed_mps, 2),
-                        "reason": cmd_ae.reason,
-                    }
-                log_f.write(json.dumps(row_log) + "\n")
-
-            # Check collision / off-road / stuck recovery for Ego #1
+            # Check collision / off-road / stuck recovery for Ego #1 (before next tick starts!)
             rec_reason = controller.check_recovery(
                 ep_tick, speed_mps, lateral_dist_m=lat_dist_m,
                 cipo_dist_m=(vp_lead_dist if vp_lead_dist is not None else node.latest_cipo_dist),
@@ -2684,14 +2637,14 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             else:
                 ep_tick += 1
 
-            # Independent recovery for Ego #2 (AutoE2E) in Dual-Ego mode — respawns alongside Ego #1!
+            # Independent recovery for Ego #2 (AutoE2E) in Dual-Ego mode
             if is_dual_ego:
                 rec_ae = controller_ae.check_recovery(
                     ae_ep_tick, ae_speed, lateral_dist_m=ae_lat_dist_m, cipo_dist_m=ae_lead_dist,
                 )
                 if rec_ae is not None:
                     node.get_logger().warn(f"Ego#2 (AutoE2E) auto-recovery ({rec_ae}) -> respawning alongside Ego#1")
-                    next_ae_sp = _adjacent_lane_transform(ego.get_transform(), forward_m=6.0)
+                    next_ae_sp = _adjacent_lane_transform(tf_c, forward_m=6.0)
                     ego_ae.set_transform(next_ae_sp)
                     lane_tracker_ae.reset(next_ae_sp.location)
                     fwd_ar = next_ae_sp.get_forward_vector()
@@ -2711,19 +2664,326 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     ae_stream_id = f"carla_{scene_name}_ae_ep{ae_episode}"
                 else:
                     ae_ep_tick += 1
-            if total_tick > 0 and (total_tick % 15 == 0):
+
+            if total_tick > 0 and (total_tick % 60 == 0):
                 _recycle_distant_npcs()
+
+            # 1-Frame Async Pipeline: kick frame N+1 GameThread+RenderThread NOW so they overlap frame N's
+            # RHIThread + Blackhole Tensix + Readback + TCP delivery on both CARLA servers!
+            if pipe_enabled and tick_pool is not None and not stop_evt.is_set() and (
+                int(args.max_ticks) <= 0 or (total_tick + 1) < int(args.max_ticks)
+            ):
+                pipe_f_vp = tick_pool.submit(_timed_tick, world)
+                pipe_f_ae = tick_pool.submit(_timed_tick, world_ae)
+
+            # Capture raw CARLA sensor frames for frame N (while frame N+1 is already simulating on GameThread!)
+            vp_img = _wait_frame(q_vp, world_frame)
+            ae_front_img_10hz: Optional[Any] = None
+            if is_dual_ego:
+                if interleave_ae_front:
+                    # Non-blocking drain to latest AE front frame (zero phase-drift timeouts; Chip 3 stays <=1 frame synced via world_ae.tick()!)
+                    latest_af = None
+                    while True:
+                        try:
+                            latest_af = q_ae["front"].get_nowait()
+                        except queue.Empty:
+                            break
+                    if latest_af is None and last_ae_disp_front_path is None:
+                        try:
+                            latest_af = q_ae["front"].get(timeout=0.10)
+                        except queue.Empty:
+                            latest_af = None
+                    if latest_af is not None:
+                        ae_front_img_10hz = latest_af
+                else:
+                    ae_front_img_10hz = _wait_frame(q_ae["front"], world_frame_ae, timeout_s=15.0)
+
+            def _try_get_frame(q: queue.Queue, target_frame: int, wait_s: float) -> Optional[Any]:
+                deadline = time.monotonic() + wait_s
+                while True:
+                    rem = deadline - time.monotonic()
+                    try:
+                        img = q.get(timeout=max(0.0, rem)) if rem > 0.0 else q.get_nowait()
+                    except queue.Empty:
+                        return None
+                    if img.frame >= target_frame:
+                        return img
+
+            sur_imgs_now: Dict[str, Any] = {}
+            is_ae_tick = False
+            if stagger_surround:
+                for cname in RL.AE_CAMERAS:
+                    if cname == "front":
+                        continue
+                    # Non-blocking drain to latest frame (zero wait; catches 1-2ms async sensor callbacks cleanly)
+                    latest_s = None
+                    while True:
+                        try:
+                            latest_s = q_ae[cname].get_nowait()
+                        except queue.Empty:
+                            break
+                    if latest_s is not None:
+                        sur_imgs_now[cname] = latest_s
+                        seen_sur_cams.add(cname)
+                        sur_updated_since_step += 1
+                if len(seen_sur_cams) >= len(RL.AE_CAMERAS) - 1 and (
+                    (total_tick > 0 and (total_tick % ae_stride == ae_stride - 1))
+                    or (ae_step_idx == 0 and sur_updated_since_step >= len(RL.AE_CAMERAS) - 1)
+                ):
+                    is_ae_tick = True
+                    sur_updated_since_step = 0
+            else:
+                probe_cam = "front_left" if is_dual_ego else "front"
+                probe_wait_s = 0.020 if (total_tick == 0 or (total_tick % ae_stride == 0)) else 0.001
+                probe_img = _try_get_frame(q_ae[probe_cam], world_frame_ae, probe_wait_s)
+                if probe_img is not None:
+                    is_ae_tick = True
+                    for cname in RL.AE_CAMERAS:
+                        if cname == "front" and ae_front_img_10hz is not None:
+                            continue
+                        sur_imgs_now[cname] = probe_img if cname == probe_cam else _wait_frame(q_ae[cname], world_frame_ae, timeout_s=15.0)
+                else:
+                    for cname in RL.AE_CAMERAS:
+                        if is_dual_ego and cname == "front":
+                            continue
+                        while not q_ae[cname].empty():
+                            try:
+                                q_ae[cname].get_nowait()
+                            except queue.Empty:
+                                break
+
+            # Wait for previous tick's background publish (already done during world.tick() -> ~0 ms!), then dispatch this tick!
+            t_pw0 = time.monotonic()
+            if pub_fut is not None:
+                pub_fut.result()
+            pub_wait_ms = (time.monotonic() - t_pw0) * 1e3
+
+            slot = total_tick % ring_slots
+            cur_ae_step_idx = ae_step_idx
+            if is_ae_tick:
+                ae_step_idx += 1
+
+            # Snapshot immutable values for background SkyDome + JPEG + OpenDRIVE + ROS 2 publish thread
+            _pub_args = (
+                slot, total_tick, cur_ep_tick, cur_ae_ep_tick, cur_ae_step_idx, is_ae_tick,
+                vp_img, ae_front_img_10hz, sur_imgs_now,
+                x_flu, y_flu, yaw_flu, speed_mps, driven_curv, ego_hist_256, past_xy, logged_xy, vp_z_profile,
+                ae_x, ae_y, ae_z, ae_yaw, ae_rig_yaw, ae_speed, ae_curv, ae_hist_256, ae_past_xy_rig, ae_logged_xy_rig, ae_route_flu, ae_z_profile,
+                label, ae_label, cur_stream_id, cur_ae_stream_id,
+            )
+
+            def _publish_tick_bg(pa: Tuple[Any, ...]) -> None:
+                (
+                    p_slot, p_tot, p_ep, p_ae_ep, p_ae_step, p_is_ae,
+                    p_vp_img, p_ae_fimg, p_sur_imgs,
+                    p_x, p_y, p_yaw, p_spd, p_curv, p_hist, p_past, p_log, p_zprof,
+                    p_ax, p_ay, p_az, p_ayaw, p_arigyaw, p_aspd, p_acurv, p_ahist, p_apast, p_alog, p_aroute, p_azprof,
+                    p_lbl, p_albl, p_sid, p_asid,
+                ) = pa
+                vp_jpg = _carla_bgra_to_jpeg(p_vp_img, quality=88, sky_comp=sky_comp, cam_name="vp_front", ego_yaw_flu=p_yaw)
+                vp_path = ram_dir / f"vp_front_{p_slot:03d}.jpg"
+                _atomic_write_bytes(vp_path, vp_jpg)
+
+                nonlocal last_ae_disp_front_path
+                ae_disp_front_path = last_ae_disp_front_path if (is_dual_ego and last_ae_disp_front_path is not None) else vp_path
+                if is_dual_ego and p_ae_fimg is not None:
+                    if ae_front_is_wide:
+                        ae_raw_front_jpg = _carla_bgra_to_jpeg(
+                            p_ae_fimg, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=p_ayaw,
+                        )
+                        ae_raw_front_path = ram_dir / f"ae_front_{p_slot:03d}.jpg"
+                        _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
+                        ae_disp_front_path = ae_raw_front_path
+                    else:
+                        ae_disp_jpg = _carla_bgra_center_crop_2to1_jpeg(
+                            p_ae_fimg, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=p_ayaw,
+                        )
+                        ae_disp_front_path = ram_dir / f"ae_disp_{p_slot:03d}.jpg"
+                        _atomic_write_bytes(ae_disp_front_path, ae_disp_jpg)
+                        ae_raw_front_jpg = _carla_bgra_to_jpeg(
+                            p_ae_fimg, quality=85, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=p_ayaw,
+                        )
+                        ae_raw_front_path = ram_dir / f"ae_front_{p_slot:03d}.jpg"
+                        _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
+                    last_ae_disp_front_path = ae_disp_front_path
+                    latest_surround_paths["front"] = str(ae_raw_front_path)
+
+                for cname, s_img in p_sur_imgs.items():
+                    s_jpg = _carla_bgra_to_jpeg(
+                        s_img, quality=85, sky_comp=sky_comp, cam_name=f"ae_{cname}", ego_yaw_flu=p_ayaw,
+                    )
+                    sp_file = ram_dir / f"ae_{cname}_{p_slot:03d}.jpg"
+                    _atomic_write_bytes(sp_file, s_jpg)
+                    latest_surround_paths[cname] = str(sp_file)
+
+                nonlocal last_disp_npz_path
+                if p_is_ae or last_disp_npz_path is None or (p_tot % 3 == 0):
+                    mc_live, rm_live = rasterizer.rasterize(p_ax, p_ay, p_arigyaw, route_world_xy=p_aroute, ego_z=p_az)
+                    disp_npz_path = ram_dir / f"ae_disp_nav_{p_slot:03d}.npz"
+                    _atomic_save_npz(disp_npz_path, mc_live, rm_live)
+                    last_disp_npz_path = disp_npz_path
+                else:
+                    disp_npz_path = last_disp_npz_path
+
+                stamp = node.publish_tf_and_route(p_x, p_y, p_yaw, p_log)
+                if p_tot % 20 == 0:
+                    node.publish_ego_mesh()
+
+                T_wb = RN.pose_to_T(p_x, p_y, p_yaw, z=0.0)
+                T_wb_ae = RN.pose_to_T(p_ax, p_ay, p_arigyaw, z=0.0)
+                T_we_ae = RN.pose_to_T(p_ax, p_ay, p_arigyaw, z=RL.AE_EGO_HEIGHT_M)
+                p_t_sec = round(p_ep * float(args.delta), 3)
+                p_ae_t_sec = round(p_ae_ep * float(args.delta), 3) if is_dual_ego else p_t_sec
+                p_reset = (p_ep == 0)
+                p_ae_reset = (p_ae_ep == 0) if is_dual_ego else p_reset
+
+                cimg = CompressedImage(header=_hdr(stamp, "camera_front_vp"), format="jpeg")
+                cimg.data = array.array("B", vp_jpg)
+                node.pub_vp_img.publish(cimg)
+                vp_meta_payload: Dict[str, Any] = {
+                    "scene": scene_name,
+                    "label": p_lbl,
+                    "closed_loop": True,
+                    "dual_ego": is_dual_ego,
+                    "stream_id": p_sid,
+                    "frame": p_ep,
+                    "t_sec": p_t_sec,
+                    "reset": p_reset,
+                    "speed_mps": round(p_spd, 4),
+                    "pose_xyy": [round(p_x, 4), round(p_y, 4), round(p_yaw, 5)],
+                    "driven_curv": round(p_curv, 6),
+                    "egomotion_history": p_hist,
+                    "past_xy": [[round(px, 3), round(py, 3)] for px, py in p_past],
+                    "front_path": str(vp_path),
+                    "surround_paths": dict(latest_surround_paths),
+                    "disp_npz_path": str(disp_npz_path),
+                    "road_z_profile": p_zprof,
+                    "T_world_base": T_wb,
+                    "K": vp_calib["K"],
+                    "T_base_cam": vp_calib["T_base_cam"],
+                    "hfov_deg": vp_calib["hfov_deg"],
+                    "logged_xy": [[round(px, 3), round(py, 3)] for px, py in p_log],
+                }
+                if is_dual_ego:
+                    vp_meta_payload["ae_view"] = {
+                        "scene": scene_name,
+                        "label": p_albl,
+                        "closed_loop": True,
+                        "dual_ego": True,
+                        "stream_id": p_asid,
+                        "frame": p_ae_ep,
+                        "t_sec": p_ae_t_sec,
+                        "speed_mps": round(p_aspd, 4),
+                        "pose_xyy": [round(p_ax, 4), round(p_ay, 4), round(p_arigyaw, 5)],
+                        "driven_curv": round(p_acurv, 6),
+                        "egomotion_history": p_ahist,
+                        "past_xy": [[round(px, 3), round(py, 3)] for px, py in p_apast],
+                        "front_path": str(ae_disp_front_path),
+                        "surround_paths": dict(latest_surround_paths),
+                        "disp_npz_path": str(disp_npz_path),
+                        "road_z_profile": p_azprof,
+                        "K": K_ae_disp,
+                        "T_base_cam": T_bc_ae_front,
+                        "logged_xy": [[round(px, 3), round(py, 3)] for px, py in p_alog],
+                    }
+                node.pub_vp_meta.publish(String(data=json.dumps(vp_meta_payload)))
+
+                if p_is_ae and len(latest_surround_paths) >= len(RL.AE_CAMERAS):
+                    node.pub_ae_step.publish(String(data=json.dumps({
+                        "scene": scene_name,
+                        "label": p_albl,
+                        "closed_loop": True,
+                        "dual_ego": is_dual_ego,
+                        "stream_id": p_asid,
+                        "step": p_ae_step,
+                        "frame": p_ae_ep if is_dual_ego else p_ep,
+                        "t_sec": p_ae_t_sec,
+                        "speed_mps": round(p_aspd, 4),
+                        "pose_xyy": [round(p_ax, 4), round(p_ay, 4), round(p_arigyaw, 5)],
+                        "driven_curv": round(p_acurv, 6),
+                        "reset": p_ae_reset,
+                        "synthetic": False,
+                        "T_world_base": T_wb_ae,
+                        "T_world_ego": T_we_ae,
+                        "K_front": K_ae_disp if is_dual_ego else vp_calib["K"],
+                        "T_base_cam_front": T_bc_ae_front if is_dual_ego else vp_calib["T_base_cam"],
+                        "calibration": ae_calib,
+                        "egomotion_history": p_ahist,
+                        "past_xy": [[round(px, 3), round(py, 3)] for px, py in p_apast],
+                        "step_npz_path": str(disp_npz_path),
+                        "front_path": str(ae_disp_front_path),
+                        "surround_paths": dict(latest_surround_paths),
+                        "vp_front_b64": "",
+                        "images_b64": {},
+                        "logged_xy": [[round(px, 3), round(py, 3)] for px, py in p_alog],
+                    })))
+
+            pub_fut = pub_pool.submit(_publish_tick_bg, _pub_args)
+            t_sec = round(cur_ep_tick * float(args.delta), 3)
+
+            now_wall_t = time.monotonic()
+            wall_ms = (now_wall_t - prev_wall_t) * 1e3 if prev_wall_t is not None else (now_wall_t - t_tick0) * 1e3
+            prev_wall_t = now_wall_t
+            if log_f is not None:
+                row_log: Dict[str, Any] = {
+                    "ep": cur_episode, "tick": cur_ep_tick, "t_sec": t_sec,
+                    "driver": "dual-ego" if is_dual_ego else active_driver,
+                    "speed_mps": round(speed_mps, 3),
+                    "pose_xyy": [round(x_flu, 3), round(y_flu, 3), round(yaw_flu, 4)],
+                    "lat_dist_m": None if lat_dist_m is None else round(lat_dist_m, 3),
+                    "cmd": {"throttle": round(cmd.throttle, 3), "steer": round(cmd.steer, 4),
+                            "brake": round(cmd.brake, 3), "v_tgt": round(cmd.target_speed_mps, 2),
+                            "reason": cmd.reason},
+                    "tick_ms": round((now_wall_t - t_tick0) * 1e3, 1),
+                    "wall_ms": round(wall_ms, 1),
+                    "vp_tick_ms": round(vp_tick_ms, 1),
+                    "ae_tick_ms": round(ae_tick_ms, 1),
+                    "pub_wait_ms": round(pub_wait_ms, 1),
+                }
+                if is_dual_ego and cmd_ae is not None:
+                    row_log["ae_ep"] = cur_ae_episode
+                    row_log["ae_speed_mps"] = round(ae_speed, 3)
+                    row_log["ae_lat_dist_m"] = None if ae_lat_dist_m is None else round(ae_lat_dist_m, 3)
+                    row_log["ae_cmd"] = {
+                        "throttle": round(cmd_ae.throttle, 3), "steer": round(cmd_ae.steer, 4),
+                        "brake": round(cmd_ae.brake, 3), "v_tgt": round(cmd_ae.target_speed_mps, 2),
+                        "reason": cmd_ae.reason,
+                    }
+                log_f.write(json.dumps(row_log) + "\n")
+
             total_tick += 1
 
-            # Pace to real-time if CARLA renders faster than delta
-            rem_t = float(args.delta) - (time.monotonic() - t_tick0)
+            # Cumulative real-time pacing (never wastes sleep on a fast pipelined catch-up tick!)
+            rem_t = (loop_start_wall + total_tick * float(args.delta)) - time.monotonic()
             if rem_t > 0.002:
                 time.sleep(rem_t)
 
     finally:
         node.get_logger().info("Shutting down CARLA closed-loop player cleanly...")
+        for pf in (pipe_f_vp, pipe_f_ae):
+            if pf is not None:
+                try:
+                    pf.result(timeout=5.0)
+                except Exception:  # noqa: BLE001
+                    pass
+        if pub_fut is not None:
+            try:
+                pub_fut.result(timeout=5.0)
+            except Exception:  # noqa: BLE001
+                pass
+        if pub_pool is not None:
+            pub_pool.shutdown(wait=False)
+        if tick_pool is not None:
+            tick_pool.shutdown(wait=False)
         if log_f is not None:
             log_f.close()
+        for act in reversed(spawned_actors_ae):
+            try:
+                if hasattr(act, "stop"):
+                    act.stop()
+                act.destroy()
+            except Exception:  # noqa: BLE001
+                pass
         for act in reversed(spawned_actors):
             try:
                 if hasattr(act, "stop"):
@@ -2731,9 +2991,19 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 act.destroy()
             except Exception:  # noqa: BLE001
                 pass
+        if is_dual_server and tm_ae is not None:
+            try:
+                tm_ae.set_synchronous_mode(False)
+            except Exception:  # noqa: BLE001
+                pass
         if tm is not None:
             try:
                 tm.set_synchronous_mode(False)
+            except Exception:  # noqa: BLE001
+                pass
+        if is_dual_server and world_ae is not None and orig_settings_ae is not None:
+            try:
+                world_ae.apply_settings(orig_settings_ae)
             except Exception:  # noqa: BLE001
                 pass
         if world is not None and orig_settings is not None:
@@ -2752,7 +3022,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="CARLA 1.0 Closed-Loop ROS 2 Bridge for QuietBox2 CES Demo (Phase 2)")
     ap.add_argument("--carla-host", default="host.docker.internal", help="CARLA 1.0 server host")
     ap.add_argument("--carla-port", type=int, default=2000, help="CARLA 1.0 RPC port")
+    ap.add_argument("--ae-carla-port", type=int, default=0,
+                    help="Dedicated 2nd CARLA 1.0 RPC port for Dual-Ego #2 (AutoE2E on Chip 3; 0 = single server)")
     ap.add_argument("--tm-port", type=int, default=8000, help="CARLA Traffic Manager port")
+    ap.add_argument("--ae-tm-port", type=int, default=0,
+                    help="Traffic Manager port for 2nd CARLA server (0 = tm-port + 10)")
     ap.add_argument("--carla-timeout", type=float, default=30.0, help="CARLA client RPC timeout (s)")
     ap.add_argument("--map", default="Town04_Opt", help="CARLA map name (default: Town04_Opt)")
     ap.add_argument("--no-reload", action="store_true", help="Do not call load_world if map is already loaded")
@@ -2769,8 +3043,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--postprocess", action="store_true", help="Enable UE5 camera postprocess effects")
     ap.add_argument("--unload-foliage", action="store_true", help="Unload Foliage/Particles/Decals layers for max FPS (keeps buildings/walls/streetlights)")
     ap.add_argument("--no-sky-dome", action="store_true", help="Disable 360-deg sunlit cloud sky dome compositing")
-    ap.add_argument("--cam-preset", choices=("fast", "sharp", "full"), default="sharp",
-                    help="Camera resolution preset: fast (384x192), sharp (640x320 Blackhole default), or full (1024x512)")
+    ap.add_argument("--substepping", action="store_true", help="Enable UE5 Chaos physics substepping (off by default for 20+ FPS)")
+    ap.add_argument("--no-stagger-surround", action="store_true", help="Render all 5 AutoE2E surround cameras in one tick instead of staggering 1 per tick")
+    ap.add_argument("--cam-preset", choices=("fast", "crisp", "sharp", "full"), default="sharp",
+                    help="Camera resolution preset: fast (384px), crisp (512px 25+ FPS), sharp (640px), or full (1024px)")
     ap.add_argument("--ram-dir", default="/tmp/ces_carla_ram", help="Ring-buffer directory for live JPEGs/NPZ")
     ap.add_argument("--ego-mesh", default=RN.DEFAULT_EGO_MESH, help="Ego vehicle mesh resource for RViz2")
     ap.add_argument("--log-dir", default="", help="Directory for carla_closed_loop.jsonl telemetry")

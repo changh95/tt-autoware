@@ -1195,9 +1195,11 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                 self.ref_cond.notify()
 
         def _refresh_loop(self) -> None:
-            # SOLE monotonic publisher of `/ces/ui/ae_right` at steady 10 Hz!
+            # SOLE monotonic publisher of `/ces/ui/ae_right` at steady live rate!
             # Never jumps backward in time when 2 Hz AutoE2E steps complete; smoothly carries the latest
-            # AutoE2E plan forward into the current ego pose via SE(2) and updates all 6 surround cameras at 10 Hz!
+            # AutoE2E plan forward into the current ego pose via SE(2) and updates all 6 surround cameras!
+            _sur_cache: Dict[str, Tuple[str, int, Any]] = {}
+            _npz_cache: Tuple[str, int, Any, Any] = ("", 0, None, None)
             while True:
                 with self.ref_cond:
                     while self.ref_pending is None and not self.stop_flag:
@@ -1215,30 +1217,45 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                     front_bgr = cv2.imdecode(np.frombuffer(fbytes, dtype=np.uint8), cv2.IMREAD_COLOR)
                     if front_bgr is None or self.stop_flag or not rclpy.ok():
                         continue
-                    # Load live 10 Hz 6-camera surround tiles if available (zero freeze!)
+                    # Load live 6-camera surround tiles (cached by path+mtime_ns so staggered cams aren't re-decoded)
                     sur_bgr: Dict[str, Any] = {}
                     sur_paths = meta.get("surround_paths") or {}
                     if sur_paths and len(sur_paths) == len(RL.AE_CAMERAS):
                         for cam in RL.AE_CAMERAS:
-                            im_s = cv2.imread(sur_paths[cam], cv2.IMREAD_COLOR)
-                            if im_s is not None:
-                                sur_bgr[cam] = im_s
+                            sp = sur_paths[cam]
+                            try:
+                                mt = os.stat(sp).st_mtime_ns
+                            except OSError:
+                                mt = 0
+                            cached = _sur_cache.get(cam)
+                            if cached is not None and cached[0] == sp and cached[1] == mt and mt != 0:
+                                sur_bgr[cam] = cached[2]
+                            else:
+                                im_s = cv2.imread(sp, cv2.IMREAD_COLOR)
+                                if im_s is not None:
+                                    sur_bgr[cam] = im_s
+                                    _sur_cache[cam] = (sp, mt, im_s)
                     if not sur_bgr and st is not None:
                         sur_bgr = st["surround_bgr"]
 
                     is_cl_ae = bool(meta.get("closed_loop") or str(meta.get("stream_id", "")).startswith("carla_"))
                     logged_live = meta.get("logged_xy") or []
 
-                    # Load live per-tick OpenDRIVE HD Semantic Map + Route when available (zero 2 Hz freeze!)
+                    # Load live OpenDRIVE HD Semantic Map + Route (cached by path+mtime_ns to avoid redundant 8MB np.load!)
                     mc_cur, rm_cur, metrics_cur, plan_t = None, None, None, 0.0
                     disp_npz = meta.get("disp_npz_path")
                     if disp_npz and Path(disp_npz).is_file():
                         try:
-                            with np.load(disp_npz, allow_pickle=False) as z_disp:
-                                if "map_context" in z_disp.files:
-                                    mc_cur = z_disp["map_context"]
-                                if "route_mask" in z_disp.files:
-                                    rm_cur = z_disp["route_mask"]
+                            mt_z = os.stat(disp_npz).st_mtime_ns
+                            if _npz_cache[0] == disp_npz and _npz_cache[1] == mt_z and _npz_cache[2] is not None:
+                                mc_cur, rm_cur = _npz_cache[2], _npz_cache[3]
+                            else:
+                                with np.load(disp_npz, allow_pickle=False) as z_disp:
+                                    if "map_context" in z_disp.files:
+                                        mc_cur = z_disp["map_context"]
+                                    if "route_mask" in z_disp.files:
+                                        rm_cur = z_disp["route_mask"]
+                                _npz_cache = (disp_npz, mt_z, mc_cur, rm_cur)
                         except Exception:  # noqa: BLE001
                             mc_cur, rm_cur = None, None
 

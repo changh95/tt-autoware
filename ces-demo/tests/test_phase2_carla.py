@@ -489,6 +489,10 @@ class TestClosedLoopController(unittest.TestCase):
         self.assertEqual((vp_f["width"], vp_f["height"]), (384, 192))
         self.assertEqual((ae_f["front"]["width"], ae_f["front"]["height"]), (384, 204))
         self.assertEqual((ae_f["front_left"]["width"], ae_f["front_left"]["height"]), (192, 124))
+        vp_c, ae_c = CLP.camera_specs_for_preset("crisp")
+        self.assertEqual((vp_c["width"], vp_c["height"]), (512, 256))
+        self.assertEqual((ae_c["front"]["width"], ae_c["front"]["height"]), (512, 272))
+        self.assertEqual((ae_c["front_left"]["width"], ae_c["front_left"]["height"]), (256, 168))
         vp_s, ae_s = CLP.camera_specs_for_preset("sharp")
         self.assertEqual((vp_s["width"], vp_s["height"]), (640, 320))
         self.assertEqual((ae_s["front"]["width"], ae_s["front"]["height"]), (640, 340))
@@ -684,6 +688,24 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
         self.assertIn("postprocess=1", r2.stdout)
         self.assertIn("unload_foliage=1", r2.stdout)
         self.assertIn("quality=Medium", r2.stdout)
+
+        r3 = subprocess.run(
+            ["bash", sh, "--booth", "--driver", "dual-ego", "--cam-preset", "crisp", "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        for token in (
+            "dual_carla=1",
+            "cam_preset=crisp",
+            "CHIP 2 CARLA#1:",
+            "CHIP 3 CARLA#2:",
+            "TT_VISIBLE_DEVICES=2",
+            "TT_VISIBLE_DEVICES=3",
+            "TTR_LP_CHIPS=1",
+            "p150_mesh_graph_descriptor.textproto",
+            "-carla-rpc-port=2010",
+        ):
+            self.assertIn(token, r3.stdout, f"missing {token!r} in dual-carla dry-run output")
 
         # Invalid option combinations must fail cleanly
         for bad_args in (

@@ -226,6 +226,31 @@ index c05f4ab..7de7d6a 100644
  r.Shadow.Virtual.MaxPhysicalPages=4096
  r.Shadow.Virtual.ResolutionLodBiasDirectional=1.0
  r.Shadow.Virtual.ResolutionLodBiasDirectionalMoving=1.0
+diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEngine.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEngine.cpp
+index ecafd9c..4fb1a26 100644
+--- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEngine.cpp
++++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEngine.cpp
+@@ -956,12 +956,19 @@ void FCarlaEngine::OnPreTick(UWorld *World, ELevelTick TickType, float DeltaSeco
+   // process RPC commands. Waiting here for a client's tick is not a hang:
+   // keep the game thread's heartbeat going so Unreal's hang detector only
+   // reports a game thread that is stuck somewhere else (#10233).
++  bool bGotTickCue = false;
+   do
+   {
+     Server.RunSome(1u);
+     FThreadHeartBeat::Get().HeartBeat();
++    bGotTickCue = Server.TickCueReceived();
++    if (bSynchronousMode && !bGotTickCue && !IsEngineExitRequested())
++    {
++      // RunSome returns immediately when idle; sleep 0.25 ms instead of busy-spinning a full CPU core.
++      FPlatformProcess::SleepNoStats(0.00025f);
++    }
+   }
+-  while (bSynchronousMode && !Server.TickCueReceived());
++  while (bSynchronousMode && !bGotTickCue && !IsEngineExitRequested());
+ 
+   // load_world() only schedules the travel, for the next engine frame: this
+   // frame still belongs to the world being left, and is never sent.
 diff --git a/Unreal/CarlaUnreal/Source/CarlaDeviceProfileSelector/Private/CarlaDeviceProfileSelectorModule.cpp b/Unreal/CarlaUnreal/Source/CarlaDeviceProfileSelector/Private/CarlaDeviceProfileSelectorModule.cpp
 index 7ab3b55..bc1c996 100644
 --- a/Unreal/CarlaUnreal/Source/CarlaDeviceProfileSelector/Private/CarlaDeviceProfileSelectorModule.cpp

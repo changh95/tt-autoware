@@ -267,6 +267,11 @@ build_docker_run_cmd() {
     --env "TT_MESH_SHAPE=1x1"
     --env "${M_ENV_PREFIX}_DISPATCH=${M_DISPATCH}"
     --env "${M_ENV_PREFIX}_NUM_CQS=${M_NUM_CQS}"
+    --env "OMP_WAIT_POLICY=PASSIVE"
+    --env "GOMP_SPINCOUNT=0"
+    --env "OMP_NUM_THREADS=2"
+    --env "MKL_NUM_THREADS=2"
+    --env "OPENBLAS_NUM_THREADS=2"
   )
   if [ -n "$M_VP_NETWORK" ]; then
     DOCKER_CMD+=(--env "VP_NETWORK=${M_VP_NETWORK}")

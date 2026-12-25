@@ -1,0 +1,64 @@
+diff --git a/Engine/Source/Runtime/Engine/Private/GameViewportClient.cpp b/Engine/Source/Runtime/Engine/Private/GameViewportClient.cpp
+index 30766008e..e6167349a 100644
+--- a/Engine/Source/Runtime/Engine/Private/GameViewportClient.cpp
++++ b/Engine/Source/Runtime/Engine/Private/GameViewportClient.cpp
+@@ -133,6 +133,12 @@ static TAutoConsoleVariable<bool> CVarTransparentViewportClear(
+ 	TEXT("does not cover the whole window."),
+ 	ECVF_Default);
+ 
++static TAutoConsoleVariable<int32> CVarDisableMainViewportRendering(
++	TEXT("r.DisableMainViewportRendering"),
++	0,
++	TEXT("Skip main spectator viewport world rendering while keeping SceneCapture2D sensors active (headless CARLA)."),
++	ECVF_Default);
++
+ static TAutoConsoleVariable<bool> CVarRemapDeviceIdForOffsetPlayerGamepadIds(
+ 	TEXT("input.bRemapDeviceIdForOffsetPlayerGamepadIds"),
+ 	true,
+@@ -2064,7 +2070,8 @@ void UGameViewportClient::Draw(FViewport* InViewport, FCanvas* SceneCanvas)
+ 	ViewFamily.bIsMainViewFamily = true;
+ 
+ 	// Draw the player views.
+-	if (!bDisableWorldRendering && PlayerViewMap.Num() > 0 && FSlateApplication::Get().GetPlatformApplication()->IsAllowedToRender())
++	const bool bSkipWorldRender = bDisableWorldRendering || (CVarDisableMainViewportRendering.GetValueOnGameThread() != 0);
++	if (!bSkipWorldRender && PlayerViewMap.Num() > 0 && FSlateApplication::Get().GetPlatformApplication()->IsAllowedToRender())
+ 	{
+ 		// Scene view extension SetupView calls already done in LocalPlayer->CalcSceneView above.
+ 
+diff --git a/Engine/Source/Runtime/RenderCore/Private/RenderUtils.cpp b/Engine/Source/Runtime/RenderCore/Private/RenderUtils.cpp
+index 8dc0948ed..e81863f5e 100644
+--- a/Engine/Source/Runtime/RenderCore/Private/RenderUtils.cpp
++++ b/Engine/Source/Runtime/RenderCore/Private/RenderUtils.cpp
+@@ -696,6 +696,17 @@ RENDERCORE_API bool ShouldForceFullDepthPass(const FStaticShaderPlatform Platfor
+ 
+ 		const bool bEarlyZMaterialMasking = MaskedInEarlyPass(Platform);
+ 
++		// Allow r.EarlyZPass=0 to disable forced Forward-Shading Z-Prepass on TBDR / Early-Z VisBuf
++		// renderers (e.g. tt-raster on Tenstorrent Blackhole) when Nanite is disabled.
++		if (!bNaniteEnabled)
++		{
++			static const auto EarlyZPassCVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.EarlyZPass"));
++			if (EarlyZPassCVar && EarlyZPassCVar->GetValueOnAnyThread() == 0)
++			{
++				return false;
++			}
++		}
++
+ 		// Note: ShouldForceFullDepthPass affects which static draw lists meshes go into, so nothing it depends on can change at runtime, unless you do a FGlobalComponentRecreateRenderStateContext to propagate the cvar change
+ 		return bNaniteEnabled || bAOCompute || bDBufferAllowed || bVirtualTextureEnabled || bStencilLODDither || bEarlyZMaterialMasking || IsForwardShadingEnabled(Platform) || IsUsingSelectiveBasePassOutputs(Platform);
+ 	}
+diff --git a/Engine/Source/Runtime/VulkanRHI/Private/VulkanSubmission.cpp b/Engine/Source/Runtime/VulkanRHI/Private/VulkanSubmission.cpp
+index 00c8fc7af..5ad3da8bd 100644
+--- a/Engine/Source/Runtime/VulkanRHI/Private/VulkanSubmission.cpp
++++ b/Engine/Source/Runtime/VulkanRHI/Private/VulkanSubmission.cpp
+@@ -527,8 +527,8 @@ void FVulkanDynamicRHI::ProcessInterruptQueueUntil(FGraphEvent* GraphEvent)
+ 			}
+ 			else
+ 			{
+-				// Failed to get the lock. Another thread is processing the interrupt queue. Try again...
+-				FPlatformProcess::SleepNoStats(0);
++				// Failed to get the lock. Another thread is processing the interrupt queue. Yield briefly without busy-spinning 100% CPU.
++				FPlatformProcess::SleepNoStats(0.0002f);
+ 			}
+ 		}
+ 	}

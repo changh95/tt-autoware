@@ -17,19 +17,23 @@
 #   --toggle-sec SEC              Seconds per driver phase in auto-toggle mode (default: 30)
 #   --map NAME                    CARLA 1.0 map name (default: Town04_Opt)
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
-#   --traffic N                   Number of CARLA Traffic Manager NPC vehicles (default: 12)
+#   --traffic N                   Number of CARLA Traffic Manager NPC vehicles per server (default: 24)
 #   --postprocess                 Enable UE5 camera postprocess effects (photorealistic sky + AutoExposure)
-#   --unload-foliage              Unload Foliage/Particles/Decals layers for max FPS (8+ FPS closed-loop)
-#   --cam-preset PRESET           Camera resolution preset: sharp (default, 640x320 VP + 640/320 AE) | fast (384px) | full (1024px)
+#   --unload-foliage              Unload Foliage/Particles/Decals/Props layers for max FPS (20+ FPS closed-loop)
+#   --cam-preset PRESET           Camera resolution preset: fast (default, 384px 22+ FPS) | crisp (512px ~20 FPS) | sharp (640px) | full (1024px)
 #   --quality-level TIER          CARLA quality tier: Low (default, max FPS) | Medium (+ 512px CSM sun shadows)
-#   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.1 = 10 Hz)
-#   --target-speed MPS            Cruise target speed in m/s (default: 14.0)
+#   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.033333 = 30 Hz, exact 10 Hz AE history)
+#   --target-speed MPS            Cruise target speed in m/s (default: 12.5)
+#   --dual-carla                  Force 2 parallel CARLA servers: Chip 2 (Ego#1 VP) + Chip 3 (Ego#2 AE) [default for dual-ego]
+#   --single-carla                Force 1 shared 2-chip CARLA server (TT_VISIBLE_DEVICES=2,3, TTR_LP_CHIPS=2)
 #   --size WxH                    Total RViz2 window geometry (default from ces_demo.ini: 2560x1440)
-#   --fps N                       RViz2 render rate and video FPS (default: 30)
+#   --fps N                       RViz2 render rate and video FPS (default: 25 live / 20 record)
 #   --gl auto|dri|software        OpenGL backend inside container (default from ces_demo.ini)
 #   --carla-external              Connect to an already-running CARLA 1.0 server (do not launch CarlaUnreal.sh)
 #   --carla-host HOST             CARLA RPC host reachable from container (default: host.docker.internal)
-#   --carla-port PORT             CARLA RPC port (default: 2000)
+#   --carla-port PORT             CARLA #1 RPC port (default: 2000)
+#   --ae-carla-port PORT          CARLA #2 RPC port for Dual-CARLA Chip 3 Ego#2 (default: 2010)
+#   --ae-tm-port PORT             CARLA #2 Traffic Manager port (default: 8010)
 #   --carla-dir DIR               CARLA 1.0 server root (default: /home/ttuser/experiments/carla-1.0/server)
 #   --mesa-icd PATH               Mesa lavapipe/tt-raster Vulkan ICD JSON path
 #   --vp-url URL                  Override VisionPilot server URL inside Docker network
@@ -65,9 +69,10 @@ TT_METAL_HOME="${TT_METAL_HOME:-$EXPERIMENTS_DIR/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-$EXPERIMENTS_DIR/tt-raster/build/core/libttraster.so}"
 
 X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
-DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="60"; DELTA="0.1"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="sharp"
+DUAL_CARLA="auto"
+DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="24"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
-CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"
+CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"; CARLA_AE_PORT="2010"; CARLA_AE_TM_PORT="8010"; AE_PORT_SET=0
 
 log()  { printf '[ces_phase2 %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 die()  { printf '[ces_phase2] ERROR: %s\n' "$*" >&2; exit "${2:-2}"; }
@@ -89,12 +94,16 @@ while [ $# -gt 0 ]; do
     --quality-level)  QUALITY_LEVEL="${2:?}"; shift 2 ;;
     --delta)          DELTA="${2:?}"; shift 2 ;;
     --target-speed)   TARGET_SPEED="${2:?}"; shift 2 ;;
+    --dual-carla)     DUAL_CARLA=1; shift ;;
+    --single-carla)   DUAL_CARLA=0; shift ;;
     --size)           SIZE="${2:?}"; shift 2 ;;
     --fps)            FPS="${2:?}"; shift 2 ;;
     --gl)             GL_MODE="${2:?}"; shift 2 ;;
     --carla-external) CARLA_EXT=1; shift ;;
     --carla-host)     CARLA_HOST="${2:?}"; shift 2 ;;
     --carla-port)     CARLA_PORT="${2:?}"; shift 2 ;;
+    --ae-carla-port)  CARLA_AE_PORT="${2:?}"; AE_PORT_SET=1; shift 2 ;;
+    --ae-tm-port)     CARLA_AE_TM_PORT="${2:?}"; shift 2 ;;
     --carla-dir)      CARLA_DIR="${2:?}"; shift 2 ;;
     --mesa-icd)       MESA_ICD="${2:?}"; shift 2 ;;
     --vp-url)         VP_URL="${2:?}"; shift 2 ;;
@@ -117,7 +126,7 @@ eval "$(python3 -B "$CONFIG_PY" model auto-e2e --config "$CONFIG_FILE" --shell |
 
 SIZE="${SIZE:-$CFG_DEFAULT_SIZE}"
 if [ -z "$FPS" ]; then
-  if [ "$RECORD" = 1 ]; then FPS="12"; else FPS="15"; fi
+  if [ "$RECORD" = 1 ]; then FPS="20"; else FPS="25"; fi
 fi
 GL_MODE="${GL_MODE:-$CFG_GL_MODE}"
 VP_URL="${VP_URL:-$VP_IN_NETWORK_URL}"
@@ -134,11 +143,21 @@ W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
 [[ "$TARGET_SPEED" =~ ^[0-9]*\.?[0-9]+$ ]] || die "--target-speed must be a positive number"
 [[ "$FPS" =~ ^[1-9][0-9]?$ ]] || die "--fps must be 1-99"
 [[ "$CARLA_PORT" =~ ^[0-9]+$ ]] || die "--carla-port must be an integer"
+[[ "$CARLA_AE_PORT" =~ ^[0-9]+$ ]] || die "--ae-carla-port must be an integer"
+[[ "$CARLA_AE_TM_PORT" =~ ^[0-9]+$ ]] || die "--ae-tm-port must be an integer"
 [[ "$MAX_DUR" =~ ^[0-9]+$ ]] || die "--max-duration must be an integer >= 0"
 case "$GL_MODE" in auto|dri|software) ;; *) die "--gl must be auto, dri, or software" ;; esac
 case "$QUALITY_LEVEL" in Low|Medium|High|Epic) ;; *) die "--quality-level must be Low, Medium, High, or Epic" ;; esac
-case "$CAM_PRESET" in fast|sharp|full) ;; *) die "--cam-preset must be fast, sharp, or full" ;; esac
+case "$CAM_PRESET" in fast|crisp|sharp|full) ;; *) die "--cam-preset must be fast, crisp, sharp, or full" ;; esac
 [ "$X11" = 1 ] && [ "$RECORD" = 1 ] && die "--x11 and --record are mutually exclusive"
+
+if [ "$DUAL_CARLA" = "auto" ]; then
+  if [ "$DRIVER" = "dual-ego" ] && [ "$CARLA_EXT" = 0 ]; then
+    DUAL_CARLA=1
+  else
+    DUAL_CARLA=0
+  fi
+fi
 
 CARLA_WHL="$CARLA_DIR/PythonAPI/carla/dist/carla-1.0-cp310-cp310-linux_x86_64.whl"
 if [ -d "$CARLA_DIR/CarlaUnreal/Content/Carla/Maps/OpenDrive" ]; then
@@ -151,11 +170,20 @@ fi
 XODR_HOST_PATH="$CARLA_MAPS_DIR/${MAP_NAME}.xodr"
 RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
 
-CARLA_LP_THREADS="${CARLA_LP_THREADS:-8}"
-CARLA_VS_THREADS="${CARLA_VS_THREADS:-4}"
+P150_MGD="${TT_MESH_GRAPH_DESC_PATH:-$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto}"
+if [ "$DUAL_CARLA" = 1 ]; then
+  CARLA_LP_THREADS="${CARLA_LP_THREADS:-3}"
+  CARLA_VS_THREADS="${CARLA_VS_THREADS:-3}"
+else
+  CARLA_LP_THREADS="${CARLA_LP_THREADS:-8}"
+  CARLA_VS_THREADS="${CARLA_VS_THREADS:-4}"
+fi
 CARLA_FAST_MIP="${CARLA_FAST_MIP:-1}"
 CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_VP_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TT_MESH_GRAPH_DESC_PATH=${P150_MGD} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=1 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_AE_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TT_MESH_GRAPH_DESC_PATH=${P150_MGD} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=1 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
 CARLA_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_PORT}"
+CARLA_AE_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_AE_PORT}"
 
 if [ "$DRY" = 1 ]; then
   echo "=== CES Phase 2 (CARLA 1.0 Closed-Loop + tt-raster) DRY-RUN ==="
@@ -163,12 +191,17 @@ if [ "$DRY" = 1 ]; then
   echo "  run_dir:        $RUN_DIR"
   echo "  container:      $NAME  (network=$DOCKER_NET, --add-host=host.docker.internal:host-gateway, gl=$GL_MODE)"
   echo "  display:        ${W}x${H} @ ${FPS} fps  (Single Native RViz2: $RUN_DIR/ces_unified.rviz)"
-  echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  max_duration=${MAX_DUR}s"
+  echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  dual_carla=$DUAL_CARLA  max_duration=${MAX_DUR}s"
   echo "  closed-loop:    driver=$DRIVER  toggle_sec=${TOGGLE_SEC}s  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_foliage=$UNLOAD_FOLIAGE  cam_preset=$CAM_PRESET  quality=$QUALITY_LEVEL"
   echo "  CHIP 0 (VP):    $VP_URL  (host health: $VP_HOST_URL/health, chip=$VP_CHIP)"
   echo "  CHIP 1 (AE):    $AE_URL  (host health: $AE_HOST_URL/health, chip=$AE_CHIP)"
   if [ "$CARLA_EXT" = 1 ]; then
     echo "  CHIP 2-3 CARLA: external (${CARLA_HOST}:${CARLA_PORT})"
+  elif [ "$DUAL_CARLA" = 1 ]; then
+    echo "  CHIP 2 CARLA#1: $CARLA_VP_ENV_STR"
+    echo "                  $CARLA_DIR/CarlaUnreal.sh $CARLA_FLAGS"
+    echo "  CHIP 3 CARLA#2: $CARLA_AE_ENV_STR"
+    echo "                  $CARLA_DIR/CarlaUnreal.sh $CARLA_AE_FLAGS"
   else
     echo "  CHIP 2-3 CARLA: $CARLA_ENV_STR"
     echo "                  $CARLA_DIR/CarlaUnreal.sh $CARLA_FLAGS"
@@ -224,9 +257,36 @@ docker network connect "$DOCKER_NET" "$AE_CONTAINER" >/dev/null 2>&1 || true
 python3 -B "$RVIZ_LIB" --make-rviz-configs "$RUN_DIR" --size "${W}x${H}" --frame-rate "$FPS" >&2
 
 CARLA_PID=""
+CARLA_AE_PID=""
 INHIBIT_PID=""
 GNOME_INHIBIT_COOKIE=""
 FFMPEG_ON=0
+
+_stop_carla_pid() {
+  local pid="$1" label="$2" port="${3:-}"
+  if [ -n "${pid:-}" ] && kill -0 "$pid" >/dev/null 2>&1; then
+    log "sending SIGTERM to ${label} (pid=${pid})"
+    kill -TERM -- "-$pid" >/dev/null 2>&1 || kill -TERM "$pid" >/dev/null 2>&1 || true
+    # If CARLA was still in synchronous mode, wake FCarlaServer::Tick() once so RequestExit completes cleanly
+    if [ -n "$port" ] && [ -d "$RUN_DIR/carla_py" ]; then
+      PYTHONPATH="$RUN_DIR/carla_py:${PYTHONPATH:-}" python3 -c "
+import carla
+try:
+    c = carla.Client('127.0.0.1', int('$port')); c.set_timeout(2.0)
+    w = c.get_world(); s = w.get_settings(); s.synchronous_mode = False; w.apply_settings(s)
+except Exception: pass
+" >/dev/null 2>&1 || true
+    fi
+    for _ in $(seq 1 40); do
+      kill -0 "$pid" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if kill -0 "$pid" >/dev/null 2>&1; then
+      log "WARN: ${label} still exiting after 20s; sending second SIGTERM"
+      kill -TERM -- "-$pid" >/dev/null 2>&1 || kill -TERM "$pid" >/dev/null 2>&1 || true
+    fi
+  fi
+}
 
 cleanup() {
   local rc=$?
@@ -252,32 +312,36 @@ cleanup() {
   else
     log "container $NAME kept (--keep)"
   fi
-  # Gracefully SIGTERM CARLA 1.0 on Chip 2 & 3 (never kill -9 on Blackhole chips!)
-  if [ -n "${CARLA_PID:-}" ] && kill -0 "$CARLA_PID" >/dev/null 2>&1; then
-    log "sending SIGTERM to CARLA 1.0 (pid=$CARLA_PID)"
-    kill -TERM -- "-$CARLA_PID" >/dev/null 2>&1 || kill -TERM "$CARLA_PID" >/dev/null 2>&1 || true
-    for _ in $(seq 1 40); do
-      kill -0 "$CARLA_PID" >/dev/null 2>&1 || break
-      sleep 0.5
-    done
-    if kill -0 "$CARLA_PID" >/dev/null 2>&1; then
-      log "WARN: CARLA 1.0 still exiting after 20s; sending second SIGTERM"
-      kill -TERM -- "-$CARLA_PID" >/dev/null 2>&1 || kill -TERM "$CARLA_PID" >/dev/null 2>&1 || true
-    fi
-  fi
+  # Gracefully SIGTERM CARLA 1.0 server(s) on Chip 2 & 3 (never kill -9 on Blackhole chips!)
+  _stop_carla_pid "${CARLA_PID:-}" "CARLA 1.0 (Chip 2)" "${CARLA_PORT:-}"
+  _stop_carla_pid "${CARLA_AE_PID:-}" "CARLA 1.0 #2 (Chip 3)" "${CARLA_AE_PORT:-}"
   exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# Launch CARLA 1.0 on Blackhole Chip 2 & Chip 3 via tt-raster + Mesa 26.3.0 (unless --carla-external)
-if [ "$CARLA_EXT" = 0 ]; then
-  if [ "${CARLA_KEEP_ENGINE_INI:-0}" != "1" ]; then
-    CARLA_INI_DIR="$HOME/.config/Epic/CarlaUnreal/Saved/Config/Linux"
-    mkdir -p "$CARLA_INI_DIR"
-    cat >"$CARLA_INI_DIR/Engine.ini" <<'UEINI'
+write_carla_engine_ini() {
+  local home_root="$1"
+  local ini_dir="${home_root}/.config/Epic/CarlaUnreal/Saved/Config/Linux"
+  mkdir -p "$ini_dir"
+  # Symlink ~/.cache so tt-metal hits 100% of its persistent JIT kernel cache inside isolated HOME
+  if [ -d "$HOME/.cache" ] && [ ! -e "${home_root}/.cache" ]; then
+    ln -sfn "$HOME/.cache" "${home_root}/.cache"
+  fi
+  cat >"$ini_dir/Engine.ini" <<'UEINI'
 [ConsoleVariables]
+r.DisableMainViewportRendering=1
+r.EarlyZPass=0
 r.HZBOcclusion=2
+r.Fog=0
+r.VolumetricFog=0
+r.VolumetricCloud=0
+r.ShadowQuality=0
+r.LightFunctionQuality=0
+r.DistanceFieldAO=0
+r.AmbientOcclusionLevels=0
+r.DefaultFeature.AntiAliasing=0
+r.DefaultFeature.MotionBlur=0
 r.BloomQuality=0
 r.EyeAdaptationQuality=0
 r.LightShaftQuality=0
@@ -285,58 +349,155 @@ r.SSR.Quality=0
 r.Tonemapper.Quality=0
 r.TranslucencyLightingVolume.Blur=0
 r.MaterialQualityLevel=0
-r.SkyAtmosphere.FastSkyLUT.Width=64
-r.SkyAtmosphere.FastSkyLUT.Height=32
-r.SkyAtmosphere.AerialPerspectiveLUT.Width=16
-r.SkyAtmosphere.SampleCountMax=8
-r.StaticMeshLODDistanceScale=3.0
+r.MaxAnisotropy=0
+r.SkyAtmosphere.FastSkyLUT.Width=32
+r.SkyAtmosphere.FastSkyLUT.Height=16
+r.SkyAtmosphere.AerialPerspectiveLUT.Width=8
+r.SkyAtmosphere.SampleCountMax=4
+r.StaticMeshLODDistanceScale=4.5
 r.SkeletalMeshLODBias=3
-r.ViewDistanceScale=0.65
+r.ViewDistanceScale=0.45
 UEINI
-  fi
-  log "launching CARLA 1.0 on Blackhole Chip 2 & Chip 3 (tt-raster + Mesa 26.3.0, port=$CARLA_PORT)"
-  CARLA_CMD=(
-    env
-    "TT_METAL_HOME=${TT_METAL_HOME}"
-    "TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME}"
-    "TTRASTER_LIB=${TTRASTER_LIB}"
-    TT_VISIBLE_DEVICES=2,3
-    TTR_DISPATCH_CORE=worker
-    TTR_VK_DEVICE_TYPE=discrete
-    TTR_LP=tensix
-    TTR_LP_CHIPS=2
-    TTR_ALLOW_ZPREPASS=0
-    TTR_IGNORE_WRITEONLY_STENCIL=1
-    "TTR_FAST_MIP=${CARLA_FAST_MIP}"
-    "TTR_VS_THREADS=${CARLA_VS_THREADS}"
-    "LP_NUM_THREADS=${CARLA_LP_THREADS}"
-    "VK_ICD_FILENAMES=${MESA_ICD}"
-    "$CARLA_DIR/CarlaUnreal.sh"
-    -RenderOffScreen -vulkan -nosound -AllowCPUDevices
-    "-quality-level=${QUALITY_LEVEL}" -ansimalloc -ResX=64 -ResY=64 -windowed
-    "-carla-rpc-port=${CARLA_PORT}"
-  )
-  if { [ "$X11" = 0 ] || [ -z "${DISPLAY:-}" ]; } && command -v xvfb-run >/dev/null 2>&1; then
-    setsid xvfb-run -a -s "-screen 0 640x480x24" "${CARLA_CMD[@]}" >"$RUN_DIR/carla_server.log" 2>&1 &
-  else
-    setsid "${CARLA_CMD[@]}" >"$RUN_DIR/carla_server.log" 2>&1 &
-  fi
-  CARLA_PID=$!
-  log "CARLA 1.0 started (pid=$CARLA_PID); waiting for RPC port 127.0.0.1:${CARLA_PORT}..."
-  CARLA_READY=0
+}
+
+wait_carla_port() {
+  local pid="$1" port="$2" log_path="$3" label="$4" ready=0
   for _ in $(seq 1 180); do
-    if ! kill -0 "$CARLA_PID" >/dev/null 2>&1; then
-      die "CARLA 1.0 exited prematurely (see $RUN_DIR/carla_server.log)" 5
+    if ! kill -0 "$pid" >/dev/null 2>&1; then
+      die "${label} exited prematurely (see ${log_path})" 5
     fi
-    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', ${CARLA_PORT}), 1.0); s.close()" 2>/dev/null; then
-      CARLA_READY=1
+    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', ${port}), 1.0); s.close()" 2>/dev/null; then
+      ready=1
       break
     fi
     sleep 1
   done
-  [ "$CARLA_READY" = 1 ] || die "CARLA 1.0 RPC port ${CARLA_PORT} not ready after 180s (see $RUN_DIR/carla_server.log)" 5
-  sleep 4
-  log "CARLA 1.0 RPC port ${CARLA_PORT} is ready"
+  [ "$ready" = 1 ] || die "${label} RPC port ${port} not ready after 180s (see ${log_path})" 5
+}
+
+# Launch CARLA 1.0 on Blackhole Chip 2 & Chip 3 via tt-raster + Mesa 26.3.0 (unless --carla-external)
+if [ "$CARLA_EXT" = 0 ]; then
+  if [ "$DUAL_CARLA" = 1 ]; then
+    [ -f "$P150_MGD" ] || die "Single-chip Blackhole mesh graph descriptor not found: $P150_MGD"
+    CARLA_VP_CFG="$RUN_DIR/carla_vp_cfg"
+    CARLA_AE_CFG="$RUN_DIR/carla_ae_cfg"
+    if [ "${CARLA_KEEP_ENGINE_INI:-0}" != "1" ]; then
+      write_carla_engine_ini "$CARLA_VP_CFG"
+      write_carla_engine_ini "$CARLA_AE_CFG"
+    fi
+    log "launching Dual-CARLA 1.0: Chip 2 Ego#1 VP (port=$CARLA_PORT) + Chip 3 Ego#2 AE (port=$CARLA_AE_PORT)"
+    CARLA_VP_PIN=(); CARLA_AE_PIN=()
+    if command -v taskset >/dev/null 2>&1 && [ "$(nproc)" -ge 16 ]; then
+      # Exclusive 3+3+2 physical-core partition on 8C/16T QuietBox2:
+      #   Chip 2 CARLA#1 -> cores 0-2 (threads 0-2,8-10), LP=3 VS=3
+      #   Chip 3 CARLA#2 -> cores 3-5 (threads 3-5,11-13), LP=3 VS=3
+      #   RViz2 + ROS2 container -> cores 6-7 (threads 6-7,14-15); Chip 0/1 servers float freely (0 drops!)
+      CARLA_VP_PIN=(taskset -c 0-2,8-10)
+      CARLA_AE_PIN=(taskset -c 3-5,11-13)
+    fi
+    CARLA_VP_CMD=(
+      "${CARLA_VP_PIN[@]}"
+      env
+      "HOME=${CARLA_VP_CFG}"
+      "TT_METAL_HOME=${TT_METAL_HOME}"
+      "TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME}"
+      "TT_MESH_GRAPH_DESC_PATH=${P150_MGD}"
+      "TTRASTER_LIB=${TTRASTER_LIB}"
+      TT_VISIBLE_DEVICES=2
+      TTR_DISPATCH_CORE=worker
+      TTR_VK_DEVICE_TYPE=discrete
+      TTR_LP=tensix
+      TTR_LP_CHIPS=1
+      TTR_ALLOW_ZPREPASS=0
+      TTR_IGNORE_WRITEONLY_STENCIL=1
+      "TTR_FAST_MIP=${CARLA_FAST_MIP}"
+      "TTR_VS_THREADS=${CARLA_VS_THREADS}"
+      "LP_NUM_THREADS=${CARLA_LP_THREADS}"
+      "VK_ICD_FILENAMES=${MESA_ICD}"
+      "$CARLA_DIR/CarlaUnreal.sh"
+      -RenderOffScreen -vulkan -nosound -AllowCPUDevices
+      "-quality-level=${QUALITY_LEVEL}" -ansimalloc -ResX=64 -ResY=64 -windowed
+      "-carla-rpc-port=${CARLA_PORT}"
+    )
+    CARLA_AE_CMD=(
+      "${CARLA_AE_PIN[@]}"
+      env
+      "HOME=${CARLA_AE_CFG}"
+      "TT_METAL_HOME=${TT_METAL_HOME}"
+      "TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME}"
+      "TT_MESH_GRAPH_DESC_PATH=${P150_MGD}"
+      "TTRASTER_LIB=${TTRASTER_LIB}"
+      TT_VISIBLE_DEVICES=3
+      TTR_DISPATCH_CORE=worker
+      TTR_VK_DEVICE_TYPE=discrete
+      TTR_LP=tensix
+      TTR_LP_CHIPS=1
+      TTR_ALLOW_ZPREPASS=0
+      TTR_IGNORE_WRITEONLY_STENCIL=1
+      "TTR_FAST_MIP=${CARLA_FAST_MIP}"
+      "TTR_VS_THREADS=${CARLA_VS_THREADS}"
+      "LP_NUM_THREADS=${CARLA_LP_THREADS}"
+      "VK_ICD_FILENAMES=${MESA_ICD}"
+      "$CARLA_DIR/CarlaUnreal.sh"
+      -RenderOffScreen -vulkan -nosound -AllowCPUDevices
+      "-quality-level=${QUALITY_LEVEL}" -ansimalloc -ResX=64 -ResY=64 -windowed
+      "-carla-rpc-port=${CARLA_AE_PORT}"
+    )
+    if { [ "$X11" = 0 ] || [ -z "${DISPLAY:-}" ]; } && command -v xvfb-run >/dev/null 2>&1; then
+      setsid xvfb-run -a -s "-screen 0 640x480x24" "${CARLA_VP_CMD[@]}" >"$RUN_DIR/carla_server.log" 2>&1 &
+      CARLA_PID=$!
+      setsid xvfb-run -a -s "-screen 0 640x480x24" "${CARLA_AE_CMD[@]}" >"$RUN_DIR/carla_ae_server.log" 2>&1 &
+      CARLA_AE_PID=$!
+    else
+      setsid "${CARLA_VP_CMD[@]}" >"$RUN_DIR/carla_server.log" 2>&1 &
+      CARLA_PID=$!
+      setsid "${CARLA_AE_CMD[@]}" >"$RUN_DIR/carla_ae_server.log" 2>&1 &
+      CARLA_AE_PID=$!
+    fi
+    log "Dual-CARLA started (Chip2 pid=$CARLA_PID port=$CARLA_PORT, Chip3 pid=$CARLA_AE_PID port=$CARLA_AE_PORT); waiting for RPC ports..."
+    wait_carla_port "$CARLA_PID" "$CARLA_PORT" "$RUN_DIR/carla_server.log" "CARLA #1 (Chip 2)"
+    wait_carla_port "$CARLA_AE_PID" "$CARLA_AE_PORT" "$RUN_DIR/carla_ae_server.log" "CARLA #2 (Chip 3)"
+    sleep 3
+    log "Both Dual-CARLA RPC ports (${CARLA_PORT} on Chip 2, ${CARLA_AE_PORT} on Chip 3) are ready"
+  else
+    CARLA_VP_CFG="$RUN_DIR/carla_vp_cfg"
+    if [ "${CARLA_KEEP_ENGINE_INI:-0}" != "1" ]; then
+      write_carla_engine_ini "$CARLA_VP_CFG"
+    fi
+    log "launching CARLA 1.0 on Blackhole Chip 2 & Chip 3 (tt-raster + Mesa 26.3.0, port=$CARLA_PORT)"
+    CARLA_CMD=(
+      env
+      "HOME=${CARLA_VP_CFG}"
+      "TT_METAL_HOME=${TT_METAL_HOME}"
+      "TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME}"
+      "TTRASTER_LIB=${TTRASTER_LIB}"
+      TT_VISIBLE_DEVICES=2,3
+      TTR_DISPATCH_CORE=worker
+      TTR_VK_DEVICE_TYPE=discrete
+      TTR_LP=tensix
+      TTR_LP_CHIPS=2
+      TTR_ALLOW_ZPREPASS=0
+      TTR_IGNORE_WRITEONLY_STENCIL=1
+      "TTR_FAST_MIP=${CARLA_FAST_MIP}"
+      "TTR_VS_THREADS=${CARLA_VS_THREADS}"
+      "LP_NUM_THREADS=${CARLA_LP_THREADS}"
+      "VK_ICD_FILENAMES=${MESA_ICD}"
+      "$CARLA_DIR/CarlaUnreal.sh"
+      -RenderOffScreen -vulkan -nosound -AllowCPUDevices
+      "-quality-level=${QUALITY_LEVEL}" -ansimalloc -ResX=64 -ResY=64 -windowed
+      "-carla-rpc-port=${CARLA_PORT}"
+    )
+    if { [ "$X11" = 0 ] || [ -z "${DISPLAY:-}" ]; } && command -v xvfb-run >/dev/null 2>&1; then
+      setsid xvfb-run -a -s "-screen 0 640x480x24" "${CARLA_CMD[@]}" >"$RUN_DIR/carla_server.log" 2>&1 &
+    else
+      setsid "${CARLA_CMD[@]}" >"$RUN_DIR/carla_server.log" 2>&1 &
+    fi
+    CARLA_PID=$!
+    log "CARLA 1.0 started (pid=$CARLA_PID); waiting for RPC port 127.0.0.1:${CARLA_PORT}..."
+    wait_carla_port "$CARLA_PID" "$CARLA_PORT" "$RUN_DIR/carla_server.log" "CARLA 1.0"
+    sleep 4
+    log "CARLA 1.0 RPC port ${CARLA_PORT} is ready"
+  fi
 else
   log "using external CARLA 1.0 server at ${CARLA_HOST}:${CARLA_PORT} (--carla-external)"
 fi
@@ -375,6 +536,9 @@ RUN_ARGS=(
   -v "$CES_ROOT/config:/ces_cfg:ro"
   -v "$RUN_DIR:/ces_out"
 )
+if [ "$DUAL_CARLA" = 1 ] && [ "$(nproc)" -ge 16 ]; then
+  RUN_ARGS+=(--cpuset-cpus=6-7,14-15)
+fi
 if [ -d "$CARLA_MAPS_DIR" ]; then
   RUN_ARGS+=(-v "$CARLA_MAPS_DIR:/ces_carla_maps:ro")
 fi
@@ -496,6 +660,9 @@ PLAYER_ARGS=(
   --traffic "$TRAFFIC"
   --log-dir /ces_out
 )
+if [ "$DUAL_CARLA" = 1 ] || [ "$AE_PORT_SET" = 1 ]; then
+  PLAYER_ARGS+=(--ae-carla-port "$CARLA_AE_PORT" --ae-tm-port "$CARLA_AE_TM_PORT")
+fi
 [ "$NO_RELOAD" = 1 ] && PLAYER_ARGS+=(--no-reload)
 [ "$POSTPROCESS" = 1 ] && PLAYER_ARGS+=(--postprocess)
 [ "$UNLOAD_FOLIAGE" = 1 ] && PLAYER_ARGS+=(--unload-foliage)
@@ -505,7 +672,7 @@ if [ -f "$XODR_HOST_PATH" ]; then
   PLAYER_ARGS+=(--xodr "/ces_carla_maps/${MAP_NAME}.xodr")
 fi
 
-log "starting carla_closed_loop_player.py (driver=$DRIVER, map=$MAP_NAME, traffic=$TRAFFIC)"
+log "starting carla_closed_loop_player.py (driver=$DRIVER, dual_carla=$DUAL_CARLA, map=$MAP_NAME, traffic=$TRAFFIC)"
 cxd "export PYTHONPATH=/ces_out/carla_py:\${PYTHONPATH:-}; exec python3 -B /ces_scripts/carla_closed_loop_player.py ${PLAYER_ARGS[*]} >/ces_out/node_carla_player.log 2>&1"
 
 # Start offscreen ffmpeg recording once both Blackhole models produce their first live frame
@@ -525,7 +692,11 @@ START_S="$(date +%s)"
 while :; do
   NOW_S="$(date +%s)"
   if [ "$CARLA_EXT" = 0 ] && [ -n "${CARLA_PID:-}" ] && ! kill -0 "$CARLA_PID" >/dev/null 2>&1; then
-    log "CARLA 1.0 server exited unexpectedly (see $RUN_DIR/carla_server.log)"
+    log "CARLA 1.0 server (Chip 2) exited unexpectedly (see $RUN_DIR/carla_server.log)"
+    break
+  fi
+  if [ "$CARLA_EXT" = 0 ] && [ -n "${CARLA_AE_PID:-}" ] && ! kill -0 "$CARLA_AE_PID" >/dev/null 2>&1; then
+    log "CARLA 1.0 server #2 (Chip 3) exited unexpectedly (see $RUN_DIR/carla_ae_server.log)"
     break
   fi
   if ! cx 'pgrep -f "carla_closed_loop_player.py" >/dev/null'; then

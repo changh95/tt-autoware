@@ -160,3 +160,26 @@
 | Tier 2-5 (`16×16` Sub-Tile H/V Split + 계층형 SFPU 스킵 + `TTR_FAST_MIP=1`) | 유휴 220 Blackhole 코어 전체 활용(정확한 per-face bbox 가중 2-way H/V 분할), `dst_reg` 빈 half/face/pair 1-사이클 스킵, 마스크드 Trilinear MMIO (**BasePass `6.8 → 3.1–3.8 ms`, 2× 가속**, `ttr_tex_bench` 1080p 16-layer **171.6 FPS / 10.42 Gpix/s**) | 92.7 / 192.7 ms (**8.87 FPS**) | — |
 | **Tier 2-6 + Tier 1-3 (Parallel `draw_llvm` VS + 부스 스케줄링)** | `draw_pt_vsplit` `SEGMENT_SIZE=4096`/`MAP_SIZE=1024`, 영속 스핀-조건변수 워커 풀로 순수 VS 멀티스레드 병렬화 (`TTR_VS_THREADS=4..6`, `MAE=0.0001`), RViz2/Compare `nice -n 5` + `live_stream_node.py` 1600×900 직접 합성 | **91.5 / 189.3 ms (8.98 FPS, +17.8%)** | **193.5 / 299.2 ms (4.66 FPS, p50 5.27 FPS, +20.7%)** |
 
+### 5.4 Round 3 — 20+ FPS 100% 순수 4-Chip Blackhole 돌파 (`2a055dc`, 2026-12-25)
+
+단일 CARLA 프로세스 직렬화 및 호스트 CPU 스핀 병목 6건을 근본 해결하여 **외장 GPU 없이 100% 4-Chip Blackhole 실리콘 + 풀 `--postprocess` + `SkyAtmosphere` + `HZBOcclusion=2` + 48대 실시간 NPC + 2560×1440 RViz2** 환경에서 **20.04 FPS 평균 / 20.49 FPS 중앙값 (`5.2×` 누적 가속, VP/AE 드롭 0건)** 달성:
+
+1. **Chip 0 & Chip 1 OpenMP 유휴 스핀 제거 (`ces_serve.sh`)**: `OMP_WAIT_POLICY=PASSIVE`, `GOMP_SPINCOUNT=0`, `OMP_NUM_THREADS=2` 적용 → 유휴 CPU **`536% → 0.0%`** (Zen 5 물리 5.4코어 회수).
+2. **UE 5.8 + CARLA 1.0 소스 레벨 병목 제거 (`ue58-earlyz0-headless-ttraster.patch`, `carla-1.0-forward-shading-ttraster.patch`)**:
+   - `RenderUtils.cpp`: `r.EarlyZPass=0` 시 강제 Z-Prepass 해제 (249 draws/cam → **0 draws**, Blackhole In-L1 2-Pass VisBuf로 깊이 처리).
+   - `GameViewportClient.cpp`: `r.DisableMainViewportRendering=1` CVar 추가 (숨겨진 64×64 메인 뷰포트 완전 스킵, `SceneCapture2D` 유지).
+   - `VulkanSubmission.cpp` + `CarlaEngine.cpp`: `ProcessInterruptQueueUntil` 및 `FCarlaEngine::OnPreTick` 동기 대기 100% 코어 busy-spin 제거 (`SleepNoStats(0.00025f)` + `!IsEngineExitRequested()`) → CARLA 2서버 합산 **200% CPU 회수** 및 즉시 정상 `SIGTERM` 종료.
+3. **`tt-raster` Round 3 (`2a055dc`)**: **16-way `16×4` 스트립 서브타일 분할** (`uint16_t face_masks` + per-strip bbox pre-reject), 384 KiB(`kMaxTablePages=96`) 셰이더 JIT 테이블, 영속 80 MiB GDDR6 텍스처 풀 보존, C-API `catch(...)` 안전 경계, `LP_FRAME_SH_CACHE_SIZE=64`, 병렬 `draw_llvm` VS 임계값 `128→48` → Blackhole BasePass **`3.3–3.6 ms/frame`**, `ttr_tex_bench` 1080p 16-layer **`172.9 FPS (10.52 Gpix/s)`**.
+4. **Dual-CARLA 병렬 칩 아키텍처 + 1-Frame 비동기 파이프라이닝 + Even/Odd 카메라 인터리빙 (`run_ces_phase2.sh`, `carla_closed_loop_player.py`, `ces_replay_node.py`)**:
+   - **Chip 2**(`TT_VISIBLE_DEVICES=2`, `p150_mesh_graph_descriptor.textproto`, port `2000`, 코어 `0-2`, `LP=3, VS=3`): Ego #1 VisionPilot 전용 서버.
+   - **Chip 3**(`TT_VISIBLE_DEVICES=3`, port `2010`, 코어 `3-5`, `LP=3, VS=3`): Ego #2 AutoE2E 전용 서버 + **짝수 틱 `AE front` / 홀수 틱 `5× surround` 1:1 인터리빙** (2-카메라 스파이크 완전 제거) + 서버별 격리 `HOME`으로 UE 5.8 `Engine.ini` 100% 로드.
+   - **1-Frame Async Pipeline** (`world.tick(N+1)`을 `_wait_frame(N)`과 중첩) + **Zero-RPC 스냅샷 키네마틱스** + **백그라운드 SkyDome/JPEG/OpenDRIVE 퍼블리셔** + `ces_replay_node.py` `mtime_ns` 캐싱 + 누적 실시간 페이싱.
+
+| 단계 | 구성 (Town05_Opt, 4-Chip Blackhole 라이브 부스 `2560×1440`) | 평균 지연 (`wall_ms`) | 평균 FPS | 중앙값 (`p50`) FPS | Chip 0 VP / Chip 1 AE |
+| --- | --- | :---: | :---: | :---: | :---: |
+| Round 1 (`831c618`) | 단일 CARLA 2-Chip, `sharp` | 259.0 ms | 3.86 FPS | — | VP 0 drop / AE 0 drop |
+| Round 2 (`17da9fc`) | 단일 CARLA 2-Chip + Parallel VS + 16×16 Split | 223.6 ms | 4.47 FPS | 5.27 FPS | VP 0 drop / AE 0 drop |
+| Round 3 (`crisp`, `512×256`) | Dual-CARLA (Chip 2+3) + UE5/CARLA 스핀제거 + 인터리빙 + 1-Frame 파이프라인 | 50.73 ms | 19.71 FPS | **20.58 FPS** | VP 8.4 ms (0 drop) / AE 495 ms (0 drop) |
+| **Round 3 최종 (`fast`, `384×192`, 기본)** | **Dual-CARLA 3+3+2 전용코어 (`LP=3, VS=3`) + 풀 `--postprocess` + 48 NPC** | **49.91 ms** | **20.04 FPS** | **20.49 FPS** (min 36.0 ms / **27.8 FPS**) | **VP 8.5 ms (`0.068 m` err, 0 drop) / AE 492.5 ms (`0.080 m` err, 0 drop)** |
+
+

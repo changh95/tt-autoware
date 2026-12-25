@@ -1,5 +1,5 @@
 diff --git a/api/gl/llvmpipe_tensix/lp_tensix.c b/api/gl/llvmpipe_tensix/lp_tensix.c
-index 5757e42..5ef0de0 100644
+index 5757e42..cf45a96 100644
 --- a/api/gl/llvmpipe_tensix/lp_tensix.c
 +++ b/api/gl/llvmpipe_tensix/lp_tensix.c
 @@ -19,9 +19,19 @@
@@ -211,7 +211,7 @@ index 5757e42..5ef0de0 100644
 +   size_t rgba_bytes;
 +};
 +
-+#define LP_FRAME_SH_CACHE_SIZE 8
++#define LP_FRAME_SH_CACHE_SIZE 64
 +struct lp_frame_sh_entry {
 +   const struct lp_ttr_prog *prog;
 +   uint32_t shader_id;
@@ -3860,12 +3860,12 @@ index 0000000..8d68537
 + }
 diff --git a/api/gl/patches/0004-draw-llvm-parallel-vs.patch b/api/gl/patches/0004-draw-llvm-parallel-vs.patch
 new file mode 100644
-index 0000000..4c46e1e
+index 0000000..ed1ba9e
 --- /dev/null
 +++ b/api/gl/patches/0004-draw-llvm-parallel-vs.patch
 @@ -0,0 +1,265 @@
 +diff --git a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
-+index 5c901e9..76b1d80 100644
++index 5c901e9..af36389 100644
 +--- a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
 ++++ b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
 +@@ -39,6 +39,162 @@
@@ -4050,15 +4050,15 @@ index 0000000..4c46e1e
 +-                                                elts,
 +-                                                draw->pt.user.drawid,
 +-                                                draw->pt.user.viewid);
-++      /* Run vertex fetch shader (parallelized across CPU cores for pure VS batches >= 128 verts) */
+++      /* Run vertex fetch shader (parallelized across CPU cores for pure VS batches >= 48 verts) */
 ++      pthread_once(&g_ttr_vs_pool.init_once, ttr_vs_pool_init);
 ++      const unsigned vw = MAX2(lp_native_vector_width / 32u, 1u);
 ++      const bool can_par = g_ttr_vs_pool.n_threads > 1u &&
-++                           fetch_info->count >= 128u &&
+++                           fetch_info->count >= 48u &&
 ++                           !draw->vs.vertex_shader->info.writes_memory &&
 ++                           fpme->current_variant->key.nr_images == 0u;
 ++      if (can_par && pthread_mutex_trylock(&g_ttr_vs_pool.busy_mu) == 0) {
-++         unsigned active = MIN2(g_ttr_vs_pool.n_threads, (fetch_info->count + 63u) / 64u);
+++         unsigned active = MIN2(g_ttr_vs_pool.n_threads, (fetch_info->count + 23u) / 24u);
 ++         if (active < 2u) active = 2u;
 ++         g_ttr_vs_pool.job.fn = fpme->current_variant->jit_func;
 ++         g_ttr_vs_pool.job.ctx = &fpme->llvm->vs_jit_context;
@@ -5305,9 +5305,27 @@ index c88472d..86089be 100644
      }
  
 diff --git a/core/src/capi/ttraster_capi.cpp b/core/src/capi/ttraster_capi.cpp
-index 2215d4f..fc763d8 100644
+index 2215d4f..c49e22a 100644
 --- a/core/src/capi/ttraster_capi.cpp
 +++ b/core/src/capi/ttraster_capi.cpp
+@@ -326,14 +326,14 @@ uint32_t ttr_frame_shader(ttr_context* ctx, const ttr_shader_desc* desc) {
+         p.num_regs = desc->num_regs;
+         p.out_reg = desc->out_reg;
+         p.fragcoord_reg = desc->fragcoord_reg;
++        for (size_t k = 0; k < ctx->frame.shaders.size(); k++) {
++            if (same_program(ctx->frame.shaders[k], p)) return static_cast<uint32_t>(k + 1);
++        }
+         const std::string err = ttr::validate_shader(p);
+         if (!err.empty()) {
+             g_error = "invalid shader: " + err;
+             return 0;
+         }
+-        for (size_t k = 0; k < ctx->frame.shaders.size(); k++) {
+-            if (same_program(ctx->frame.shaders[k], p)) return static_cast<uint32_t>(k + 1);
+-        }
+         // The device's program table (raster_layout.h): a header word, a directory entry per program, code and constants.
+         const size_t words = ctx->table_words == 0 ? ttr::layout::kTabDirectory : ctx->table_words;
+         const size_t add = ttr::layout::kTabEntryWords + p.code.size() * TTR_INSTR_WORDS + p.consts.size();
 @@ -491,6 +491,10 @@ void copy_planes(
                          for (uint32_t x = 0; x < width; x++) {
                              out32[x] = pack_rgb10a2_from_f16(src[x], src_hi[x], opaque);
@@ -5328,7 +5346,17 @@ index 2215d4f..fc763d8 100644
          const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
          const auto t0 = std::chrono::steady_clock::now();
          ttr::DirectOutput dout;
-@@ -628,7 +632,7 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
+@@ -617,6 +621,9 @@ int ttr_frame_end_depth(
+     } catch (const std::exception& e) {
+         g_error = e.what();
+         return -1;
++    } catch (...) {
++        g_error = "unknown C++ exception";
++        return -1;
+     }
+ }
+ 
+@@ -628,7 +635,7 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
          }
          ctx->open = false;
          const ttr::Frame& f = ctx->frame;
@@ -5337,8 +5365,28 @@ index 2215d4f..fc763d8 100644
          const uint32_t pitch = stride_bytes != 0 ? stride_bytes : f.width * bpp;
          const auto t0 = std::chrono::steady_clock::now();
          ttr::DirectOutput dout;
+@@ -666,6 +673,9 @@ int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uin
+     } catch (const std::exception& e) {
+         g_error = e.what();
+         return -1;
++    } catch (...) {
++        g_error = "unknown C++ exception";
++        return -1;
+     }
+ }
+ 
+@@ -686,6 +696,9 @@ int ttr_frame_depth(ttr_context* ctx, float* depth, int flip_y) {
+     } catch (const std::exception& e) {
+         g_error = e.what();
+         return -1;
++    } catch (...) {
++        g_error = "unknown C++ exception";
++        return -1;
+     }
+ }
+ 
 diff --git a/core/src/tensix/kernels/ckernel_sfpu_shader.h b/core/src/tensix/kernels/ckernel_sfpu_shader.h
-index 7622fdf..0a8906f 100644
+index 7622fdf..f1239ab 100644
 --- a/core/src/tensix/kernels/ckernel_sfpu_shader.h
 +++ b/core/src/tensix/kernels/ckernel_sfpu_shader.h
 @@ -53,6 +53,7 @@ struct ShTri {
@@ -5349,6 +5397,17 @@ index 7622fdf..0a8906f 100644
      uint32_t tex_mbx;                               // L1 byte address of cb_tex_mbx (0 when RASTER_TEXTURES is off)
      ShJitFn jit_fn;                                 // native in-L1 binary JIT (x1), or nullptr
      ShJitFn jit_x2_fn;                              // native in-L1 binary JIT (x2 lockstep), or nullptr
+@@ -113,8 +114,8 @@ inline void load_shader_tri(ShTri& s, const volatile float* rec, const volatile
+         const uint32_t j1 = jw & 0xFFFFu;
+         const uint32_t j2 = jw >> 16;
+         const uintptr_t tbase = reinterpret_cast<uintptr_t>(table);
+-        s.jit_fn = j1 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j1) * 4u) : nullptr;
+-        s.jit_x2_fn = j2 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j2) * 4u) : nullptr;
++        s.jit_fn = j1 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j1) * 16u) : nullptr;
++        s.jit_x2_fn = j2 != 0u ? reinterpret_cast<ShJitFn>(tbase + static_cast<uintptr_t>(j2) * 16u) : nullptr;
+     } else {
+         s.code = nullptr;
+         s.consts = nullptr;
 @@ -450,6 +451,30 @@ __attribute__((always_inline)) inline void sh_dest_write_vec32(uint32_t idx, con
      }
  }
@@ -6242,7 +6301,7 @@ index 7622fdf..0a8906f 100644
          }
      }
 diff --git a/core/src/tensix/kernels/compute.cpp b/core/src/tensix/kernels/compute.cpp
-index a8f8008..9756c69 100644
+index a8f8008..b3fea84 100644
 --- a/core/src/tensix/kernels/compute.cpp
 +++ b/core/src/tensix/kernels/compute.cpp
 @@ -28,8 +28,8 @@
@@ -6315,7 +6374,7 @@ index a8f8008..9756c69 100644
          float tile_cx = 0.0f, tile_cy = 0.0f;   // the tile centre in window pixels
 -        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0;
 -        (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done;
-+        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0, face_mask = 0xFu;
++        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0, face_mask = 0xFFFFu;
 +        uint32_t chunk_pages = 0, chunk_recs = 0;
 +        (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done; (void)face_mask;
 +        (void)chunk_pages; (void)chunk_recs;
@@ -6327,7 +6386,7 @@ index a8f8008..9756c69 100644
                  vis_count = words[kHdrVisCount];
                  vis_pages = words[kHdrVisPages];
 +                face_mask = words[kHdrFaceMask];
-+                if (face_mask == 0u) face_mask = 0xFu;
++                if (face_mask == 0u) face_mask = 0xFFFFu;
                  vis_done = 0;
 +                chunk_pages = 0;
 +                chunk_recs = 0;
@@ -6345,7 +6404,7 @@ index a8f8008..9756c69 100644
                      const uint32_t* src_p = reinterpret_cast<const uint32_t*>(page);
                      for (uint32_t w = 0; w < kTileWords; w += 4) {
                          dst_p[w + 0] = src_p[w + 0];
-@@ -163,25 +197,31 @@ void kernel_main() {
+@@ -163,46 +197,57 @@ void kernel_main() {
                          const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
                          const uint32_t flags = words[slot * kRecordWords + kFlags];
                          if (flags == kPageEnd) break;
@@ -6383,16 +6442,34 @@ index a8f8008..9756c69 100644
 +                        volatile uint32_t* vd =
 +                            reinterpret_cast<volatile uint32_t*>(0xFFBD8000u) + ckernel::sfpu::kSlotId * kTileWords;
                          for (uint32_t f = 0; f < 4u; f++) {
-+                            if ((face_mask & (1u << f)) == 0u) continue;
++                            const uint32_t fm = (face_mask >> (f * 4u)) & 0xFu;
++                            if (fm == 0u) continue;
                              const uint32_t f_base = f << 8;
                              const uint32_t v_face = f << 3;
-                             for (uint32_t row = 0; row < 16u; row++) {
-@@ -193,16 +233,16 @@ void kernel_main() {
-                                         const uint32_t exp = ((w >> 23) & 0xFFu) - 127u;
-                                         const uint32_t mant = (w & 0x007FFFFFu) | 0x00800000u;
-                                         const uint32_t ri = (mant >> (23u - exp)) - 1u;
+-                            for (uint32_t row = 0; row < 16u; row++) {
+-                                const uint32_t r_base = f_base | (row << 4);
+-                                const uint32_t v_row = v_face | ((row >> 2) << 1);
+-                                for (uint32_t col = 0; col < 16u; col++) {
+-                                    const uint32_t w = vd[r_base | col];
+-                                    if (w & 0x80000000u) {
+-                                        const uint32_t exp = ((w >> 23) & 0xFFu) - 127u;
+-                                        const uint32_t mant = (w & 0x007FFFFFu) | 0x00800000u;
+-                                        const uint32_t ri = (mant >> (23u - exp)) - 1u;
 -                                        if (ri < vis_count) vis_mask[ri] |= 1u << (v_row | (col & 1u));
-+                                        if (ri < chunk_recs) vis_mask[ri] |= 1u << (v_row | (col & 1u));
++                            for (uint32_t band = 0; band < 4u; band++) {
++                                if ((fm & (1u << band)) == 0u) continue;
++                                const uint32_t r0 = band << 2;
++                                const uint32_t v_row = v_face | (band << 1);
++                                for (uint32_t dr = 0; dr < 4u; dr++) {
++                                    const uint32_t r_base = f_base | ((r0 + dr) << 4);
++                                    for (uint32_t col = 0; col < 16u; col++) {
++                                        const uint32_t w = vd[r_base | col];
++                                        if (w & 0x80000000u) {
++                                            const uint32_t exp = ((w >> 23) & 0xFFu) - 127u;
++                                            const uint32_t mant = (w & 0x007FFFFFu) | 0x00800000u;
++                                            const uint32_t ri = (mant >> (23u - exp)) - 1u;
++                                            if (ri < chunk_recs) vis_mask[ri] |= 1u << (v_row | (col & 1u));
++                                        }
                                      }
                                  }
                              }
@@ -6407,7 +6484,7 @@ index a8f8008..9756c69 100644
                              const uint32_t vm = vis_mask[r];
                              if (vm == 0u) continue;
                              const volatile float* rec =
-@@ -211,17 +251,41 @@ void kernel_main() {
+@@ -211,17 +256,41 @@ void kernel_main() {
                                  DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
                                  prog_table, tile_cx, tile_cy, vm, -static_cast<float>(r + 1u), tex_mbx);
                          }
@@ -6459,7 +6536,7 @@ index a8f8008..9756c69 100644
                          }
                      }
                  } else {
-@@ -302,7 +366,7 @@ void kernel_main() {
+@@ -302,7 +371,7 @@ void kernel_main() {
  #ifdef RASTER_TEXTURES
      // Leave RISC_DEST_ACCESS_CTRL in the hardware default (Float32, swizzle enabled) for subsequent kernels.
      MATH({
@@ -6469,9 +6546,18 @@ index a8f8008..9756c69 100644
      });
  #endif
 diff --git a/core/src/tensix/kernels/raster_layout.h b/core/src/tensix/kernels/raster_layout.h
-index 7694395..d971926 100644
+index 7694395..cbbdf96 100644
 --- a/core/src/tensix/kernels/raster_layout.h
 +++ b/core/src/tensix/kernels/raster_layout.h
+@@ -66,7 +66,7 @@ constexpr uint32_t ext_slots(uint32_t n_inputs) {
+ //   code offset (words from the table start), instruction count, constants offset, inputs, fragcoord register + 1 (0: none),
+ //   output register, uses kill, jit_offsets (lo16 = x1 native JIT word offset, hi16 = x2 lockstep JIT word offset; 0 = none).
+ // Code, constants, and optional native Blackhole JIT machine code follow the directory.
+-constexpr uint32_t kMaxTablePages = 64;   // 256 KiB of programs, constants, and native JIT code per frame (fits 16-bit word offsets)
++constexpr uint32_t kMaxTablePages = 96;   // 384 KiB of programs, constants, and native JIT code per frame (16B-aligned JIT offsets in 16-bit slots)
+ constexpr uint32_t kTabDirectory = 1;
+ constexpr uint32_t kTabEntryWords = 8;
+ 
 @@ -90,10 +90,11 @@ constexpr uint32_t kHdrTileY = 2;
  constexpr uint32_t kHdrPages = 3;   // pages of the block (in shader frames the pages are not derived from the record count)
  constexpr uint32_t kHdrCx = 4;      // shader frames: centre of the tile in window pixels, as float bits (tx * 32 + 16)
@@ -6482,7 +6568,7 @@ index 7694395..d971926 100644
 -constexpr uint32_t kVisMaxRecords = 1024;
 +constexpr uint32_t kHdrVisCount = 6;   // shader frames: leading opaque non-blend non-kill records for chunked 2-pass L1 visibility buffer (0: off)
 +constexpr uint32_t kHdrVisPages = 7;   // total pages spanned by those kHdrVisCount records (streamed in <= kVisMaxPages chunks)
-+constexpr uint32_t kHdrFaceMask = 8;   // 4-bit active 16x16 face mask (bits 0..3 = TL, TR, BL, BR; 0 = all 4 faces 0xF)
++constexpr uint32_t kHdrFaceMask = 8;   // 16-bit active 16x4 strip mask (4 strips/face x 4 faces TL,TR,BL,BR; 0 = all 0xFFFF)
 +constexpr uint32_t kVisMaxPages = 64;  // 256 KiB L1 scratch per chunk for tile records in visibility-buffer pass
 +constexpr uint32_t kVisMaxRecords = 2048;
  
@@ -6718,7 +6804,7 @@ index 52fc5da..ee70f5e 100644
                  }
                  asm volatile("fence" ::: "memory");
 diff --git a/core/src/tensix/multichip.cpp b/core/src/tensix/multichip.cpp
-index 284ad64..04f7d78 100644
+index 284ad64..4b93e6b 100644
 --- a/core/src/tensix/multichip.cpp
 +++ b/core/src/tensix/multichip.cpp
 @@ -43,9 +43,41 @@ MultiChipRenderer::MultiChipRenderer(size_t n_chips) {
@@ -6807,7 +6893,7 @@ index 284ad64..04f7d78 100644
                      uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
                      if (dout.depth_format == 7) {
                          for (uint32_t i = 0; i < cw; i++) std::memcpy(row + static_cast<size_t>(tx + i) * 8u, &clear_d32, 4u);
-@@ -232,31 +269,222 @@ MultiChipFrame MultiChipRenderer::render(
+@@ -232,31 +269,243 @@ MultiChipFrame MultiChipRenderer::render(
              }
          });
      }
@@ -6842,15 +6928,15 @@ index 284ad64..04f7d78 100644
 +
 +    struct SubTileItem {
 +        int tx, ty;
-+        uint8_t fmask;
-+        uint32_t fc[4];
++        uint16_t smask;     // 16-bit mask of 16x4 pixel strips (4 strips/face x 4 faces TL,TR,BL,BR)
++        uint32_t sc[16];    // exact per-strip record count
 +        double w;
 +    };
-+    auto face_subset_weight = [&](uint8_t fm, const uint32_t fc[4]) -> double {
++    auto strip_subset_weight = [&](uint16_t sm, const uint32_t sc[16]) -> double {
 +        double w = 0.0;
-+        for (int f = 0; f < 4; f++) {
-+            if (!(fm & (1u << f))) continue;
-+            w += (fc[f] > 0u) ? (62.5 + static_cast<double>(fc[f])) : 1.0;
++        for (int s = 0; s < 16; s++) {
++            if (!(sm & (1u << s))) continue;
++            w += (sc[s] > 0u) ? (16.0 + static_cast<double>(sc[s])) : 0.25;
 +        }
 +        return w;
 +    };
@@ -6858,14 +6944,14 @@ index 284ad64..04f7d78 100644
 +        std::vector<SubTileItem> items;
 +        items.reserve(std::max(active.size(), core_budget));
 +        for (const auto& [tx, ty] : active) {
-+            SubTileItem it{tx, ty, 0xFu, {0, 0, 0, 0}, 0.0};
++            SubTileItem it{tx, ty, 0xFFFFu, {}, 0.0};
 +            if (do_subtile && active.size() < core_budget) {
 +                const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
 +                const int32_t mx = (tx * 32 + 16) * 16;
-+                const int32_t my = (ty * 32 + 16) * 16;
++                const int32_t ty_px = ty * 32;
 +                for (const BinEntry& e : entries) {
 +                    if (e.coverage == TileCoverage::Full) {
-+                        it.fc[0]++; it.fc[1]++; it.fc[2]++; it.fc[3]++;
++                        for (int s = 0; s < 16; s++) it.sc[s]++;
 +                        continue;
 +                    }
 +                    const SetupTriangle& tri = setup.tris[e.tri];
@@ -6873,53 +6959,66 @@ index 284ad64..04f7d78 100644
 +                    const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
 +                    const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
 +                    const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
-+                    const bool hl = xmin < mx, hr = xmax >= mx, ht = ymin < my, hb = ymax >= my;
-+                    if (ht && hl) it.fc[0]++;
-+                    if (ht && hr) it.fc[1]++;
-+                    if (hb && hl) it.fc[2]++;
-+                    if (hb && hr) it.fc[3]++;
++                    const bool hl = xmin < mx, hr = xmax >= mx;
++                    int b0 = ((ymin >> 4) - ty_px) >> 2;
++                    int b1 = ((ymax >> 4) - ty_px) >> 2;
++                    if (b0 < 0) b0 = 0;
++                    if (b1 > 7) b1 = 7;
++                    for (int b = b0; b <= b1; b++) {
++                        const int row_base = (b < 4) ? b : (8 + (b - 4));
++                        if (hl) it.sc[row_base]++;
++                        if (hr) it.sc[row_base + 4]++;
++                    }
 +                }
-+                it.w = face_subset_weight(0xFu, it.fc);
++                it.w = strip_subset_weight(0xFFFFu, it.sc);
 +            } else {
 +                it.w = tile_weight(bins, tx, ty, shaded);
 +            }
 +            items.push_back(it);
 +        }
 +        if (!do_subtile || items.size() >= core_budget) return items;
-+        // Greedily split heaviest tiles 2-way along the best axis (H {0x3,0xC} vs V {0x5,0xA}, then
-+        // individual 16x16 faces) using exact per-face record counts until idle Blackhole cores are full!
++        // Greedily split heaviest tiles 2-way down to individual 16x4 strips (up to 16x parallelism per
++        // 32x32 horizon car outlier tile!) using exact per-strip bbox weights until all Blackhole cores are full!
 +        while (items.size() < core_budget) {
 +            size_t best = items.size();
 +            double best_w = 0.0;
 +            for (size_t i = 0; i < items.size(); i++) {
-+                const uint8_t fm = items[i].fmask;
-+                if (__builtin_popcount(fm) < 2) continue;
-+                // Only split if at least 2 active faces in this item have records!
++                const uint16_t sm = items[i].smask;
++                if (__builtin_popcount(sm) < 2) continue;
 +                int non_empty = 0;
-+                for (int f = 0; f < 4; f++) if ((fm & (1u << f)) && items[i].fc[f] > 0u) non_empty++;
++                for (int s = 0; s < 16; s++) if ((sm & (1u << s)) && items[i].sc[s] > 0u) non_empty++;
 +                if (non_empty < 2) continue;
 +                if (items[i].w > best_w) {
 +                    best_w = items[i].w;
 +                    best = i;
 +                }
 +            }
-+            if (best >= items.size() || best_w < 80.0) break;
++            if (best >= items.size() || best_w < 36.0) break;
 +            const SubTileItem cur = items[best];
-+            uint8_t m_a = 0, m_b = 0;
-+            if (cur.fmask == 0xFu) {
-+                const double h_max = std::max(face_subset_weight(0x3u, cur.fc), face_subset_weight(0xCu, cur.fc));
-+                const double v_max = std::max(face_subset_weight(0x5u, cur.fc), face_subset_weight(0xAu, cur.fc));
-+                if (v_max < h_max) { m_a = 0x5u; m_b = 0xAu; }
-+                else { m_a = 0x3u; m_b = 0xCu; }
-+            } else {
-+                // Split any 2-face mask (0x3, 0xC, 0x5, 0xA) into its two individual 16x16 faces.
-+                const uint8_t lo = static_cast<uint8_t>(cur.fmask & static_cast<uint8_t>(-static_cast<int>(cur.fmask)));
-+                m_a = lo;
-+                m_b = static_cast<uint8_t>(cur.fmask ^ lo);
++            // Pick best balanced split: compare vertical (L/R columns) vs horizontal (balanced strip-weight prefix)
++            uint16_t best_a = 0, best_b = 0;
++            double best_max = 1e300;
++            const uint16_t vl = static_cast<uint16_t>(cur.smask & 0x0F0Fu);
++            const uint16_t vr = static_cast<uint16_t>(cur.smask & 0xF0F0u);
++            if (vl != 0u && vr != 0u) {
++                const double vm = std::max(strip_subset_weight(vl, cur.sc), strip_subset_weight(vr, cur.sc));
++                if (vm < best_max) { best_max = vm; best_a = vl; best_b = vr; }
 +            }
++            // Horizontal cut across row bands 0..7 (where top faces=0..3, bottom faces=4..7)
++            uint16_t pref = 0u;
++            for (int cut = 0; cut < 7; cut++) {
++                const int rb = (cut < 4) ? cut : (8 + (cut - 4));
++                pref = static_cast<uint16_t>(pref | ((1u << rb) | (1u << (rb + 4))));
++                const uint16_t ha = static_cast<uint16_t>(cur.smask & pref);
++                const uint16_t hb = static_cast<uint16_t>(cur.smask & static_cast<uint16_t>(~pref));
++                if (ha == 0u || hb == 0u) continue;
++                const double hm = std::max(strip_subset_weight(ha, cur.sc), strip_subset_weight(hb, cur.sc));
++                if (hm < best_max) { best_max = hm; best_a = ha; best_b = hb; }
++            }
++            if (best_a == 0u || best_b == 0u) break;
 +            SubTileItem a = cur, b = cur;
-+            a.fmask = m_a; a.w = face_subset_weight(m_a, cur.fc);
-+            b.fmask = m_b; b.w = face_subset_weight(m_b, cur.fc);
++            a.smask = best_a; a.w = strip_subset_weight(best_a, cur.sc);
++            b.smask = best_b; b.w = strip_subset_weight(best_b, cur.sc);
 +            items[best] = a;
 +            items.push_back(b);
 +        }
@@ -6933,7 +7032,7 @@ index 284ad64..04f7d78 100644
 +        if (items.size() <= parts) {
 +            for (size_t i = 0; i < items.size(); i++) {
 +                plan[i].tiles.emplace_back(items[i].tx, items[i].ty);
-+                plan[i].face_masks.push_back(items[i].fmask);
++                plan[i].face_masks.push_back(items[i].smask);
 +            }
 +            return plan;
 +        }
@@ -6944,7 +7043,7 @@ index 284ad64..04f7d78 100644
 +            size_t best = 0;
 +            for (size_t p = 1; p < parts; p++) if (load[p] < load[best]) best = p;
 +            plan[best].tiles.emplace_back(it.tx, it.ty);
-+            plan[best].face_masks.push_back(it.fmask);
++            plan[best].face_masks.push_back(it.smask);
 +            load[best] += it.w;
 +        }
 +        return plan;
@@ -7019,7 +7118,11 @@ index 284ad64..04f7d78 100644
 +                try {
 +                    const auto plan = plan_items(renderers_[c]->worker_cores(), bands[c]);
 +                    parts[c] = renderers_[c]->render(frame, setup, bins, plan, chip_opt, &fb_);
++                } catch (const std::exception& ex) {
++                    std::fprintf(stderr, "[TTR_EXC chip=%zu] %s\n", c, ex.what());
++                    errors[c] = std::current_exception();
 +                } catch (...) {
++                    std::fprintf(stderr, "[TTR_EXC chip=%zu] unknown\n", c);
 +                    errors[c] = std::current_exception();
 +                }
 +            };
@@ -7033,7 +7136,11 @@ index 284ad64..04f7d78 100644
 +        try {
 +            const auto plan0 = plan_items(renderers_[0]->worker_cores(), bands[0]);
 +            parts[0] = renderers_[0]->render(frame, setup, bins, plan0, chip_opt, &fb_);
++        } catch (const std::exception& ex) {
++            std::fprintf(stderr, "[TTR_EXC chip=0] %s\n", ex.what());
++            errors[0] = std::current_exception();
 +        } catch (...) {
++            std::fprintf(stderr, "[TTR_EXC chip=0] unknown\n");
 +            errors[0] = std::current_exception();
 +        }
 +    }
@@ -7044,7 +7151,7 @@ index 284ad64..04f7d78 100644
      }
      for (auto& e : errors) {
          if (e) {
-@@ -266,9 +494,7 @@ MultiChipFrame MultiChipRenderer::render(
+@@ -266,9 +515,7 @@ MultiChipFrame MultiChipRenderer::render(
      for (size_t c = 0; c < chips(); c++) {
          out.times.chip[c] = parts[c].times;
          out.times.chip_tiles[c] = bands[c].size();
@@ -7177,16 +7284,60 @@ index ef4bb9f..17f22c6 100644
      opt.direct = &out;
      t0 = Clock::now();
 diff --git a/core/src/tensix/tensix_renderer.cpp b/core/src/tensix/tensix_renderer.cpp
-index c0ee0de..954f8e2 100644
+index c0ee0de..fe54270 100644
 --- a/core/src/tensix/tensix_renderer.cpp
 +++ b/core/src/tensix/tensix_renderer.cpp
-@@ -141,11 +141,17 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
+@@ -101,6 +101,11 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
+         }
+     }
+ 
++    std::vector<size_t> raw_suffix(n + 1u, 0u);
++    for (size_t k = n; k-- > 0;) {
++        const ShaderProgram& p = frame.shaders[k];
++        raw_suffix[k] = raw_suffix[k + 1u] + p.code.size() * 4u + p.consts.size();
++    }
+     std::vector<uint32_t> j1_offs(n, 0u);
+     for (size_t k = 0; k < n; k++) {
+         const ShaderProgram& p = frame.shaders[k];
+@@ -110,8 +115,11 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
+         t[dir + 5] = p.out_reg;
+         t[dir + 6] = p.uses_kill() ? 1u : 0u;
+         t[dir + 7] = 0u;
+-        if (!jit_x1[k].empty() && t.size() + jit_x1[k].size() <= max_words && t.size() <= 0xFFFFu) {
+-            j1_offs[k] = static_cast<uint32_t>(t.size());
++        const size_t pad = (4u - (t.size() & 3u)) & 3u;
++        if (!jit_x1[k].empty() && t.size() + pad + jit_x1[k].size() + raw_suffix[k + 1u] <= max_words &&
++            ((t.size() + pad) >> 2) <= 0xFFFFu) {
++            for (size_t z = 0; z < pad; z++) t.push_back(0u);
++            j1_offs[k] = static_cast<uint32_t>(t.size() >> 2);
+             t.insert(t.end(), jit_x1[k].begin(), jit_x1[k].end());
+             t[dir + 0] = 0u;
+             t[dir + 1] = 0u;
+@@ -131,8 +139,10 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
+             const size_t dir = kTabDirectory + k * kTabEntryWords;
+             uint32_t j2_off = 0u;
+             const std::vector<uint32_t> c2 = jit_compile_shader(frame.shaders[k], true);
+-            if (!c2.empty() && t.size() + c2.size() <= max_words && t.size() <= 0xFFFFu) {
+-                j2_off = static_cast<uint32_t>(t.size());
++            const size_t pad = (4u - (t.size() & 3u)) & 3u;
++            if (!c2.empty() && t.size() + pad + c2.size() <= max_words && ((t.size() + pad) >> 2) <= 0xFFFFu) {
++                for (size_t z = 0; z < pad; z++) t.push_back(0u);
++                j2_off = static_cast<uint32_t>(t.size() >> 2);
+                 t.insert(t.end(), c2.begin(), c2.end());
+             }
+             t[dir + 7] = j1_offs[k] | (j2_off << 16);
+@@ -141,11 +151,22 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
      return t;
  }
  
-+inline void face_vec_mask(uint8_t fmask, uint32_t& m0, uint32_t& m1) {
-+    m0 = ((fmask & 1u) ? 0x0000FFFFu : 0u) | ((fmask & 2u) ? 0xFFFF0000u : 0u);
-+    m1 = ((fmask & 4u) ? 0x0000FFFFu : 0u) | ((fmask & 8u) ? 0xFFFF0000u : 0u);
++inline void face_vec_mask(uint16_t smask, uint32_t& m0, uint32_t& m1) {
++    uint32_t w0 = 0u, w1 = 0u;
++    for (uint32_t s = 0; s < 8u; s++) {
++        if (smask & (1u << s)) w0 |= (0xFu << (s * 4u));
++        if (smask & (1u << (s + 8u))) w1 |= (0xFu << (s * 4u));
++    }
++    m0 = w0;
++    m1 = w1;
 +}
 +
  // Encode one (tile, triangle) record at word offset `at` of `w`. `shaded`: the frame has shader triangles, so every record
@@ -7199,7 +7350,7 @@ index c0ee0de..954f8e2 100644
      using namespace layout;
      for (int e = 0; e < 3; e++) {
          const TileEdge te = make_tile_edge(tri.edge[e], tx, ty);
-@@ -214,7 +220,7 @@ void encode_record(
+@@ -214,7 +235,7 @@ void encode_record(
                   (!tri.color_write ? kFlagNoColorWrite : 0u);
      }
      w[at + kFlags] = flags;
@@ -7208,7 +7359,7 @@ index c0ee0de..954f8e2 100644
      w[at + kVecClass + 0] = vc.word[0];
      w[at + kVecClass + 1] = vc.word[1];
      if (vec_counts != nullptr) {
-@@ -276,39 +282,60 @@ std::vector<std::pair<int, int>> all_tiles(uint32_t tiles_x, uint32_t tiles_y) {
+@@ -276,39 +297,60 @@ std::vector<std::pair<int, int>> all_tiles(uint32_t tiles_x, uint32_t tiles_y) {
      return t;
  }
  
@@ -7288,7 +7439,7 @@ index c0ee0de..954f8e2 100644
      for (size_t i = 0; i < parts; i++) {
          if (chunks[i].empty()) {
              continue;
-@@ -438,7 +465,7 @@ RasterKernels create_raster_kernels(
+@@ -438,7 +480,7 @@ RasterKernels create_raster_kernels(
          defines["RASTER_TARGET_SRGB"] = "1";
      } else if (frame.target_format == TargetFormat::Rgba16F) {
          defines["RASTER_TARGET_RGBA16F"] = "1";
@@ -7297,7 +7448,7 @@ index c0ee0de..954f8e2 100644
              defines["RASTER_VIS_NONNEG_ALPHA"] = "1";
          }
      }
-@@ -650,15 +677,154 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -650,15 +692,161 @@ DeviceFrame TensixRenderer::render_impl(
              throw std::runtime_error("the shader programs of the frame do not fit the program table (" + std::to_string(kMaxTablePages) + " pages)");
          }
      }
@@ -7367,31 +7518,31 @@ index c0ee0de..954f8e2 100644
 +        }
 +    };
 +
-+    auto plan_face_mask = [&](size_t c, size_t ti) -> uint8_t {
++    auto plan_face_mask = [&](size_t c, size_t ti) -> uint16_t {
 +        if (ti < plan[c].face_masks.size()) {
-+            const uint8_t fm = plan[c].face_masks[ti] & 0xFu;
++            const uint16_t fm = plan[c].face_masks[ti];
 +            if (fm != 0u) return fm;
 +        }
-+        return 0xFu;
++        return 0xFFFFu;
 +    };
 +
-+    // For sub-tile face-split jobs (face_mask != 0xF), filter triangles to those actually intersecting
-+    // the assigned 16x16 face(s) in parallel across host threads before sizing DRAM pages.
++    // For sub-tile strip-split jobs (strip_mask != 0xFFFF), filter triangles to those intersecting
++    // the assigned 16x4 strip(s) in parallel across host threads before sizing DRAM pages.
 +    struct FilteredTile {
 +        std::vector<BinEntry> entries;
 +        std::vector<VectorClasses> vcs;
 +    };
 +    struct SubJobRef {
 +        int tx, ty;
-+        uint8_t fmask;
++        uint16_t fmask;
 +    };
 +    std::vector<std::vector<int>> sub_map(plan.size());
 +    std::vector<SubJobRef> sub_refs;
 +    for (size_t c = 0; c < plan.size(); c++) {
 +        sub_map[c].assign(plan[c].tiles.size(), -1);
 +        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
-+            const uint8_t fm = plan_face_mask(c, ti);
-+            if (fm != 0xFu) {
++            const uint16_t fm = plan_face_mask(c, ti);
++            if (fm != 0xFFFFu) {
 +                sub_map[c][ti] = static_cast<int>(sub_refs.size());
 +                sub_refs.push_back({plan[c].tiles[ti].first, plan[c].tiles[ti].second, fm});
 +            }
@@ -7407,10 +7558,18 @@ index c0ee0de..954f8e2 100644
 +            FilteredTile& ft = filtered_tiles[si];
 +            ft.entries.reserve(raw_entries.size());
 +            ft.vcs.reserve(raw_entries.size());
-+            const int32_t mx = (sr.tx * 32 + 16) * 16;
-+            const int32_t my = (sr.ty * 32 + 16) * 16;
-+            const bool want_l = (sr.fmask & 0x5u) != 0u, want_r = (sr.fmask & 0xAu) != 0u;
-+            const bool want_t = (sr.fmask & 0x3u) != 0u, want_b = (sr.fmask & 0xCu) != 0u;
++            // Compute exact subpixel bounding box [bx0, bx1) x [by0, by1) of all active strips in sr.fmask!
++            const int32_t tx0 = sr.tx * 32 * 16;
++            const int32_t ty0 = sr.ty * 32 * 16;
++            const bool want_l = (sr.fmask & 0x0F0Fu) != 0u, want_r = (sr.fmask & 0xF0F0u) != 0u;
++            const int32_t bx0 = want_l ? tx0 : (tx0 + 16 * 16);
++            const int32_t bx1 = want_r ? (tx0 + 32 * 16) : (tx0 + 16 * 16);
++            const uint32_t row_bands = ((sr.fmask & 0xFu) | ((sr.fmask >> 4) & 0xFu)) |
++                                       ((((sr.fmask >> 8) & 0xFu) | ((sr.fmask >> 12) & 0xFu)) << 4);
++            const int32_t b_lo = __builtin_ctz(row_bands);
++            const int32_t b_hi = 31 - __builtin_clz(row_bands);
++            const int32_t by0 = ty0 + b_lo * 4 * 16;
++            const int32_t by1 = ty0 + (b_hi + 1) * 4 * 16;
 +            for (const BinEntry& e : raw_entries) {
 +                const SetupTriangle& tri = setup.tris[e.tri];
 +                if (e.coverage != TileCoverage::Full) {
@@ -7418,8 +7577,7 @@ index c0ee0de..954f8e2 100644
 +                    const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
 +                    const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
 +                    const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
-+                    if ((!want_l && xmax < mx) || (!want_r && xmin >= mx) ||
-+                        (!want_t && ymax < my) || (!want_b && ymin >= my))
++                    if (xmax < bx0 || xmin >= bx1 || ymax < by0 || ymin >= by1)
 +                        continue;
 +                }
 +                VectorClasses vc = classify_vectors(tri, sr.tx, sr.ty, e.coverage);
@@ -7457,7 +7615,7 @@ index c0ee0de..954f8e2 100644
              out.tile_rendered[static_cast<size_t>(ty) * frame.tiles_x() + tx] = 1;
          }
          n_pages[c] = pages_total - first_page[c];
-@@ -674,15 +840,24 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -674,15 +862,24 @@ DeviceFrame TensixRenderer::render_impl(
      // a triangle with any other depth function takes the general path.
      const DepthFunc kernel_depth = frame.depth_func == DepthFunc::LessEqual ? DepthFunc::LessEqual : DepthFunc::Less;
      struct CoreCounts {
@@ -7473,7 +7631,7 @@ index c0ee0de..954f8e2 100644
 -            const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
 +        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
 +            const auto [tx, ty] = plan[c].tiles[ti];
-+            const uint8_t fm = plan_face_mask(c, ti);
++            const uint16_t fm = plan_face_mask(c, ti);
 +            const int si = sub_map[c][ti];
 +            if (preload_depth) {
 +                pack_preload_depth_tile(&words[base], static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
@@ -7485,7 +7643,7 @@ index c0ee0de..954f8e2 100644
              const uint32_t block_pages = shaded ? layout_shader_block(frame, setup, entries, &position)
                                                  : pages_for_records(static_cast<uint32_t>(entries.size()));
              words[base + kHdrRecords] = static_cast<uint32_t>(entries.size());
-@@ -691,16 +866,18 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -691,16 +888,18 @@ DeviceFrame TensixRenderer::render_impl(
              words[base + kHdrPages] = block_pages;
              put_float(words, base + kHdrCx, static_cast<float>(tx * kTileSize + kTileSize / 2));
              put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
@@ -7507,7 +7665,7 @@ index c0ee0de..954f8e2 100644
                          vis_count++;
                          vis_pages = pg;
                      }
-@@ -711,12 +888,17 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -711,12 +910,17 @@ DeviceFrame TensixRenderer::render_impl(
                  }
                  words[base + kHdrVisCount] = vis_count;
                  words[base + kHdrVisPages] = vis_pages;
@@ -7526,7 +7684,7 @@ index c0ee0de..954f8e2 100644
                  if (shaded) {
                      // The next record starts on the next page: mark the unused tail of this one.
                      const uint32_t slot_end = position[i] % kRecordsPerPage + record_slots(frame, tri);
-@@ -784,121 +966,316 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -784,121 +988,316 @@ DeviceFrame TensixRenderer::render_impl(
          }
      }
      if (textured) {
@@ -7568,7 +7726,7 @@ index c0ee0de..954f8e2 100644
 +                break;
 +            }
 +        }
-+        if (any_keyed) {
++        if (any_keyed || tex_gddr_mode_) {
 +            // Hybrid Persistent + Ephemeral GDDR6 Texture Pool (80 MiB: 64 MiB persistent static cache
 +            // for cache_key != 0 + 16 MiB ephemeral scratch tail for dynamic cache_key == 0 render targets).
 +            // Dynamic textures NEVER evict or invalidate persistent static textures across cameras/passes!
@@ -7622,8 +7780,7 @@ index c0ee0de..954f8e2 100644
                      } else {
 -                        for (size_t i = 0; i < n64; i++) mix(p64[i]);
 +                        any_ephemeral = true;
-                     }
--                    if (np & 1u) mix(px_data[np - 1]);
++                    }
 +                    if (!hit) {
 +                        uint32_t need_pg = 0u;
 +                        for (uint32_t l = 0; l < nl; l++) {
@@ -7739,7 +7896,8 @@ index c0ee0de..954f8e2 100644
 +                        const size_t moff = kTexPageMips + (s * kTexMaxMips + l) * 2u;
 +                        tex_desc_page_[moff + 0] = rtex.mip_pages[l];
 +                        tex_desc_page_[moff + 1] = ((lw - 1u) & 0xFFFu) | (((lh - 1u) & 0xFFFu) << 12) | (tx_x << 24);
-+                    }
+                     }
+-                    if (np & 1u) mix(px_data[np - 1]);
 +                    dmix(rtex.base_page); dmix(tx.cache_key);
 +                    dmix(tex_desc_page_[doff + kTdWrapS]); dmix(tex_desc_page_[doff + kTdWrapT]);
 +                    dmix(tex_desc_page_[doff + kTdFilter]); dmix(tex_desc_page_[doff + kTdFlags]);
@@ -7943,7 +8101,7 @@ index c0ee0de..954f8e2 100644
          }
      }
  
-@@ -922,7 +1299,7 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -922,7 +1321,7 @@ DeviceFrame TensixRenderer::render_impl(
      // Build a cache key over every compile-time parameter of the program.
      std::string pkey;
      pkey.reserve(128);
@@ -7952,7 +8110,7 @@ index c0ee0de..954f8e2 100644
      pkey += std::to_string(mask) + "|" + (opt.float_planes ? "1" : "0") + "|" +
              (frame.depth_func == DepthFunc::LessEqual ? "1" : "0") + "|" + (opt.cover_count ? "1" : "0") + "|" +
              (shaded ? "1" : "0") + "|" + (textured ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" +
-@@ -951,10 +1328,10 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -951,10 +1350,10 @@ DeviceFrame TensixRenderer::render_impl(
          if (shaded) {
              make_cb(tt::CBIndex::c_1, kMaxTablePages);
              make_cb(tt::CBIndex::c_2, kVisMaxPages);
@@ -7965,7 +8123,7 @@ index c0ee0de..954f8e2 100644
              }
          }
          for (uint32_t bit = 0; bit < 5; bit++) {
-@@ -984,25 +1361,31 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -984,25 +1383,31 @@ DeviceFrame TensixRenderer::render_impl(
      const uint32_t clear_r_bits = float_bits(frame.clear_color[0]);
      const uint32_t clear_g_bits = float_bits(frame.clear_color[1]);
      const uint32_t clear_b_bits = float_bits(frame.clear_color[2]);
@@ -8003,7 +8161,7 @@ index c0ee0de..954f8e2 100644
                  const size_t c = static_cast<size_t>(pi);
                  const uint32_t nt = static_cast<uint32_t>(plan[c].tiles.size());
                  SetRuntimeArgs(prog, entry->reader, core, {in_addr, first_page[c], n_pages[c], table_pages});
-@@ -1010,15 +1393,19 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1010,15 +1415,19 @@ DeviceFrame TensixRenderer::render_impl(
                  else SetRuntimeArgs(prog, entry->writer, core, {out_addr, first_block[c], nt});
                  SetRuntimeArgs(
                      prog, entry->compute, core,
@@ -8025,7 +8183,7 @@ index c0ee0de..954f8e2 100644
      if (sync_stages) distributed::Finish(cq);  // optional barrier to isolate upload time
      out.times.upload_ms = ms_since(t0);
  
-@@ -1039,6 +1426,33 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1039,6 +1448,33 @@ DeviceFrame TensixRenderer::render_impl(
          {distributed::ShardDataTransfer{shard0}.host_data(raw.data()).region(BufferRegion(0, out_bytes))}, out_buf_, true);
      out.times.read_ms = ms_since(t0);
      trace("  device section done", opt.slot);
@@ -8059,11 +8217,11 @@ index c0ee0de..954f8e2 100644
      }   // device_lock released
      // Untile: a tile holds four 16x16 faces (TL, TR, BL, BR), each row-major, so every face row is a
      // 16-word copy into the frame. Colour is a plain copy; depth is a plain copy; the id plane is
-@@ -1046,20 +1460,23 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1046,20 +1482,23 @@ DeviceFrame TensixRenderer::render_impl(
      struct Job {
          uint32_t block;
          int tx, ty;
-+        uint8_t face_mask;
++        uint16_t face_mask;
      };
      std::vector<Job> jobs;
      jobs.reserve(blocks_total);
@@ -8081,11 +8239,11 @@ index c0ee0de..954f8e2 100644
      auto decode = [&](const Job& job) {
          const uint32_t block = job.block;
          const int tx = job.tx, ty = job.ty;
-+        const uint8_t fmask = job.face_mask;
++        const uint16_t fmask = job.face_mask;
          uint32_t rank = 0;
          if (opt.direct != nullptr) {
              const DirectOutput& dout = *opt.direct;
-@@ -1076,12 +1493,14 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1076,18 +1515,22 @@ DeviceFrame TensixRenderer::render_impl(
                          const uint32_t* tile_ba = &raw[(static_cast<size_t>(block) * planes + ba_rank) * kTileWords];
                          const bool opq16 = (cflags & 2u) != 0u;
                          const bool to_rgb10a2 = (cflags & 4u) != 0u;
@@ -8096,11 +8254,19 @@ index c0ee0de..954f8e2 100644
                              return static_cast<uint32_t>(std::floor(v * mx + 0.5f));
                          };
                          for (uint32_t face = 0; face < 4; face++) {
-+                            if ((fmask & (1u << face)) == 0u) continue;
++                            const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
++                            if (fm == 0u) continue;
                              const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                              if (px >= fw) continue;
                              const uint32_t count = std::min(16u, fw - px);
-@@ -1104,9 +1523,17 @@ DeviceFrame TensixRenderer::render_impl(
+                             const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
+                             const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
+                             for (uint32_t r = 0; r < rmax; r++) {
++                                if ((fm & (1u << (r >> 2))) == 0u) continue;
+                                 const uint32_t* src_rg = tile + face * 256u + r * 16u;
+                                 const uint32_t* src_ba = tile_ba + face * 256u + r * 16u;
+                                 const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+@@ -1104,9 +1547,17 @@ DeviceFrame TensixRenderer::render_impl(
                                      }
                                      continue;
                                  }
@@ -8119,32 +8285,51 @@ index c0ee0de..954f8e2 100644
                                      for (uint32_t i = 0; i < count; i++) {
                                          out32[2 * i + 0] = src_rg[i];
                                          out32[2 * i + 1] = src_ba[i];
-@@ -1128,6 +1555,7 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1128,12 +1579,15 @@ DeviceFrame TensixRenderer::render_impl(
                          }
                      } else {
                          for (uint32_t face = 0; face < 4; face++) {
-+                            if ((fmask & (1u << face)) == 0u) continue;
++                            const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
++                            if (fm == 0u) continue;
                              const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                              if (px >= fw) continue;
                              const uint32_t count = std::min(16u, fw - px);
-@@ -1155,6 +1583,7 @@ DeviceFrame TensixRenderer::render_impl(
+                             const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
+                             const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
+                             for (uint32_t r = 0; r < rmax; r++) {
++                                if ((fm & (1u << (r >> 2))) == 0u) continue;
+                                 const uint32_t* src = tile + face * 256u + r * 16u;
+                                 const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+                                 uint8_t* dst = dout.rgba + static_cast<size_t>(dy) * dout.rgba_stride + static_cast<size_t>(px) * 4u;
+@@ -1155,12 +1609,15 @@ DeviceFrame TensixRenderer::render_impl(
                      }
                  } else if (bit == 1 && dout.depth != nullptr) {
                      for (uint32_t face = 0; face < 4; face++) {
-+                        if ((fmask & (1u << face)) == 0u) continue;
++                        const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
++                        if (fm == 0u) continue;
                          const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
                          if (px >= fw) continue;
                          const uint32_t count = std::min(16u, fw - px);
-@@ -1202,6 +1631,7 @@ DeviceFrame TensixRenderer::render_impl(
+                         const uint32_t py0 = static_cast<uint32_t>(ty) * 32u + (face >> 1) * 16u;
+                         const uint32_t rmax = py0 < fh ? std::min(16u, fh - py0) : 0u;
+                         for (uint32_t r = 0; r < rmax; r++) {
++                            if ((fm & (1u << (r >> 2))) == 0u) continue;
+                             const float* src = reinterpret_cast<const float*>(tile + face * 256u + r * 16u);
+                             const uint32_t dy = dout.flip_y ? (fh - 1u - (py0 + r)) : (py0 + r);
+                             uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
+@@ -1202,7 +1659,10 @@ DeviceFrame TensixRenderer::render_impl(
              }
              const uint32_t* tile = &raw[(static_cast<size_t>(block) * planes + rank++) * kTileWords];
              for (uint32_t face = 0; face < 4; face++) {
-+                if ((fmask & (1u << face)) == 0u) continue;
++                const uint32_t fm = (fmask >> (face * 4u)) & 0xFu;
++                if (fm == 0u) continue;
                  for (uint32_t r = 0; r < 16; r++) {
++                    if ((fm & (1u << (r >> 2))) == 0u) continue;
                      const uint32_t* src = tile + face * 256 + r * 16;
                      const size_t idx = fb.index(tx * 32 + (face & 1) * 16, ty * 32 + (face >> 1) * 16 + r);
+                     if (bit == 0) {
 diff --git a/core/src/tensix/tensix_renderer.h b/core/src/tensix/tensix_renderer.h
-index ba2bae7..0de6021 100644
+index ba2bae7..33f69e9 100644
 --- a/core/src/tensix/tensix_renderer.h
 +++ b/core/src/tensix/tensix_renderer.h
 @@ -13,6 +13,7 @@
@@ -8159,7 +8344,7 @@ index ba2bae7..0de6021 100644
  struct CorePlan {
      tt::tt_metal::CoreCoord core;                      // logical worker core
      std::vector<std::pair<int, int>> tiles;            // (tx, ty)
-+    std::vector<uint8_t> face_masks;                   // optional per-tile 4-bit 16x16 face mask (empty -> 0xF all faces)
++    std::vector<uint16_t> face_masks;                  // optional per-tile 16-bit 16x4 strip mask (empty -> 0xFFFF all strips)
  };
  
  struct DeviceOptions {
@@ -8309,6 +8494,24 @@ index 1f71559..c6b207a 100644
      p_.code.push_back(in);
      return dst4;
  }
+diff --git a/core/tools/ttr_tex_bench.cpp b/core/tools/ttr_tex_bench.cpp
+index a7c3ea4..9149e93 100644
+--- a/core/tools/ttr_tex_bench.cpp
++++ b/core/tools/ttr_tex_bench.cpp
+@@ -146,9 +146,10 @@ bool check_frame(TensixRenderer& renderer, const char* name, const Frame& frame,
+ 
+ int main() {
+     using namespace tt::tt_metal;
+-    const DispatchCoreConfig dcfg = (GetNumAvailableDevices() == 1)
+-                                        ? DispatchCoreConfig{DispatchCoreType::ETH}
+-                                        : DispatchCoreConfig{DispatchCoreType::WORKER};
++    const char* disp = std::getenv("TTR_DISPATCH_CORE");
++    const bool use_eth = disp != nullptr ? (std::strcmp(disp, "eth") == 0) : (GetNumAvailableDevices() == 1);
++    const DispatchCoreConfig dcfg =
++        use_eth ? DispatchCoreConfig{DispatchCoreType::ETH} : DispatchCoreConfig{DispatchCoreType::WORKER};
+     auto mesh = distributed::MeshDevice::create_unit_mesh(
+         0, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, 1, dcfg, {}, 1280 * 1024);
+     TensixRenderer renderer(mesh);
 diff --git a/scripts/build_mesa.sh b/scripts/build_mesa.sh
 index 7cad1a4..5f7c926 100755
 --- a/scripts/build_mesa.sh
