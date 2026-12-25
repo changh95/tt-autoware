@@ -1,5 +1,5 @@
 diff --git a/api/gl/llvmpipe_tensix/lp_tensix.c b/api/gl/llvmpipe_tensix/lp_tensix.c
-index 5757e42..370c28a 100644
+index 5757e42..5ef0de0 100644
 --- a/api/gl/llvmpipe_tensix/lp_tensix.c
 +++ b/api/gl/llvmpipe_tensix/lp_tensix.c
 @@ -19,9 +19,19 @@
@@ -827,9 +827,10 @@ index 5757e42..370c28a 100644
 +   return true;
 +}
 +
-+static bool
+ static bool
+-lower_lvp_tex_handles(struct lp_tensix *t, nir_shader *nir, struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES], unsigned *out_n_vk_tex)
 +query_vk_tex_wh(const struct llvmpipe_context *lp, uint32_t tex_cbuf, uint32_t tex_offset, uint32_t *out_w, uint32_t *out_h)
-+{
+ {
 +   return query_vk_tex_whd(lp, tex_cbuf, tex_offset, out_w, out_h, NULL);
 +}
 +
@@ -956,13 +957,12 @@ index 5757e42..370c28a 100644
 +
 +/* Rewrite lavapipe's bindless 2D / 2D-array / shadow / cubemap / small-3D / txs / txf / txd texture ops into
 + * classic 2D sampler slots 0..15 so nir_to_tgsi emits standard TGSI_OPCODE_TEX/TXL/TXB instructions. */
- static bool
--lower_lvp_tex_handles(struct lp_tensix *t, nir_shader *nir, struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES], unsigned *out_n_vk_tex)
++static bool
 +lower_lvp_tex_handles(struct lp_tensix *t, nir_shader *nir,
 +                      unsigned n_vk_buf, const struct lp_vk_buf_loc *vk_buf,
 +                      struct lp_vk_tex_loc vk_tex[TTR_MAX_TEXTURES],
 +                      unsigned *out_n_vk_tex, struct lp_txs_spec txs_spec[LP_MAX_TXS_SPEC], unsigned *io_n_txs_spec)
- {
++{
 +   struct lp_ttr_prog_cbuf bufs[TTR_MAX_CBUFS];
 +   resolve_vk_bufs(t->lp, n_vk_buf, vk_buf, bufs);
     unsigned n_vk = 0;
@@ -2172,7 +2172,7 @@ index 5757e42..370c28a 100644
  
           nir_builder b = nir_builder_create(impl);
           nir_foreach_block(block, impl) {
-@@ -1449,42 +3116,167 @@ specialize_nir_control_uniforms(struct lp_tensix *t, nir_shader *nir,
+@@ -1449,42 +3116,141 @@ specialize_nir_control_uniforms(struct lp_tensix *t, nir_shader *nir,
        DBG(t, "specialized %u control uniform words", n_spec);
  }
  
@@ -2292,48 +2292,22 @@ index 5757e42..370c28a 100644
 -         return t->shaders[i].prog;
 +   const uint64_t gp_t0 = t->prof ? lp_ttr_now_ns() : 0;
 +   const unsigned bucket = fs->no & (LP_SHADER_HASH_BUCKETS - 1u);
-+   const struct lp_shader_cache_entry *prev_same = NULL;
 +   for (int16_t idx = t->shader_head[bucket]; idx >= 0; idx = t->shader_next[idx]) {
 +      const struct lp_shader_cache_entry *e = &t->shaders[idx];
-+      if (e->no == fs->no) {
-+         if (txs_sizes_match(t->lp, e->n_vk_buf, e->vk_buf, e->n_txs_spec, e->txs_spec) &&
-+             spec_values_match(t->lp, e->n_vk_buf, e->vk_buf, e->n_spec, e->spec_loc, e->spec_val)) {
-+            if (t->prof) { t->p_prog_hits++; t->p_get_prog_ns += lp_ttr_now_ns() - gp_t0; }
-+            *why = e->why;
-+            if (out_n_vk_tex) *out_n_vk_tex = e->n_vk_tex;
-+            if (out_vk_tex) *out_vk_tex = e->vk_tex;
-+            if (out_n_vk_buf) *out_n_vk_buf = e->n_vk_buf;
-+            if (out_vk_buf) *out_vk_buf = e->vk_buf;
-+            if (out_n_virt_in) *out_n_virt_in = e->n_virt_in;
-+            if (out_virt_base_in) *out_virt_base_in = e->virt_base_in;
-+            if (out_virt_in) *out_virt_in = e->virt_in;
-+            if (out_flat_prog) *out_flat_prog = e->flat_prog;
-+            return e->prog;
-+         }
-+         prev_same = e;
-+      }
-+   }
-+   if (t->prof && t->frames >= 40 && t->frames < 55) {
-+      if (prev_same) {
-+         struct lp_ttr_prog_cbuf bufs[TTR_MAX_CBUFS];
-+         resolve_vk_bufs(t->lp, prev_same->n_vk_buf, prev_same->vk_buf, bufs);
-+         int diff_k = -1;
-+         uint32_t cur_v = 0;
-+         for (unsigned k = 0; k < prev_same->n_spec; k++) {
-+            const unsigned s = prev_same->spec_loc[k].slot;
-+            const uint32_t woff = prev_same->spec_loc[k].word_off;
-+            if (s < TTR_MAX_CBUFS && bufs[s].data && (size_t)(woff + 1u) * 4u <= bufs[s].bytes)
-+               memcpy(&cur_v, &bufs[s].data[woff], 4);
-+            if (cur_v != prev_same->spec_val[k]) { diff_k = (int)k; break; }
-+         }
-+         fprintf(stderr, "[LP_MISS] fs=%u prev_why=%s n_spec=%u n_txs=%u txs_ok=%d diff_k=%d(slot=%u off=0x%x %08x->%08x)\n",
-+                 fs->no, prev_same->why ? prev_same->why : "OK", prev_same->n_spec, prev_same->n_txs_spec,
-+                 txs_sizes_match(t->lp, prev_same->n_vk_buf, prev_same->vk_buf, prev_same->n_txs_spec, prev_same->txs_spec) ? 1 : 0,
-+                 diff_k, diff_k >= 0 ? prev_same->spec_loc[diff_k].slot : 0u,
-+                 diff_k >= 0 ? prev_same->spec_loc[diff_k].word_off * 4u : 0u,
-+                 diff_k >= 0 ? prev_same->spec_val[diff_k] : 0u, cur_v);
-+      } else {
-+         fprintf(stderr, "[LP_MISS] fs=%u NEW (cache_sz=%u)\n", fs->no, t->n_shaders);
++      if (e->no == fs->no &&
++          txs_sizes_match(t->lp, e->n_vk_buf, e->vk_buf, e->n_txs_spec, e->txs_spec) &&
++          spec_values_match(t->lp, e->n_vk_buf, e->vk_buf, e->n_spec, e->spec_loc, e->spec_val)) {
++         if (t->prof) { t->p_prog_hits++; t->p_get_prog_ns += lp_ttr_now_ns() - gp_t0; }
++         *why = e->why;
++         if (out_n_vk_tex) *out_n_vk_tex = e->n_vk_tex;
++         if (out_vk_tex) *out_vk_tex = e->vk_tex;
++         if (out_n_vk_buf) *out_n_vk_buf = e->n_vk_buf;
++         if (out_vk_buf) *out_vk_buf = e->vk_buf;
++         if (out_n_virt_in) *out_n_virt_in = e->n_virt_in;
++         if (out_virt_base_in) *out_virt_base_in = e->virt_base_in;
++         if (out_virt_in) *out_virt_in = e->virt_in;
++         if (out_flat_prog) *out_flat_prog = e->flat_prog;
++         return e->prog;
        }
     }
     const char *reason = NULL;
@@ -2355,7 +2329,7 @@ index 5757e42..370c28a 100644
     memset(spec_loc, 0, sizeof spec_loc);
     memset(spec_val, 0, sizeof spec_val);
     if (!fs->base.ir.nir) {
-@@ -1499,6 +3291,9 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
+@@ -1499,6 +3265,9 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
        NIR_PASS(_, clone, nir_lower_global_vars_to_local);
        NIR_PASS(_, clone, nir_lower_vars_to_ssa);
        lower_lvp_buf_handles(clone, vk_buf, &n_vk_buf);
@@ -2365,7 +2339,7 @@ index 5757e42..370c28a 100644
        bool need_spec = false;
        nir_foreach_function_impl(impl, clone) {
           if (cf_list_needs_spec(&impl->body))
-@@ -1506,13 +3301,50 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
+@@ -1506,13 +3275,50 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
        }
        if (need_spec)
           specialize_nir_control_uniforms(t, clone, n_vk_buf, vk_buf, spec_loc, spec_val, &n_spec);
@@ -2417,7 +2391,7 @@ index 5757e42..370c28a 100644
           NIR_PASS(_, clone, nir_opt_cse);
           {
              const nir_move_options sink_opts =
-@@ -1527,6 +3359,7 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
+@@ -1527,6 +3333,7 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
              if (t->debug_tgsi)
                 nir_print_shader(clone, stderr);
              ralloc_free(clone);
@@ -2425,7 +2399,7 @@ index 5757e42..370c28a 100644
           } else {
              if (t->debug_tgsi)
                 nir_print_shader(clone, stderr);
-@@ -1540,17 +3373,46 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
+@@ -1540,17 +3347,46 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
                    reason = "passthrough";
                 } else {
                    prog = lp_ttr_prog_translate_ex(tok, &reason, true);
@@ -2474,7 +2448,7 @@ index 5757e42..370c28a 100644
     t->shaders[slot].why = reason;
     t->shaders[slot].n_vk_tex = n_vk_tex;
     memcpy(t->shaders[slot].vk_tex, vk_tex, sizeof vk_tex);
-@@ -1559,9 +3421,13 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
+@@ -1559,9 +3395,13 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
     t->shaders[slot].n_virt_in = n_virt_in;
     t->shaders[slot].virt_base_in = virt_base_in;
     memcpy(t->shaders[slot].virt_in, virt_in, sizeof virt_in);
@@ -2488,7 +2462,7 @@ index 5757e42..370c28a 100644
     *why = reason;
     if (out_n_vk_tex) *out_n_vk_tex = n_vk_tex;
     if (out_vk_tex) *out_vk_tex = t->shaders[slot].vk_tex;
-@@ -1570,6 +3436,13 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
+@@ -1570,6 +3410,13 @@ get_program(struct lp_tensix *t, const struct lp_fragment_shader *fs, const char
     if (out_n_virt_in) *out_n_virt_in = n_virt_in;
     if (out_virt_base_in) *out_virt_base_in = virt_base_in;
     if (out_virt_in) *out_virt_in = t->shaders[slot].virt_in;
@@ -2502,7 +2476,7 @@ index 5757e42..370c28a 100644
     return prog;
  }
  
-@@ -1630,7 +3503,11 @@ wrap_mode_ok(unsigned wrap, uint32_t *out)
+@@ -1630,7 +3477,11 @@ wrap_mode_ok(unsigned wrap, uint32_t *out)
  {
     switch (wrap) {
     case PIPE_TEX_WRAP_REPEAT: *out = TTR_WRAP_REPEAT; return true;
@@ -2515,7 +2489,7 @@ index 5757e42..370c28a 100644
     case PIPE_TEX_WRAP_MIRROR_REPEAT: *out = TTR_WRAP_MIRROR; return true;
     default: return false;
     }
-@@ -1639,29 +3516,26 @@ wrap_mode_ok(unsigned wrap, uint32_t *out)
+@@ -1639,29 +3490,26 @@ wrap_mode_ok(unsigned wrap, uint32_t *out)
  static bool
  filter_mode_ok(unsigned min_f, unsigned mag_f, uint32_t *out)
  {
@@ -2555,7 +2529,7 @@ index 5757e42..370c28a 100644
     switch (f) {
     case PIPE_FORMAT_R8G8B8A8_UNORM: bpp = 4; break;
     case PIPE_FORMAT_R8G8B8X8_UNORM: bpp = 4; ch[3] = 5; break;
-@@ -1690,6 +3564,21 @@ tex_format_swizzle_ok(enum pipe_format f, unsigned swz_r, unsigned swz_g, unsign
+@@ -1690,6 +3538,21 @@ tex_format_swizzle_ok(enum pipe_format f, unsigned swz_r, unsigned swz_g, unsign
     case PIPE_FORMAT_R10G10B10A2_UNORM: bpp = 10; ch[0] = 0; ch[1] = 1; ch[2] = 2; ch[3] = 3; break;
     case PIPE_FORMAT_R16G16B16A16_FLOAT: bpp = 160; ch[0] = 0; ch[1] = 1; ch[2] = 2; ch[3] = 3; break;
     case PIPE_FORMAT_R11G11B10_FLOAT: bpp = 110; ch[0] = 0; ch[1] = 1; ch[2] = 2; ch[3] = 5; break;
@@ -2577,7 +2551,7 @@ index 5757e42..370c28a 100644
     default:
        return false;
     }
-@@ -1715,6 +3604,7 @@ tex_format_swizzle_ok(enum pipe_format f, unsigned swz_r, unsigned swz_g, unsign
+@@ -1715,6 +3578,7 @@ tex_format_swizzle_ok(enum pipe_format f, unsigned swz_r, unsigned swz_g, unsign
     }
     *out_bpp = bpp;
     *out_srgb = srgb;
@@ -2585,7 +2559,7 @@ index 5757e42..370c28a 100644
     return true;
  }
  
-@@ -1736,10 +3626,15 @@ cbuf_ptr_checked(const struct llvmpipe_context *lp, unsigned cb_idx, uint32_t of
+@@ -1736,10 +3600,15 @@ cbuf_ptr_checked(const struct llvmpipe_context *lp, unsigned cb_idx, uint32_t of
  static bool
  mip_filter_ok(unsigned mf, uint32_t *out)
  {
@@ -2602,7 +2576,7 @@ index 5757e42..370c28a 100644
     default: return false;
     }
  }
-@@ -1775,14 +3670,235 @@ compare_func_ok(unsigned pf, uint8_t *out)
+@@ -1775,14 +3644,235 @@ compare_func_ok(unsigned pf, uint8_t *out)
     }
  }
  
@@ -2838,7 +2812,7 @@ index 5757e42..370c28a 100644
     for (unsigned k = 0; k < prog->n_samplers; k++) {
        struct lp_resolved_tex *rt = &t->draw_tex[k];
        memset(rt, 0, sizeof *rt);
-@@ -1791,36 +3907,87 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
+@@ -1791,36 +3881,87 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
           if (slot >= n_vk_tex)
              return "texture slot out of range";
           const struct lp_vk_tex_loc *loc = &vk_tex[slot];
@@ -2942,7 +2916,7 @@ index 5757e42..370c28a 100644
                 return "unsupported shadow texture format or state";
              }
              rt->is_shadow = true;
-@@ -1833,10 +4000,35 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
+@@ -1833,10 +3974,35 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
              rt->height = th;
              rt->stride = rt->level_strides[0];
              rt->res = NULL;
@@ -2980,7 +2954,7 @@ index 5757e42..370c28a 100644
                 DBG(t, "array tex refused: fmt=%s target=%u depth=%u", util_format_name(st->format), st->target, dyn->depth);
                 return "unsupported array texture format or target";
              }
-@@ -1860,12 +4052,19 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
+@@ -1860,12 +4026,19 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
              rt->lod_bias = 0.0f;
              rt->res = NULL;
           } else {
@@ -3003,7 +2977,7 @@ index 5757e42..370c28a 100644
              const uint32_t avail_levels = (rt->mip_filter == TTR_MIP_NONE) ? 1u : (last_lvl - first_lvl + 1u);
              rt->n_levels = avail_levels > TTR_MAX_MIP_LEVELS ? TTR_MAX_MIP_LEVELS : avail_levels;
              for (uint32_t l = 0; l < rt->n_levels; l++) {
-@@ -1877,9 +4076,9 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
+@@ -1877,9 +4050,9 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
              rt->width = tw;
              rt->height = th;
              rt->stride = rt->level_strides[0];
@@ -3016,7 +2990,7 @@ index 5757e42..370c28a 100644
              rt->res = NULL;
           }
        } else {
-@@ -1894,13 +4093,18 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
+@@ -1894,13 +4067,18 @@ resolve_draw_textures(struct lp_tensix *t, const struct lp_ttr_prog *prog,
           if (sv->target != PIPE_TEXTURE_2D || sv->texture->nr_samples > 1 ||
               sv->u.tex.first_layer != sv->u.tex.last_layer ||
               !tex_format_swizzle_ok(sv->format, sv->swizzle_r, sv->swizzle_g, sv->swizzle_b, sv->swizzle_a,
@@ -3037,7 +3011,7 @@ index 5757e42..370c28a 100644
              return "unsupported sampler state";
           if (!wrap_mode_ok(ss->wrap_s, &rt->wrap_s) || !wrap_mode_ok(ss->wrap_t, &rt->wrap_t) ||
               !filter_mode_ok(ss->min_img_filter, ss->mag_img_filter, &rt->filter) ||
-@@ -1982,12 +4186,15 @@ state_refused(struct lp_tensix *t)
+@@ -1982,12 +4160,15 @@ state_refused(struct lp_tensix *t)
     struct lp_setup_context *setup = t->setup;
     const struct pipe_framebuffer_state *fb = &lp->framebuffer;
     if (!framebuffer_surfaces_ok(lp)) {
@@ -3059,7 +3033,7 @@ index 5757e42..370c28a 100644
        return "framebuffer format or size";
     }
     if (lp->gs || lp->tes || lp->tcs || lp->num_so_targets > 0)
-@@ -2058,8 +4265,20 @@ state_refused(struct lp_tensix *t)
+@@ -2058,8 +4239,20 @@ state_refused(struct lp_tensix *t)
     if (has_color && b->rt[0].colormask != 0xf && b->rt[0].colormask != 0x0)
        return "partial colour channel write mask";
     const struct pipe_depth_stencil_alpha_state *ds = lp->depth_stencil;
@@ -3081,7 +3055,7 @@ index 5757e42..370c28a 100644
     ttr_state st = {TTR_DEPTH_ALWAYS, 0, TTR_BLEND_NONE};
     if (ds->depth_enabled) {
        st.depth_write = ds->depth_writemask;
-@@ -2115,6 +4334,11 @@ state_refused(struct lp_tensix *t)
+@@ -2115,6 +4308,11 @@ state_refused(struct lp_tensix *t)
           t->draw_has_blend_ex = true;
        }
     }
@@ -3093,7 +3067,7 @@ index 5757e42..370c28a 100644
     t->draw_state = st;
     t->own_state = !(st.depth_func == TTR_DEPTH_LESS && st.depth_write && st.blend == TTR_BLEND_NONE &&
                      t->draw_color_write && !t->draw_has_blend_ex);
-@@ -2156,13 +4380,16 @@ state_refused(struct lp_tensix *t)
+@@ -2156,13 +4354,16 @@ state_refused(struct lp_tensix *t)
     const struct lp_vk_tex_loc *vk_tex = NULL;
     const struct lp_vk_buf_loc *vk_buf = NULL;
     const struct lp_virt_in *virt_in = NULL;
@@ -3111,7 +3085,7 @@ index 5757e42..370c28a 100644
     if (!prog) {
        if (!why || strcmp(why, "passthrough") != 0)
           return why ? why : "fragment shader";
-@@ -2198,6 +4425,14 @@ state_refused(struct lp_tensix *t)
+@@ -2198,6 +4399,14 @@ state_refused(struct lp_tensix *t)
              t->input_virt_mask[i] = 0;
              continue;
           }
@@ -3126,7 +3100,7 @@ index 5757e42..370c28a 100644
           if (vi->src_input >= fs->info.base.num_inputs)
              return "fragment shader input out of range";
           t->input_slot[i] = fs->inputs[vi->src_input].src_index;
-@@ -2220,9 +4455,21 @@ state_refused(struct lp_tensix *t)
+@@ -2220,9 +4429,21 @@ state_refused(struct lp_tensix *t)
        if (mode != LP_INTERP_PERSPECTIVE && mode != LP_INTERP_LINEAR && mode != LP_INTERP_CONSTANT && mode != LP_INTERP_FACING)
           return "fragment input interpolation mode";
     }
@@ -3149,7 +3123,7 @@ index 5757e42..370c28a 100644
     if (tex_why)
        return tex_why;
     t->shaded = true;
-@@ -2397,11 +4644,12 @@ flush_frame(struct lp_tensix *t)
+@@ -2397,11 +4618,12 @@ flush_frame(struct lp_tensix *t)
     const int dfmt = t->zbuf ? depth_target_format(t->zformat) : -1;
     if ((t->cbuf && !color_format_ok(t->cformat, &rs, &has_alpha, &tfmt)) || (t->zbuf && dfmt < 0)) {
        fprintf(stderr, "tensix: the surface format is not supported; frame dropped\n");
@@ -3164,7 +3138,7 @@ index 5757e42..370c28a 100644
     const bool need_clear_stencil = t->zbuf != NULL && t->has_stencil_clear && format_has_stencil(t->zformat);
     const bool partial_color = t->cbuf && (t->origin_x != 0 || t->origin_y != 0 ||
                                            t->width < u_minify(t->cbuf->width0, t->clevel) ||
-@@ -2413,16 +4661,42 @@ flush_frame(struct lp_tensix *t)
+@@ -2413,16 +4635,42 @@ flush_frame(struct lp_tensix *t)
                        : NULL;
     if ((!t->cbuf || dst) && (zdst || (!need_device_depth && !need_clear_depth && !need_clear_stencil))) {
        const uint32_t flags = (rs != 0 ? TTR_OUT_SWAP_RB : 0) | (has_alpha ? 0 : TTR_OUT_OPAQUE) |
@@ -3210,7 +3184,7 @@ index 5757e42..370c28a 100644
              fprintf(stderr, "tensix: frame failed: %s\n", t->api.last_error());
           } else {
              if (need_clear_depth)
-@@ -2448,6 +4722,7 @@ flush_frame(struct lp_tensix *t)
+@@ -2448,6 +4696,7 @@ flush_frame(struct lp_tensix *t)
        llvmpipe_resource_unmap(t->zbuf, t->zlevel, t->zfirst);
     if (dst)
        llvmpipe_resource_unmap(t->cbuf, t->clevel, t->cfirst);
@@ -3218,7 +3192,7 @@ index 5757e42..370c28a 100644
  }
  
  /* ---- the hooks ----------------------------------------------------------------------------------------------- */
-@@ -2461,9 +4736,12 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth,
+@@ -2461,9 +4710,12 @@ begin_frame_state(struct lp_tensix *t, const float color[4], float depth,
     struct llvmpipe_context *lp = t->lp;
     t->state = FRAME_CLEARED;
     t->loaded = loaded;
@@ -3231,7 +3205,7 @@ index 5757e42..370c28a 100644
     t->nverts = 0;
     for (int i = 0; i < 4; i++)
        t->clear_color[i] = color[i];
-@@ -2510,6 +4788,10 @@ lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double
+@@ -2510,6 +4762,10 @@ lp_tensix_clear(struct lp_tensix *t, const union pipe_color_union *color, double
     DBG(t, "clear taken: %ux%u, colour format %d, depth format %d", lp->framebuffer.width, lp->framebuffer.height,
         has_color ? (int)lp->framebuffer.cbufs[0].format : -1, (int)lp->framebuffer.zsbuf.format);
     /* Everything drawn before this clear is overwritten by it: an open frame is dropped, not rendered. */
@@ -3242,7 +3216,7 @@ index 5757e42..370c28a 100644
     const float zero_c[4] = {0, 0, 0, 1};
     const bool clear_s = (flags & PIPE_CLEAR_STENCIL) != 0 && has_stencil;
     begin_frame_state(t, has_color ? color->f : zero_c, has_depth ? (float)depth : 1.0f, stencil, clear_s, false,
-@@ -2686,14 +4968,23 @@ open_loaded_frame(struct lp_tensix *t)
+@@ -2686,14 +4942,23 @@ open_loaded_frame(struct lp_tensix *t)
     int tfmt = TTR_TARGET_RGBA8;
     const struct pipe_framebuffer_state *fb = &lp->framebuffer;
     const bool has_color = fb->nr_cbufs == 1 && fb->cbufs[0].texture != NULL;
@@ -3271,7 +3245,7 @@ index 5757e42..370c28a 100644
     if (has_color && !color_format_ok(fb->cbufs[0].format, &rs, &has_alpha, &tfmt))
        return;
     const int dfmt = fb->zsbuf.texture ? depth_target_format(fb->zsbuf.format) : -1;
-@@ -2702,11 +4993,14 @@ open_loaded_frame(struct lp_tensix *t)
+@@ -2702,11 +4967,14 @@ open_loaded_frame(struct lp_tensix *t)
     const uint32_t ox = t->pending_ox, oy = t->pending_oy, rw = t->pending_rw, rh = t->pending_rh;
     t->load_attempts++;
  
@@ -3286,7 +3260,7 @@ index 5757e42..370c28a 100644
  
     bool ok = !has_color;
     float color[4] = {0, 0, 0, 1}, depth = 1.0f;
-@@ -2714,7 +5008,9 @@ open_loaded_frame(struct lp_tensix *t)
+@@ -2714,7 +4982,9 @@ open_loaded_frame(struct lp_tensix *t)
        const uint8_t *c = llvmpipe_resource_map(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer, LP_TEX_USAGE_READ);
        if (c) {
           const size_t stride = llvmpipe_resource_stride(fb->cbufs[0].texture, fb->cbufs[0].level);
@@ -3297,7 +3271,7 @@ index 5757e42..370c28a 100644
           const uint8_t *csub = c + (size_t)oy * stride + (size_t)ox * cbpp;
           if (fb->cbufs[0].format == PIPE_FORMAT_R10G10B10A2_UNORM) {
              uint32_t w;
-@@ -2725,6 +5021,20 @@ open_loaded_frame(struct lp_tensix *t)
+@@ -2725,6 +4995,20 @@ open_loaded_frame(struct lp_tensix *t)
                 color[3] = (float)((w >> 30) & 0x3u) / 3.0f;
                 ok = true;
              }
@@ -3318,7 +3292,7 @@ index 5757e42..370c28a 100644
           } else if (tfmt == TTR_TARGET_RGBA16F) {
              uint64_t w64;
              if (uniform_surface64(csub, stride, rw, rh, &w64)) {
-@@ -2755,6 +5065,7 @@ open_loaded_frame(struct lp_tensix *t)
+@@ -2755,6 +5039,7 @@ open_loaded_frame(struct lp_tensix *t)
           llvmpipe_resource_unmap(fb->cbufs[0].texture, fb->cbufs[0].level, fb->cbufs[0].first_layer);
        }
     }
@@ -3326,7 +3300,7 @@ index 5757e42..370c28a 100644
     if (ok && fb->zsbuf.texture) {
        ok = false;
        const uint8_t *z = llvmpipe_resource_map(fb->zsbuf.texture, fb->zsbuf.level, fb->zsbuf.first_layer, LP_TEX_USAGE_READ);
-@@ -2767,19 +5078,32 @@ open_loaded_frame(struct lp_tensix *t)
+@@ -2767,19 +5052,32 @@ open_loaded_frame(struct lp_tensix *t)
                                                                                              : 0xffffffffu;
           const uint8_t *zsub = z + (size_t)oy * zstride + (size_t)ox * bytes;
           uint32_t w;
@@ -3363,12 +3337,10 @@ index 5757e42..370c28a 100644
     t->loads++;
  }
  
-@@ -2831,15 +5155,178 @@ refuse(struct lp_tensix *t, const char *why)
+@@ -2831,15 +5129,176 @@ refuse(struct lp_tensix *t, const char *why)
        fprintf(stderr, "tensix: draw handled by llvmpipe: %s\n", why);
        t->logged_unsupported = true;
     }
-+   if (t->prof && t->frames >= 40 && t->frames < 55 && t->state == FRAME_OPEN)
-+      fprintf(stderr, "[LP_FALLBACK] fs=%u why=%s\n", t->lp->fs ? t->lp->fs->no : 0u, why ? why : "null");
 +   const bool block_after = (t->state == FRAME_OPEN) || (t->state == FRAME_CLEARED && t->loaded);
     if (t->state == FRAME_OPEN)
        t->fallbacks++;
@@ -3544,7 +3516,7 @@ index 5757e42..370c28a 100644
  static const char *
  register_shader(struct lp_tensix *t)
  {
-@@ -2860,8 +5347,11 @@ register_shader(struct lp_tensix *t)
+@@ -2860,8 +5319,11 @@ register_shader(struct lp_tensix *t)
        }
        for (unsigned k = 0; k < t->draw_n_vk_buf && k + 1 < TTR_MAX_CBUFS; k++) {
           const struct lp_vk_buf_loc *loc = &t->draw_vk_buf[k];
@@ -3557,7 +3529,7 @@ index 5757e42..370c28a 100644
           if (!bd || !bd->jit.f)
              return "missing uniform or storage buffer descriptor";
           bufs[k + 1].data = bd->jit.f;
-@@ -2892,15 +5382,15 @@ register_shader(struct lp_tensix *t)
+@@ -2892,15 +5354,15 @@ register_shader(struct lp_tensix *t)
     }
     const uint32_t *code_ptr = p->code;
     uint32_t patched_code[TTR_MAX_INSTRUCTIONS * 4];
@@ -3575,7 +3547,7 @@ index 5757e42..370c28a 100644
                  e->is_array == rt->is_array && e->is_shadow == rt->is_shadow && e->shadow_func == rt->shadow_func &&
                  e->wrap_s == rt->wrap_s && e->wrap_t == rt->wrap_t && e->filter == rt->filter &&
                  e->mip_filter == rt->mip_filter && e->n_levels == rt->n_levels &&
-@@ -2913,14 +5403,17 @@ register_shader(struct lp_tensix *t)
+@@ -2913,14 +5375,17 @@ register_shader(struct lp_tensix *t)
              map_slot[k] = (uint32_t)found;
              continue;
           }
@@ -3594,7 +3566,7 @@ index 5757e42..370c28a 100644
           if (identity_rgba8) {
              uint32_t mw = rt->width, mh = rt->height;
              for (uint32_t l = 0; l < nl; l++) {
-@@ -2932,6 +5425,22 @@ register_shader(struct lp_tensix *t)
+@@ -2932,6 +5397,22 @@ register_shader(struct lp_tensix *t)
                    mh = mh > 1u ? mh >> 1 : 1u;
                 }
              }
@@ -3617,7 +3589,7 @@ index 5757e42..370c28a 100644
           } else {
              size_t total_need = 0;
              uint32_t mw = rt->width, mh = rt->height;
-@@ -3056,7 +5565,7 @@ register_shader(struct lp_tensix *t)
+@@ -3056,7 +5537,7 @@ register_shader(struct lp_tensix *t)
           const uint32_t tflags = (all_borrow ? TTR_TEX_BORROW : 0u) | (rt->srgb ? TTR_TEX_SRGB : 0u) |
                                   (rt->is_array ? TTR_TEX_ARRAY : 0u) |
                                   (rt->is_shadow ? (TTR_TEX_SHADOW | ((uint32_t)rt->shadow_func << TTR_TEX_COMPARE_SHIFT)) : 0u);
@@ -3626,7 +3598,7 @@ index 5757e42..370c28a 100644
           uint32_t fid;
           if (nl > 1u && rt->mip_filter != TTR_MIP_NONE) {
              const ttr_texture_mips_desc md = {rt->mip_filter, rt->min_lod, rt->max_lod, rt->lod_bias, nl, lvl_ptrs, lvl_strides};
-@@ -3068,7 +5577,7 @@ register_shader(struct lp_tensix *t)
+@@ -3068,7 +5549,7 @@ register_shader(struct lp_tensix *t)
              return "failed to register texture in frame";
           struct lp_frame_tex_entry *e = &t->frame_tex[t->frame_n_tex++];
           e->pixels = rt->pixels; e->width = rt->width; e->height = rt->height; e->stride = rt->stride;
@@ -3635,7 +3607,7 @@ index 5757e42..370c28a 100644
           e->is_array = rt->is_array; e->is_shadow = rt->is_shadow; e->shadow_func = rt->shadow_func;
           e->wrap_s = rt->wrap_s; e->wrap_t = rt->wrap_t; e->filter = rt->filter;
           e->mip_filter = rt->mip_filter; e->n_levels = rt->n_levels;
-@@ -3076,6 +5585,24 @@ register_shader(struct lp_tensix *t)
+@@ -3076,12 +5557,30 @@ register_shader(struct lp_tensix *t)
           e->res = rt->res; e->frame_id = fid;
           map_slot[k] = fid;
        }
@@ -3660,7 +3632,15 @@ index 5757e42..370c28a 100644
        memcpy(patched_code, p->code, p->n_instr * 4 * sizeof(uint32_t));
        for (uint32_t n = 0; n < p->n_instr; n++) {
           if ((patched_code[4 * n] & 0xFFu) == TTR_OP_TEX) {
-@@ -3090,6 +5617,16 @@ register_shader(struct lp_tensix *t)
+-            const uint32_t s = patched_code[4 * n + 3] & 0xFu;
++            const uint32_t s = TTR_TEX_SAMPLER(patched_code[4 * n + 3]);
+             if (s < t->draw_n_tex)
+-               patched_code[4 * n + 3] = (patched_code[4 * n + 3] & ~0xFu) | map_slot[s];
++               patched_code[4 * n + 3] = TTR_TEX_PACK_W3(map_slot[s], TTR_TEX_LOD_OP(patched_code[4 * n + 3]));
+          }
+       }
+       code_ptr = patched_code;
+@@ -3090,6 +5589,16 @@ register_shader(struct lp_tensix *t)
     t->shader_id = t->api.frame_shader(t->ctx, &desc);
     if (!t->shader_id)
        return "fragment shader program does not fit the frame";
@@ -3677,7 +3657,7 @@ index 5757e42..370c28a 100644
     return NULL;
  }
  
-@@ -3109,7 +5646,12 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
+@@ -3109,7 +5618,12 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
        return false;
     }
     if (t->state == FRAME_CLEARED) {
@@ -3690,7 +3670,7 @@ index 5757e42..370c28a 100644
           fprintf(stderr, "tensix: frame_begin failed: %s\n", t->api.last_error());
           t->state = FRAME_NONE;
           return false;
-@@ -3125,7 +5667,9 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
+@@ -3125,7 +5639,9 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
     }
     /* The first triangle of a draw (or of a changed fragment shader or state): the batch of the previous one goes to the frame. */
     if (!t->batch_open) {
@@ -3700,7 +3680,7 @@ index 5757e42..370c28a 100644
        if (!why && t->draw_has_blend_ex && t->api.frame_set_blend_ex(t->ctx, &t->draw_blend_ex) != 0)
           why = "too many custom blend states in frame";
        if (why) {
-@@ -3169,12 +5713,25 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
+@@ -3169,12 +5685,25 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
           t->attrs = REALLOC(t->attrs, old_cap * sizeof(float), t->attrs_cap * sizeof(float));
        }
     }
@@ -3727,7 +3707,7 @@ index 5757e42..370c28a 100644
        o->rhw = p[3];
        if (t->shaded) {
           float *a = &t->attrs[t->nverts * (size_t)t->prog->num_inputs];
-@@ -3183,6 +5740,8 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
+@@ -3183,6 +5712,8 @@ lp_tensix_tri(struct lp_tensix *t, const float (*v0)[4], const float (*v1)[4], c
                 a[i] = t->prog->map[i].comp == 0 ? (front ? 1.0f : -1.0f) : 0.0f;
              } else if (t->input_virt_op[i] == LP_VIRT_FACE) {
                 a[i] = front ? 1.0f : 0.0f;
@@ -3736,8 +3716,421 @@ index 5757e42..370c28a 100644
              } else if (t->input_virt_op[i] != LP_VIRT_NONE) {
                 uint32_t raw;
                 memcpy(&raw, &vprovoke[t->input_slot[i]][t->input_virt_comp[i]], 4);
+diff --git a/api/gl/patches/0003-lavapipe-ue58-compat.patch b/api/gl/patches/0003-lavapipe-ue58-compat.patch
+new file mode 100644
+index 0000000..8d68537
+--- /dev/null
++++ b/api/gl/patches/0003-lavapipe-ue58-compat.patch
+@@ -0,0 +1,136 @@
++diff --git a/src/gallium/frontends/lavapipe/lvp_device.c b/src/gallium/frontends/lavapipe/lvp_device.c
++index d40223f..ec99d25 100644
++--- a/src/gallium/frontends/lavapipe/lvp_device.c
+++++ b/src/gallium/frontends/lavapipe/lvp_device.c
++@@ -48,6 +48,8 @@
++ #include "util/timespec.h"
++ #include "util/ptralloc.h"
++ #include "nir.h"
+++#include <stdlib.h>
+++#include <string.h>
++ #include "nir_builder.h"
++ 
++ #ifdef HAVE_MALLINFO2
++@@ -979,6 +981,11 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
++    struct lvp_instance *instance = (struct lvp_instance *)device->vk.instance;
++ 
++    int texel_buffer_alignment = device->pscreen->caps.texture_buffer_offset_alignment;
+++   const char *ttr_vk_device_type = getenv("TTR_VK_DEVICE_TYPE");
+++   VkPhysicalDeviceType dev_type =
+++      (ttr_vk_device_type && strcmp(ttr_vk_device_type, "discrete") == 0)
+++         ? VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+++         : VK_PHYSICAL_DEVICE_TYPE_CPU;
++ 
++    *p = (struct vk_properties) {
++       /* Vulkan 1.0 */
++@@ -986,7 +993,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
++       .driverVersion = vk_get_driver_version(),
++       .vendorID = VK_VENDOR_ID_MESA,
++       .deviceID = 0,
++-      .deviceType = VK_PHYSICAL_DEVICE_TYPE_CPU,
+++      .deviceType = dev_type,
++       .maxImageDimension1D                      = device->pscreen->caps.max_texture_2d_size,
++       .maxImageDimension2D                      = device->pscreen->caps.max_texture_2d_size,
++       .maxImageDimension3D                      = (1 << device->pscreen->caps.max_texture_3d_levels),
++@@ -994,7 +1001,7 @@ lvp_get_properties(const struct lvp_physical_device *device, struct vk_propertie
++       .maxImageArrayLayers                      = device->pscreen->caps.max_texture_array_layers,
++       .maxTexelBufferElements                   = device->pscreen->caps.max_texel_buffer_elements,
++       .maxUniformBufferRange                    = MIN_SHADER_CAP(device->pscreen, max_const_buffer0_size),
++-      .maxStorageBufferRange                    = device->pscreen->caps.max_shader_buffer_size,
+++      .maxStorageBufferRange                    = (1u << 31),
++       .maxPushConstantsSize                     = MAX_PUSH_CONSTANTS_SIZE,
++       .maxMemoryAllocationCount                 = UINT32_MAX,
++       .maxSamplerAllocationCount                = 32 * 1024,
++@@ -1792,8 +1799,19 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceMemoryProperties(
++    VkPhysicalDevice                            physicalDevice,
++    VkPhysicalDeviceMemoryProperties*           pMemoryProperties)
++ {
++-   pMemoryProperties->memoryTypeCount = 1;
+++   pMemoryProperties->memoryTypeCount = 3;
++    pMemoryProperties->memoryTypes[0] = (VkMemoryType) {
+++      .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+++      .heapIndex = 0,
+++   };
+++   pMemoryProperties->memoryTypes[1] = (VkMemoryType) {
+++      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+++      .heapIndex = 0,
+++   };
+++   pMemoryProperties->memoryTypes[2] = (VkMemoryType) {
++       .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++@@ -1855,7 +1873,7 @@ lvp_GetMemoryHostPointerPropertiesEXT(
++ {
++    switch (handleType) {
++    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT: {
++-      pMemoryHostPointerProperties->memoryTypeBits = 1;
+++      pMemoryHostPointerProperties->memoryTypeBits = 0x7;
++       return VK_SUCCESS;
++    }
++    default:
++@@ -2416,7 +2434,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDeviceBufferMemoryRequirements(
++     const VkDeviceBufferMemoryRequirements*     pInfo,
++     VkMemoryRequirements2*                      pMemoryRequirements)
++ {
++-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
+++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x7;
++    pMemoryRequirements->memoryRequirements.alignment = 64;
++ 
++    if (pInfo->pCreateInfo->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
++@@ -2444,7 +2462,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetDeviceImageMemoryRequirements(
++     const VkDeviceImageMemoryRequirements*     pInfo,
++     VkMemoryRequirements2*                      pMemoryRequirements)
++ {
++-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
+++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x7;
++    pMemoryRequirements->memoryRequirements.alignment = 0;
++    pMemoryRequirements->memoryRequirements.size = 0;
++ 
++@@ -2491,9 +2509,9 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetBufferMemoryRequirements(
++     *    only if the memory type `i` in the VkPhysicalDeviceMemoryProperties
++     *    structure for the physical device is supported.
++     *
++-    * We support exactly one memory type.
+++    * We support all three memory types backed by heap 0.
++     */
++-   pMemoryRequirements->memoryTypeBits = 1;
+++   pMemoryRequirements->memoryTypeBits = 0x7;
++ 
++    pMemoryRequirements->size = buffer->total_size;
++ }
++@@ -2526,7 +2544,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetImageMemoryRequirements(
++    VkMemoryRequirements*                       pMemoryRequirements)
++ {
++    VK_FROM_HANDLE(lvp_image, image, _image);
++-   pMemoryRequirements->memoryTypeBits = 1;
+++   pMemoryRequirements->memoryTypeBits = 0x7;
++ 
++    pMemoryRequirements->size = image->size;
++    pMemoryRequirements->alignment = image->alignment;
++@@ -2701,8 +2719,8 @@ lvp_GetMemoryFdPropertiesKHR(VkDevice _device,
++    assert(pMemoryFdProperties->sType == VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR);
++ 
++    if (assert_memhandle_type(handleType)) {
++-      // There is only one memoryType so select this one
++-      pMemoryFdProperties->memoryTypeBits = 1;
+++      // All three memoryTypes share heap 0
+++      pMemoryFdProperties->memoryTypeBits = 0x7;
++    }
++    else {
++       const struct lvp_physical_device *pdev = lvp_device_physical(device);
++diff --git a/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c b/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c
++index e56a348..689cb4d 100644
++--- a/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c
+++++ b/src/gallium/frontends/lavapipe/lvp_device_generated_commands.c
++@@ -324,7 +324,7 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetGeneratedCommandsMemoryRequirementsEXT(
++ 
++    size *= pInfo->maxSequenceCount;
++ 
++-   pMemoryRequirements->memoryRequirements.memoryTypeBits = 1;
+++   pMemoryRequirements->memoryRequirements.memoryTypeBits = 0x7;
++    pMemoryRequirements->memoryRequirements.alignment = 4;
++    pMemoryRequirements->memoryRequirements.size = align(size, pMemoryRequirements->memoryRequirements.alignment);
++ }
+diff --git a/api/gl/patches/0004-draw-llvm-parallel-vs.patch b/api/gl/patches/0004-draw-llvm-parallel-vs.patch
+new file mode 100644
+index 0000000..4c46e1e
+--- /dev/null
++++ b/api/gl/patches/0004-draw-llvm-parallel-vs.patch
+@@ -0,0 +1,265 @@
++diff --git a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
++index 5c901e9..76b1d80 100644
++--- a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
+++++ b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
++@@ -39,6 +39,162 @@
++ #include "draw/draw_llvm.h"
++ #include "gallivm/lp_bld_init.h"
++ #include "gallivm/lp_bld_debug.h"
+++#include <pthread.h>
+++#include <stdatomic.h>
+++#include <stdlib.h>
+++
+++/* Persistent low-latency multi-threaded vertex shader pool for draw_llvm.
+++ * Splits pure (non-memory-writing) vertex shader batches across CPU cores in
+++ * vector-width-aligned slices with hybrid spin+condvar wakeup (~0.2 us latency). */
+++#define TTR_VS_MAX_THREADS 8
+++
+++struct ttr_vs_job {
+++   draw_jit_vert_func fn;
+++   struct draw_vs_jit_context *ctx;
+++   const struct lp_jit_resources *res;
+++   uint8_t *verts_base;
+++   const struct draw_vertex_buffer *vbuffer;
+++   unsigned total_count;
+++   unsigned start;
+++   unsigned vertex_size;
+++   struct pipe_vertex_buffer *vb;
+++   unsigned instance_id;
+++   unsigned vertex_id_offset;
+++   unsigned start_instance;
+++   const unsigned *elts;
+++   unsigned drawid;
+++   unsigned viewid;
+++   unsigned vec_w;
+++   unsigned active_threads;
+++};
+++
+++struct ttr_vs_wstate {
+++   _Alignas(64) unsigned clipped;
+++   _Atomic unsigned done_gen;
+++};
+++
+++static struct {
+++   pthread_once_t init_once;
+++   pthread_mutex_t busy_mu;
+++   pthread_mutex_t wake_mu;
+++   pthread_cond_t wake_cv;
+++   pthread_t threads[TTR_VS_MAX_THREADS];
+++   unsigned n_threads;
+++   unsigned gen_local;
+++   _Atomic unsigned gen;
+++   _Atomic unsigned sleeping;
+++   _Atomic int stop;
+++   struct ttr_vs_job job;
+++   struct ttr_vs_wstate wstate[TTR_VS_MAX_THREADS];
+++} g_ttr_vs_pool = {
+++   .init_once = PTHREAD_ONCE_INIT,
+++   .busy_mu = PTHREAD_MUTEX_INITIALIZER,
+++   .wake_mu = PTHREAD_MUTEX_INITIALIZER,
+++   .wake_cv = PTHREAD_COND_INITIALIZER,
+++};
+++
+++static inline unsigned
+++ttr_vs_exec_slice(const struct ttr_vs_job *j, unsigned w)
+++{
+++   const unsigned n = j->active_threads;
+++   const unsigned vw = j->vec_w;
+++   const unsigned chunk = align((j->total_count + n - 1u) / n, vw);
+++   const unsigned v0 = w * chunk;
+++   if (v0 >= j->total_count)
+++      return 0u;
+++   const unsigned v1 = (w + 1u == n) ? j->total_count : MIN2(v0 + chunk, j->total_count);
+++   return j->fn(j->ctx,
+++                j->res,
+++                (struct vertex_header *)(j->verts_base + (size_t)v0 * j->vertex_size),
+++                j->vbuffer,
+++                v1 - v0,
+++                j->elts ? j->start : (j->start + v0),
+++                j->vertex_size,
+++                j->vb,
+++                j->instance_id,
+++                j->vertex_id_offset,
+++                j->start_instance,
+++                j->elts ? (j->elts + v0) : NULL,
+++                j->drawid,
+++                j->viewid) ? 1u : 0u;
+++}
+++
+++static void *
+++ttr_vs_worker_main(void *arg)
+++{
+++   const unsigned w = (unsigned)(uintptr_t)arg;
+++   unsigned last_g = 0u;
+++   for (;;) {
+++      unsigned g = atomic_load_explicit(&g_ttr_vs_pool.gen, memory_order_acquire);
+++      if (g == last_g) {
+++         for (int spin = 0; spin < 1500; spin++) {
+++#if defined(__x86_64__) || defined(__i386__)
+++            __builtin_ia32_pause();
+++#endif
+++            g = atomic_load_explicit(&g_ttr_vs_pool.gen, memory_order_acquire);
+++            if (g != last_g || atomic_load_explicit(&g_ttr_vs_pool.stop, memory_order_relaxed))
+++               break;
+++         }
+++      }
+++      if (g == last_g) {
+++         pthread_mutex_lock(&g_ttr_vs_pool.wake_mu);
+++         atomic_fetch_add_explicit(&g_ttr_vs_pool.sleeping, 1u, memory_order_seq_cst);
+++         while ((g = atomic_load_explicit(&g_ttr_vs_pool.gen, memory_order_seq_cst)) == last_g &&
+++                !atomic_load_explicit(&g_ttr_vs_pool.stop, memory_order_relaxed)) {
+++            pthread_cond_wait(&g_ttr_vs_pool.wake_cv, &g_ttr_vs_pool.wake_mu);
+++         }
+++         atomic_fetch_sub_explicit(&g_ttr_vs_pool.sleeping, 1u, memory_order_seq_cst);
+++         pthread_mutex_unlock(&g_ttr_vs_pool.wake_mu);
+++      }
+++      if (g == last_g && atomic_load_explicit(&g_ttr_vs_pool.stop, memory_order_relaxed))
+++         break;
+++      last_g = g;
+++      if (w < g_ttr_vs_pool.job.active_threads)
+++         g_ttr_vs_pool.wstate[w].clipped = ttr_vs_exec_slice(&g_ttr_vs_pool.job, w);
+++      else
+++         g_ttr_vs_pool.wstate[w].clipped = 0u;
+++      atomic_store_explicit(&g_ttr_vs_pool.wstate[w].done_gen, g, memory_order_release);
+++   }
+++   return NULL;
+++}
+++
+++static void
+++ttr_vs_pool_init(void)
+++{
+++   unsigned nt = 6u;
+++   const char *env = getenv("TTR_VS_THREADS");
+++   if (env && env[0]) {
+++      int v = atoi(env);
+++      if (v < 1) v = 1;
+++      if (v > TTR_VS_MAX_THREADS) v = TTR_VS_MAX_THREADS;
+++      nt = (unsigned)v;
+++   }
+++   g_ttr_vs_pool.n_threads = nt;
+++   atomic_store(&g_ttr_vs_pool.gen, 0u);
+++   atomic_store(&g_ttr_vs_pool.sleeping, 0u);
+++   atomic_store(&g_ttr_vs_pool.stop, 0);
+++   for (unsigned w = 1u; w < nt; w++) {
+++      atomic_store(&g_ttr_vs_pool.wstate[w].done_gen, 0u);
+++      if (pthread_create(&g_ttr_vs_pool.threads[w], NULL, ttr_vs_worker_main, (void *)(uintptr_t)w) != 0) {
+++         g_ttr_vs_pool.n_threads = w;
+++         break;
+++      }
+++   }
+++}
+++
+++__attribute__((destructor)) static void
+++ttr_vs_pool_fini(void)
+++{
+++   if (g_ttr_vs_pool.n_threads <= 1u)
+++      return;
+++   atomic_store_explicit(&g_ttr_vs_pool.stop, 1, memory_order_seq_cst);
+++   pthread_mutex_lock(&g_ttr_vs_pool.wake_mu);
+++   pthread_cond_broadcast(&g_ttr_vs_pool.wake_cv);
+++   pthread_mutex_unlock(&g_ttr_vs_pool.wake_mu);
+++   for (unsigned w = 1u; w < g_ttr_vs_pool.n_threads; w++)
+++      pthread_join(g_ttr_vs_pool.threads[w], NULL);
+++   g_ttr_vs_pool.n_threads = 1u;
+++}
++ 
++ 
++ struct llvm_middle_end {
++@@ -376,21 +532,67 @@ llvm_pipeline_generic(struct draw_pt_middle_end *middle,
++          vertex_id_offset = draw->pt.user.eltBias;
++          elts = fetch_info->elts;
++       }
++-      /* Run vertex fetch shader */
++-      clipped = fpme->current_variant->jit_func(&fpme->llvm->vs_jit_context,
++-                                                &fpme->llvm->jit_resources[MESA_SHADER_VERTEX],
++-                                                llvm_vert_info.verts,
++-                                                draw->pt.user.vbuffer,
++-                                                fetch_info->count,
++-                                                start,
++-                                                fpme->vertex_size,
++-                                                draw->pt.vertex_buffer,
++-                                                draw->instance_id,
++-                                                vertex_id_offset,
++-                                                draw->start_instance,
++-                                                elts,
++-                                                draw->pt.user.drawid,
++-                                                draw->pt.user.viewid);
+++      /* Run vertex fetch shader (parallelized across CPU cores for pure VS batches >= 128 verts) */
+++      pthread_once(&g_ttr_vs_pool.init_once, ttr_vs_pool_init);
+++      const unsigned vw = MAX2(lp_native_vector_width / 32u, 1u);
+++      const bool can_par = g_ttr_vs_pool.n_threads > 1u &&
+++                           fetch_info->count >= 128u &&
+++                           !draw->vs.vertex_shader->info.writes_memory &&
+++                           fpme->current_variant->key.nr_images == 0u;
+++      if (can_par && pthread_mutex_trylock(&g_ttr_vs_pool.busy_mu) == 0) {
+++         unsigned active = MIN2(g_ttr_vs_pool.n_threads, (fetch_info->count + 63u) / 64u);
+++         if (active < 2u) active = 2u;
+++         g_ttr_vs_pool.job.fn = fpme->current_variant->jit_func;
+++         g_ttr_vs_pool.job.ctx = &fpme->llvm->vs_jit_context;
+++         g_ttr_vs_pool.job.res = &fpme->llvm->jit_resources[MESA_SHADER_VERTEX];
+++         g_ttr_vs_pool.job.verts_base = (uint8_t *)llvm_vert_info.verts;
+++         g_ttr_vs_pool.job.vbuffer = draw->pt.user.vbuffer;
+++         g_ttr_vs_pool.job.total_count = fetch_info->count;
+++         g_ttr_vs_pool.job.start = start;
+++         g_ttr_vs_pool.job.vertex_size = fpme->vertex_size;
+++         g_ttr_vs_pool.job.vb = draw->pt.vertex_buffer;
+++         g_ttr_vs_pool.job.instance_id = draw->instance_id;
+++         g_ttr_vs_pool.job.vertex_id_offset = vertex_id_offset;
+++         g_ttr_vs_pool.job.start_instance = draw->start_instance;
+++         g_ttr_vs_pool.job.elts = elts;
+++         g_ttr_vs_pool.job.drawid = draw->pt.user.drawid;
+++         g_ttr_vs_pool.job.viewid = draw->pt.user.viewid;
+++         g_ttr_vs_pool.job.vec_w = vw;
+++         g_ttr_vs_pool.job.active_threads = active;
+++         const unsigned g = ++g_ttr_vs_pool.gen_local;
+++         atomic_store_explicit(&g_ttr_vs_pool.gen, g, memory_order_seq_cst);
+++         if (atomic_load_explicit(&g_ttr_vs_pool.sleeping, memory_order_seq_cst) > 0u) {
+++            pthread_mutex_lock(&g_ttr_vs_pool.wake_mu);
+++            pthread_cond_broadcast(&g_ttr_vs_pool.wake_cv);
+++            pthread_mutex_unlock(&g_ttr_vs_pool.wake_mu);
+++         }
+++         unsigned c_acc = ttr_vs_exec_slice(&g_ttr_vs_pool.job, 0u);
+++         for (unsigned w = 1u; w < g_ttr_vs_pool.n_threads; w++) {
+++            while (atomic_load_explicit(&g_ttr_vs_pool.wstate[w].done_gen, memory_order_acquire) != g) {
+++#if defined(__x86_64__) || defined(__i386__)
+++               __builtin_ia32_pause();
+++#endif
+++            }
+++            c_acc |= g_ttr_vs_pool.wstate[w].clipped;
+++         }
+++         pthread_mutex_unlock(&g_ttr_vs_pool.busy_mu);
+++         clipped = (c_acc != 0u);
+++      } else {
+++         clipped = fpme->current_variant->jit_func(&fpme->llvm->vs_jit_context,
+++                                                   &fpme->llvm->jit_resources[MESA_SHADER_VERTEX],
+++                                                   llvm_vert_info.verts,
+++                                                   draw->pt.user.vbuffer,
+++                                                   fetch_info->count,
+++                                                   start,
+++                                                   fpme->vertex_size,
+++                                                   draw->pt.vertex_buffer,
+++                                                   draw->instance_id,
+++                                                   vertex_id_offset,
+++                                                   draw->start_instance,
+++                                                   elts,
+++                                                   draw->pt.user.drawid,
+++                                                   draw->pt.user.viewid);
+++      }
++ 
++       /* Finished with fetch and vs */
++       fetch_info = NULL;
++diff --git a/src/gallium/auxiliary/draw/draw_pt_vsplit.c b/src/gallium/auxiliary/draw/draw_pt_vsplit.c
++index 3d17e53..6b83e31 100644
++--- a/src/gallium/auxiliary/draw/draw_pt_vsplit.c
+++++ b/src/gallium/auxiliary/draw/draw_pt_vsplit.c
++@@ -33,8 +33,8 @@
++ #include "draw/draw_private.h"
++ #include "draw/draw_pt.h"
++ 
++-#define SEGMENT_SIZE 1024
++-#define MAP_SIZE     256
+++#define SEGMENT_SIZE 4096
+++#define MAP_SIZE     1024
++ 
++ struct vsplit_frontend {
++    struct draw_pt_front_end base;
 diff --git a/api/gl/softpipe_tensix/sp_tensix_shader.c b/api/gl/softpipe_tensix/sp_tensix_shader.c
-index f1c87ed..157852b 100644
+index f1c87ed..53c4b41 100644
 --- a/api/gl/softpipe_tensix/sp_tensix_shader.c
 +++ b/api/gl/softpipe_tensix/sp_tensix_shader.c
 @@ -702,6 +702,28 @@ extract_uni_src(const struct xl *x, struct opnd o, int32_t *out_key, uint8_t *ou
@@ -4241,21 +4634,21 @@ index f1c87ed..157852b 100644
 +   }
 +
 +   /* Live ranges over SSA vregs [0 .. next_ssa) with headroom for up to 32 rematerialized vregs. */
-+   const unsigned ssa_cap = next_ssa + 64u;
++   const unsigned ssa_cap = next_ssa + 160u;
 +   int *last_use = MALLOC(ssa_cap * sizeof(int)), *first_def = MALLOC(ssa_cap * sizeof(int));
 +   int *phys = MALLOC(ssa_cap * sizeof(int));
     if (!last_use || !first_def || !phys) {
        FREE(last_use);
        FREE(first_def);
-@@ -1456,6 +1922,178 @@ finish(struct xl *x, const char **why)
+@@ -1456,6 +1922,214 @@ finish(struct xl *x, const char **why)
        *why = "out of memory";
        return NULL;
     }
 +
-+   /* Peak-crossing 1-op rematerialization: if peak simultaneous live registers still exceeds 57,
-+    * sink/clone cheap ALU ops (whose register inputs are already live past peak_at) across peak_at
-+    * so the intermediate value dies before the bottleneck, rescuing peak=62..72 UE5 PBR shaders! */
-+   for (int remat_round = 0; remat_round < 24 && x->n + 1u <= TTR_MAX_INSTRUCTIONS && next_ssa < ssa_cap; remat_round++) {
++   /* Peak-crossing ALU rematerialization (1-op, 2-op, or 2-parent 3-op tree):
++    * tracks exact hardware demand at every instruction (including 4-reg contiguous demand at TTR_OP_TEX
++    * even when some TEX channels are dead) and sinks/clones cheap ALU ops across peak_at until demand <= 56. */
++   for (int remat_round = 0; remat_round < 48 && x->n + 1u <= TTR_MAX_INSTRUCTIONS && next_ssa < ssa_cap; remat_round++) {
 +      for (unsigned i = 0; i < next_ssa; i++) { first_def[i] = INT_MAX; last_use[i] = -1; }
 +      for (unsigned k = 0; k < x->n_in; k++) first_def[V_IN + k] = -1;
 +      if (x->fc_used) for (int c = 0; c < 4; c++) first_def[V_FC + c] = -1;
@@ -4278,33 +4671,36 @@ index f1c87ed..157852b 100644
 +            if (last_use[i->dst] < (int)n) last_use[i->dst] = (int)n;
 +         }
 +      }
-+      /* O(N) delta-event sweep for exact peak simultaneous live registers and peak_at. */
++      /* O(N) delta-event sweep for exact strictly-crossing live regs (first_def < n < last_use)
++       * plus instruction destination width (4 for TTR_OP_TEX, 1 for scalar). */
 +      int *ev = CALLOC(x->n + 2u, sizeof(int));
-+      int peak_live = 0, peak_at = 0;
++      int peak_demand = 0, peak_at = 0;
 +      if (ev) {
 +         int cur = 0;
 +         for (unsigned r = 0; r < next_ssa; r++) {
-+            if (is_out((int)r) || first_def[r] == INT_MAX || last_use[r] < 0) continue;
++            if (is_out((int)r) || first_def[r] == INT_MAX || last_use[r] <= 0) continue;
 +            if (first_def[r] < 0) {
 +               cur++;
 +               if (last_use[r] < (int)x->n) ev[last_use[r]]--;
-+            } else if (first_def[r] < last_use[r]) {
-+               ev[first_def[r]]++;
++            } else if (first_def[r] + 1 < last_use[r]) {
++               ev[first_def[r] + 1]++;
 +               if (last_use[r] < (int)x->n) ev[last_use[r]]--;
 +            }
 +         }
-+         peak_live = cur;
 +         for (unsigned n = 0; n < x->n; n++) {
 +            cur += ev[n];
-+            if (cur > peak_live) { peak_live = cur; peak_at = (int)n; }
++            const struct vi *ni = &x->v[n];
++            const int dst_w = (ni->op == TTR_OP_TEX) ? 4 : ((ni->dst >= 0 && !is_out(ni->dst)) ? 1 : 0);
++            const int dem = cur + dst_w;
++            if (dem > peak_demand) { peak_demand = dem; peak_at = (int)n; }
 +         }
 +         FREE(ev);
 +      }
-+      if (peak_live <= 55)
++      if (peak_demand <= 56)
 +         break;
-+      /* Pick the longest-spanning cheap ALU vreg crossing peak_at (1-op or 2-op chain) whose leaf sources
-+       * are already live past peak_at, so rematerializing it after peak_at strictly reduces peak_live by 1! */
-+      int best_v = -1, best_span = -1, best_post = -1, best_p1 = -1;
++      /* Pick the longest-spanning cheap ALU vreg crossing peak_at (1-op, 2-op chain, or 2-parent 3-op tree)
++       * whose leaf sources are already live past peak_at, strictly reducing peak_demand by 1! */
++      int best_v = -1, best_score = -1, best_post = -1, best_p1 = -1, best_p2 = -1;
 +      for (unsigned v = MAX_VREGS; v < next_ssa; v++) {
 +         const int m = first_def[v];
 +         if (m < 0 || m >= peak_at || last_use[v] <= peak_at)
@@ -4326,7 +4722,7 @@ index f1c87ed..157852b 100644
 +         }
 +         if (first_post < 0) continue;
 +         bool srcs_ok = true;
-+         int need_p1 = -1;   /* optional 1-level parent SSA vreg to also clone (2-op chain!) */
++         int need_p1 = -1, need_p2 = -1;
 +         const struct opnd mops[4] = {mi->s[0], mi->s[1], mi->s[2], mi->s3};
 +         for (int k = 0; k < 4; k++) {
 +            if (mops[k].kind != K_REG) continue;
@@ -4336,12 +4732,15 @@ index f1c87ed..157852b 100644
 +            }
 +            if (last_use[sr] > peak_at)
 +               continue;   /* already live across peak_at! */
-+            /* Allow cloning one cheap parent ALU op whose own sources are live across peak_at. */
-+            if (need_p1 >= 0 && need_p1 != sr) { srcs_ok = false; break; }
-+            const int pm = first_def[sr];
-+            if (pm < 0 || sr < MAX_VREGS || x->n + 2u > TTR_MAX_INSTRUCTIONS || next_ssa + 2u > ssa_cap) {
++            if (sr == need_p1 || sr == need_p2)
++               continue;
++            const int extra_ops = (need_p1 < 0) ? 2 : 3;
++            if (need_p2 >= 0 || sr < MAX_VREGS || x->n + (unsigned)extra_ops > TTR_MAX_INSTRUCTIONS ||
++                next_ssa + (unsigned)extra_ops > ssa_cap) {
 +               srcs_ok = false; break;
 +            }
++            const int pm = first_def[sr];
++            if (pm < 0) { srcs_ok = false; break; }
 +            const struct vi *pmi = &x->v[pm];
 +            if (pmi->op == TTR_OP_TEX || pmi->op == TTR_OP_KILL || pmi->op == TTR_OP_DDX || pmi->op == TTR_OP_DDY ||
 +                pmi->dst != sr || is_out(pmi->dst)) {
@@ -4356,16 +4755,19 @@ index f1c87ed..157852b 100644
 +               }
 +            }
 +            if (!srcs_ok) break;
-+            need_p1 = sr;
++            if (need_p1 < 0) need_p1 = sr;
++            else need_p2 = sr;
 +         }
 +         if (!srcs_ok) continue;
-+         /* Prefer 1-op remat over 2-op chain; break ties by longest span. */
-+         const int span = (first_post - m) + (need_p1 < 0 ? 10000 : 0);
-+         if (span > best_span) {
-+            best_span = span;
++         /* Prefer 1-op > 2-op > 3-op remat; break ties by longest span. */
++         const int tier = (need_p1 < 0) ? 20000 : ((need_p2 < 0) ? 10000 : 0);
++         const int score = (first_post - m) + tier;
++         if (score > best_score) {
++            best_score = score;
 +            best_v = (int)v;
 +            best_post = first_post;
 +            best_p1 = need_p1;
++            best_p2 = need_p2;
 +         }
 +      }
 +      if (best_v < 0)
@@ -4400,7 +4802,7 @@ index f1c87ed..157852b 100644
 +               if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
 +            if (ni->s3.kind == K_REG && ni->s3.id == best_v) ni->s3.id = nid;
 +         }
-+      } else {
++      } else if (best_p2 < 0) {
 +         /* 2-op chain clone: clone parent p1 -> pid, then clone best_v(pid) -> nid right before best_post! */
 +         struct vi p1_op = x->v[first_def[best_p1]];
 +         const int pid = (int)(next_ssa++);
@@ -4420,31 +4822,244 @@ index f1c87ed..157852b 100644
 +               if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
 +            if (ni->s3.kind == K_REG && ni->s3.id == best_v) ni->s3.id = nid;
 +         }
++      } else {
++         /* 2-parent 3-op tree clone: clone p1 -> pid1, p2 -> pid2, then best_v(pid1, pid2) -> nid! */
++         struct vi p1_op = x->v[first_def[best_p1]];
++         struct vi p2_op = x->v[first_def[best_p2]];
++         const int pid1 = (int)(next_ssa++);
++         const int pid2 = (int)(next_ssa++);
++         const int nid = (int)(next_ssa++);
++         p1_op.dst = pid1;
++         p2_op.dst = pid2;
++         clone_op.dst = nid;
++         for (int s = 0; s < 3; s++) {
++            if (clone_op.s[s].kind == K_REG && clone_op.s[s].id == best_p1) clone_op.s[s].id = pid1;
++            else if (clone_op.s[s].kind == K_REG && clone_op.s[s].id == best_p2) clone_op.s[s].id = pid2;
++         }
++         if (clone_op.s3.kind == K_REG && clone_op.s3.id == best_p1) clone_op.s3.id = pid1;
++         else if (clone_op.s3.kind == K_REG && clone_op.s3.id == best_p2) clone_op.s3.id = pid2;
++         memmove(&x->v[best_post + 3], &x->v[best_post], (size_t)(x->n - (unsigned)best_post) * sizeof(struct vi));
++         x->v[best_post] = p1_op;
++         x->v[best_post + 1] = p2_op;
++         x->v[best_post + 2] = clone_op;
++         x->n += 3u;
++         for (unsigned n = (unsigned)best_post + 3u; n < x->n; n++) {
++            struct vi *ni = &x->v[n];
++            for (int s = 0; s < 3; s++)
++               if (ni->s[s].kind == K_REG && ni->s[s].id == best_v) ni->s[s].id = nid;
++            if (ni->s3.kind == K_REG && ni->s3.id == best_v) ni->s3.id = nid;
++         }
 +      }
 +   }
 +
     for (unsigned i = 0; i < next_ssa; i++) {
        last_use[i] = -1;
        first_def[i] = INT_MAX;
-@@ -1513,7 +2151,7 @@ finish(struct xl *x, const char **why)
+@@ -1502,25 +2176,39 @@ finish(struct xl *x, const char **why)
+       }
+    }
+ 
+-   /* Linear scan over all TTR_MAX_REGS (61) physical registers.
+-    * Attempt 0 allocates V_OUT lazily at first_out_n (freeing 4 regs across the shader body when
+-    * outputs are only written at the end); attempt 1 reserves the top 4 regs for V_OUT upfront
+-    * in case fragmentation prevents finding 4 contiguous free registers at first_out_n. */
++   /* Linear scan over all TTR_MAX_REGS (61) physical registers with on-demand MOV compaction.
++    * Encodes instructions directly during the scan so whenever a 4-contiguous block for TTR_OP_TEX
++    * or V_OUT is blocked by fragmentation (free_cnt >= 4, non-contiguous), up to 3 busy regs in the
++    * least-occupied 4-reg window are cleanly relocated via TTR_OP_MOV without clobbering any source
++    * read by the current instruction!
++    * Attempts: 0 = quad-packing + lazy V_OUT + MOV compaction,
++    *           1 = dead-input-hole-fill + top-down scalars + bottom-up TEX/V_OUT + MOV compaction,
++    *           2 = upfront V_OUT at top + MOV compaction. */
+    int top = 0;
+    int out_reg = -1;
+    bool alloc_ok = false;
++   unsigned out_n = 0;
++   uint32_t *out_code = MALLOC(TTR_MAX_INSTRUCTIONS * 4u * sizeof(uint32_t));
++   if (!out_code) {
++      *why = "out of memory";
++      goto bad;
++   }
+    if (x->n_in + (x->fc_used ? 4 : 0) > MAX_PHYS) {
        *why = "too many varying components";
++      FREE(out_code);
        goto bad;
     }
 -   for (int attempt = 0; attempt < 2 && !alloc_ok; attempt++) {
 +   for (int attempt = 0; attempt < 3 && !alloc_ok; attempt++) {
        int holder_end[MAX_PHYS];
++      int holder_ssa[MAX_PHYS];
        bool busy[MAX_PHYS];
        memset(busy, 0, sizeof busy);
-@@ -1533,7 +2171,7 @@ finish(struct xl *x, const char **why)
++      for (int q = 0; q < MAX_PHYS; q++) { holder_end[q] = -1; holder_ssa[q] = -1; }
+       for (unsigned i = 0; i < next_ssa; i++) phys[i] = -1;
+       for (unsigned k = 0; k < x->n_in; k++) {
+          phys[V_IN + k] = k;
+          busy[k] = true;
++         holder_ssa[k] = (int)(V_IN + k);
+          holder_end[k] = last_use[V_IN + k];
+       }
+       if (x->fc_used) {
+@@ -1528,18 +2216,21 @@ finish(struct xl *x, const char **why)
+             const int p = x->n_in + c;
+             phys[V_FC + c] = p;
+             busy[p] = true;
++            holder_ssa[p] = V_FC + c;
+             holder_end[p] = last_use[V_FC + c];
+          }
        }
        top = x->n_in + (x->fc_used ? 4 : 0);
        out_reg = -1;
 -      if (attempt == 1) {
++      out_n = 0;
 +      if (attempt == 2) {
           if (top + 4 > MAX_PHYS)
              break;
           out_reg = MAX_PHYS - 4;
-@@ -1581,10 +2219,37 @@ finish(struct xl *x, const char **why)
+          for (int c = 0; c < 4; c++) {
+             phys[V_OUT + c] = out_reg + c;
+             busy[out_reg + c] = true;
++            holder_ssa[out_reg + c] = V_OUT + c;
+             holder_end[out_reg + c] = INT_MAX;
+          }
+          if (out_reg + 4 > top) top = out_reg + 4;
+@@ -1547,21 +2238,73 @@ finish(struct xl *x, const char **why)
+       bool ok = true;
+       for (unsigned n = 0; n < x->n; n++) {
+          const struct vi *i = &x->v[n];
+-         for (int p = 0; p < MAX_PHYS; p++)
+-            if (busy[p] && holder_end[p] <= (int)n)
++         /* Record physical slots read by instruction n BEFORE freeing dead regs so pre-n MOVs never clobber them. */
++         bool read_by_n[MAX_PHYS];
++         memset(read_by_n, 0, sizeof read_by_n);
++         for (int s = 0; s < 3; s++)
++            if (i->s[s].kind == K_REG && phys[i->s[s].id] >= 0)
++               read_by_n[phys[i->s[s].id]] = true;
++         if (i->s3.kind == K_REG && phys[i->s3.id] >= 0)
++            read_by_n[phys[i->s3.id]] = true;
++
++         for (int p = 0; p < MAX_PHYS; p++) {
++            if (busy[p] && holder_end[p] <= (int)n) {
+                busy[p] = false;
++               holder_ssa[p] = -1;
++            }
++         }
+          if ((int)n == first_out_n && out_reg < 0) {
+             int p = 0;
+             while (p + 4 <= MAX_PHYS && (busy[p] || busy[p + 1] || busy[p + 2] || busy[p + 3]))
+                p++;
+             if (p + 4 > MAX_PHYS) {
+-               ok = false;
+-               break;
++               /* On-demand MOV compaction to vacate the least-busy 4-reg window for V_OUT. */
++               int best_w = -1, best_k = 5;
++               for (int w = 0; w + 4 <= MAX_PHYS; w++) {
++                  int k = 0;
++                  for (int c = 0; c < 4; c++) if (busy[w + c]) k++;
++                  if (k >= best_k) continue;
++                  int avail = 0;
++                  for (int q = 0; q < MAX_PHYS; q++)
++                     if ((q < w || q >= w + 4) && !busy[q] && !read_by_n[q]) avail++;
++                  if (avail >= k) { best_w = w; best_k = k; }
++               }
++               if (best_w < 0 || out_n + (unsigned)best_k + 1u > TTR_MAX_INSTRUCTIONS) {
++                  ok = false;
++                  break;
++               }
++               for (int c = 0; c < 4; c++) {
++                  if (!busy[best_w + c]) continue;
++                  int q = -1;
++                  for (int cand = MAX_PHYS - 1; cand >= 0; cand--) {
++                     if ((cand < best_w || cand >= best_w + 4) && !busy[cand] && !read_by_n[cand]) {
++                        q = cand;
++                        break;
++                     }
++                  }
++                  if (q < 0) { ok = false; break; }
++                  uint32_t *mw = &out_code[4u * (out_n++)];
++                  mw[0] = TTR_OP_MOV | ((uint32_t)q << 16);
++                  mw[1] = (uint32_t)(best_w + c);
++                  mw[2] = 0u;
++                  mw[3] = 0u;
++                  const int ssa = holder_ssa[best_w + c];
++                  phys[ssa] = q;
++                  busy[q] = true;
++                  holder_ssa[q] = ssa;
++                  holder_end[q] = holder_end[best_w + c];
++                  busy[best_w + c] = false;
++                  holder_ssa[best_w + c] = -1;
++                  if (q + 1 > top) top = q + 1;
++               }
++               if (!ok) break;
++               p = best_w;
+             }
+             out_reg = p;
+             for (int c = 0; c < 4; c++) {
+                phys[V_OUT + c] = p + c;
+                busy[p + c] = true;
++               holder_ssa[p + c] = V_OUT + c;
+                holder_end[p + c] = INT_MAX;
+             }
+             if (p + 4 > top) top = p + 4;
+@@ -1571,33 +2314,149 @@ finish(struct xl *x, const char **why)
+             while (p + 4 <= MAX_PHYS && (busy[p] || busy[p + 1] || busy[p + 2] || busy[p + 3]))
+                p++;
+             if (p + 4 > MAX_PHYS) {
+-               ok = false;
+-               break;
++               /* On-demand MOV compaction: vacate the least-busy 4-reg window (never evicting V_OUT). */
++               int best_w = -1, best_k = 5;
++               for (int w = 0; w + 4 <= MAX_PHYS; w++) {
++                  int k = 0;
++                  bool has_out = false;
++                  for (int c = 0; c < 4; c++) {
++                     if (busy[w + c]) {
++                        if (holder_ssa[w + c] < 0 || is_out(holder_ssa[w + c])) { has_out = true; break; }
++                        k++;
++                     }
++                  }
++                  if (has_out || k >= best_k) continue;
++                  int avail = 0;
++                  for (int q = 0; q < MAX_PHYS; q++)
++                     if ((q < w || q >= w + 4) && !busy[q] && !read_by_n[q]) avail++;
++                  if (avail >= k) { best_w = w; best_k = k; }
++               }
++               if (best_w < 0 || out_n + (unsigned)best_k + 1u > TTR_MAX_INSTRUCTIONS) {
++                  ok = false;
++                  break;
++               }
++               for (int c = 0; c < 4; c++) {
++                  if (!busy[best_w + c]) continue;
++                  int q = -1;
++                  for (int cand = MAX_PHYS - 1; cand >= 0; cand--) {
++                     if ((cand < best_w || cand >= best_w + 4) && !busy[cand] && !read_by_n[cand]) {
++                        q = cand;
++                        break;
++                     }
++                  }
++                  if (q < 0) { ok = false; break; }
++                  uint32_t *mw = &out_code[4u * (out_n++)];
++                  mw[0] = TTR_OP_MOV | ((uint32_t)q << 16);
++                  mw[1] = (uint32_t)(best_w + c);
++                  mw[2] = 0u;
++                  mw[3] = 0u;
++                  const int ssa = holder_ssa[best_w + c];
++                  phys[ssa] = q;
++                  busy[q] = true;
++                  holder_ssa[q] = ssa;
++                  holder_end[q] = holder_end[best_w + c];
++                  busy[best_w + c] = false;
++                  holder_ssa[best_w + c] = -1;
++                  if (q + 1 > top) top = q + 1;
++               }
++               if (!ok) break;
++               p = best_w;
+             }
+             for (int c = 0; c < 4; c++) {
+                phys[i->dst + c] = p + c;
+                busy[p + c] = true;
++               holder_ssa[p + c] = i->dst + c;
+                holder_end[p + c] = last_use[i->dst + c];
              }
              if (p + 4 > top) top = p + 4;
           } else if (i->dst >= 0 && !is_out(i->dst) && phys[i->dst] < 0) {
@@ -4486,6 +5101,154 @@ index f1c87ed..157852b 100644
                 ok = false;
                 break;
              }
+             phys[i->dst] = p;
+             busy[p] = true;
++            holder_ssa[p] = i->dst;
+             holder_end[p] = last_use[i->dst];
+             if (p + 1 > top) top = p + 1;
+          }
++         /* Emit instruction n immediately with current phys[] (after any pre-n relocation MOVs). */
++         if (out_n >= TTR_MAX_INSTRUCTIONS) {
++            ok = false;
++            break;
++         }
++         uint32_t *w = &out_code[4u * (out_n++)];
++         w[0] = i->op | ((uint32_t)i->flags << 8) | ((i->dst >= 0 ? (uint32_t)phys[i->dst] : 0u) << 16);
++         for (int s = 0; s < 3; s++) {
++            const struct opnd *o = &i->s[s];
++            uint32_t v = 0;
++            if (o->kind == K_RAW) {
++               w[1 + s] = (uint32_t)o->id;
++               continue;
++            }
++            if (o->kind == K_REG)
++               v = (uint32_t)phys[o->id];
++            else if (o->kind == K_IMM)
++               v = TTR_SRC_CONST | (uint32_t)o->id;
++            else if (o->kind == K_UNI)
++               v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
++            if (o->kind != K_NONE) {
++               if (o->abs) v |= TTR_SRC_ABS;
++               if (o->neg) v |= TTR_SRC_NEG;
++            }
++            w[1 + s] = v;
++         }
++         if (i->op == TTR_OP_TEX) {
++            uint32_t v = 0;
++            if (i->s3.kind != K_NONE) {
++               const struct opnd *o = &i->s3;
++               if (o->kind == K_REG)
++                  v = (uint32_t)phys[o->id];
++               else if (o->kind == K_IMM)
++                  v = TTR_SRC_CONST | (uint32_t)o->id;
++               else if (o->kind == K_UNI)
++                  v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
++               if (o->abs) v |= TTR_SRC_ABS;
++               if (o->neg) v |= TTR_SRC_NEG;
++            }
++            w[3] = TTR_TEX_PACK_W3(w[3], v);
++         }
+       }
+       if (ok && out_reg >= 0)
+          alloc_ok = true;
+    }
+    if (!alloc_ok) {
++      FREE(out_code);
+       int peak_live = 0, peak_at = 0;
+       for (unsigned n = 0; n < x->n; n++) {
+          int cur_live = 0;
+@@ -1617,11 +2476,12 @@ finish(struct xl *x, const char **why)
+    /* Emit. */
+    struct ttr_prog *p = CALLOC_STRUCT(ttr_prog);
+    if (!p) {
++      FREE(out_code);
+       *why = "out of memory";
+       goto bad;
+    }
+-   p->code = MALLOC(x->n * 4 * sizeof(uint32_t));
+-   p->n_instr = x->n;
++   p->code = MALLOC(out_n * 4u * sizeof(uint32_t));
++   p->n_instr = out_n;
+    p->n_imm = x->n_imm;
+    p->n_consts = x->n_imm + x->n_uni;
+    p->consts = MALLOC(MAX2(p->n_consts, 1u) * sizeof(float));
+@@ -1629,10 +2489,13 @@ finish(struct xl *x, const char **why)
+    p->uniform_mask = MALLOC(MAX2(x->n_uni, 1u) * sizeof(uint32_t));
+    p->uniform_shift = MALLOC(MAX2(x->n_uni, 1u) * sizeof(uint8_t));
+    if (!p->code || !p->consts || !p->uniform_index || !p->uniform_mask || !p->uniform_shift) {
++      FREE(out_code);
+       ttr_prog_free(p);
+       *why = "out of memory";
+       goto bad;
+    }
++   memcpy(p->code, out_code, out_n * 4u * sizeof(uint32_t));
++   FREE(out_code);
+    for (unsigned k = 0; k < x->n_imm; k++)
+       memcpy(&p->consts[k], &x->imm[k], 4);
+    for (unsigned k = 0; k < x->n_uni; k++) {
+@@ -1654,47 +2517,6 @@ finish(struct xl *x, const char **why)
+       p->sview_unit[k] = x->sview_unit[k];
+       p->sampler_unit[k] = x->sampler_unit[k];
+    }
+-   for (unsigned n = 0; n < x->n; n++) {
+-      const struct vi *i = &x->v[n];
+-      uint32_t *w = &p->code[4 * n];
+-      w[0] = i->op | ((uint32_t)i->flags << 8) | ((i->dst >= 0 ? (uint32_t)phys[i->dst] : 0u) << 16);
+-      for (int s = 0; s < 3; s++) {
+-         const struct opnd *o = &i->s[s];
+-         uint32_t v = 0;
+-         if (o->kind == K_RAW) {
+-            w[1 + s] = (uint32_t)o->id;
+-            continue;
+-         }
+-         if (o->kind == K_REG)
+-            v = (uint32_t)phys[o->id];
+-         else if (o->kind == K_IMM)
+-            v = TTR_SRC_CONST | (uint32_t)o->id;
+-         else if (o->kind == K_UNI)
+-            v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
+-         if (o->kind != K_NONE) {
+-            if (o->abs)
+-               v |= TTR_SRC_ABS;
+-            if (o->neg)
+-               v |= TTR_SRC_NEG;
+-         }
+-         w[1 + s] = v;
+-      }
+-      if (i->op == TTR_OP_TEX && i->s3.kind != K_NONE) {
+-         const struct opnd *o = &i->s3;
+-         uint32_t v = 0;
+-         if (o->kind == K_REG)
+-            v = (uint32_t)phys[o->id];
+-         else if (o->kind == K_IMM)
+-            v = TTR_SRC_CONST | (uint32_t)o->id;
+-         else if (o->kind == K_UNI)
+-            v = TTR_SRC_CONST | (uint32_t)(x->n_imm + o->id);
+-         if (o->abs)
+-            v |= TTR_SRC_ABS;
+-         if (o->neg)
+-            v |= TTR_SRC_NEG;
+-         w[3] = (w[3] & 0xFu) | (v << 4);
+-      }
+-   }
+    FREE(last_use);
+    FREE(first_def);
+    FREE(phys);
+diff --git a/api/gl/softpipe_tensix/sp_tensix_shader.h b/api/gl/softpipe_tensix/sp_tensix_shader.h
+index f7344b0..269c4d8 100644
+--- a/api/gl/softpipe_tensix/sp_tensix_shader.h
++++ b/api/gl/softpipe_tensix/sp_tensix_shader.h
+@@ -42,8 +42,8 @@ struct ttr_prog {
+    float height_offset;     /* gl_FragCoord with a lower-left origin uses the framebuffer height: slot value = height - offset */
+    bool uses_kill;
+    uint32_t n_samplers;     /* distinct 2D sampler slots used by TTR_OP_TEX (0..TTR_MAX_TEXTURES) */
+-   uint8_t sview_unit[16];  /* Gallium sampler view index per program sampler slot */
+-   uint8_t sampler_unit[16];/* Gallium sampler state index per program sampler slot */
++   uint8_t sview_unit[24];  /* Gallium sampler view index per program sampler slot */
++   uint8_t sampler_unit[24];/* Gallium sampler state index per program sampler slot */
+ };
+ 
+ /* Translate a fragment shader. Returns NULL and sets *why to a static string if the shader is out of reach. */
 diff --git a/core/include/ttraster/ttraster.h b/core/include/ttraster/ttraster.h
 index 6da0f9b..4d4fac5 100644
 --- a/core/include/ttraster/ttraster.h
@@ -4508,6 +5271,26 @@ index 6da0f9b..4d4fac5 100644
  };
  int ttr_frame_end_ex(ttr_context* ctx, uint8_t* rgba, uint32_t stride_bytes, uint32_t color_flags, float* depth, int flip_y);
  /* The same, with the depth plane written straight into a depth surface of a graphics driver, converted on the way (on the host thread
+diff --git a/core/include/ttraster/ttraster_isa.h b/core/include/ttraster/ttraster_isa.h
+index 2ad6ef0..21cc02d 100644
+--- a/core/include/ttraster/ttraster_isa.h
++++ b/core/include/ttraster/ttraster_isa.h
+@@ -57,8 +57,14 @@ enum {
+ #define TTR_MAX_CONSTS 1024
+ #define TTR_MAX_INSTRUCTIONS 2048
+ #define TTR_MAX_INPUTS 32
+-#define TTR_MAX_TEXTURES 16
++#define TTR_MAX_TEXTURES 24
+ #define TTR_MAX_MIP_LEVELS 12
+ #define TTR_INSTR_WORDS 4
+ 
++/* TTR_OP_TEX word 3 encoding: bits 0..3 = sampler[3:0], bits 4..19 = optional lod/bias/ref_z operand,
++ * bits 20..21 = sampler[5:4] (backwards compatible with sampler < 16 | (lod << 4)). */
++#define TTR_TEX_SAMPLER(w3) (((w3) & 0xFu) | ((((w3) >> 20) & 0x3u) << 4))
++#define TTR_TEX_LOD_OP(w3)  (((w3) >> 4) & 0xFFFFu)
++#define TTR_TEX_PACK_W3(s, lod) (((s) & 0xFu) | ((((s) >> 4) & 0x3u) << 20) | (((lod) & 0xFFFFu) << 4))
++
+ #endif
 diff --git a/core/spikes/e_tray/spike_e.cpp b/core/spikes/e_tray/spike_e.cpp
 index c88472d..86089be 100644
 --- a/core/spikes/e_tray/spike_e.cpp
@@ -4555,7 +5338,7 @@ index 2215d4f..fc763d8 100644
          const auto t0 = std::chrono::steady_clock::now();
          ttr::DirectOutput dout;
 diff --git a/core/src/tensix/kernels/ckernel_sfpu_shader.h b/core/src/tensix/kernels/ckernel_sfpu_shader.h
-index 7622fdf..b7e9a75 100644
+index 7622fdf..0a8906f 100644
 --- a/core/src/tensix/kernels/ckernel_sfpu_shader.h
 +++ b/core/src/tensix/kernels/ckernel_sfpu_shader.h
 @@ -53,6 +53,7 @@ struct ShTri {
@@ -4663,7 +5446,7 @@ index 7622fdf..b7e9a75 100644
          ckernel::tensix_sync();
          sfpi::dst_reg[kRegBase + kTmpC] = sh_bilin_ch(d, 0, is_srgb);
          sfpi::vFloat g = sh_bilin_ch(d, 1, is_srgb);
-@@ -792,9 +842,34 @@ __attribute__((noinline)) inline void sh_mip_lerp_ch(uint32_t d_ch, bool sat) {
+@@ -792,9 +842,59 @@ __attribute__((noinline)) inline void sh_mip_lerp_ch(uint32_t d_ch, bool sat) {
      }
  }
  
@@ -4695,13 +5478,38 @@ index 7622fdf..b7e9a75 100644
 +    }
 +}
 +
++__attribute__((noinline)) inline void sh_mip_lerp_rgb_scalar(uint32_t d, float frac_val, bool sat) {
++    sfpi::vFloat f = frac_val;
++    {
++        sfpi::vFloat c0 = sfpi::dst_reg[kRegBase + kTmpA];
++        sfpi::vFloat c1 = sfpi::dst_reg[d + 0];
++        sfpi::vFloat r = (c1 - c0) * f + c0;
++        if (sat) r = sh_sat(r);
++        sfpi::dst_reg[d + 0] = r;
++    }
++    {
++        sfpi::vFloat c0 = sfpi::dst_reg[kRegBase + kTmpB];
++        sfpi::vFloat c1 = sfpi::dst_reg[d + 1];
++        sfpi::vFloat r = (c1 - c0) * f + c0;
++        if (sat) r = sh_sat(r);
++        sfpi::dst_reg[d + 1] = r;
++    }
++    {
++        sfpi::vFloat c0 = sfpi::dst_reg[kRegBase + kTmpC];
++        sfpi::vFloat c1 = sfpi::dst_reg[d + 2];
++        sfpi::vFloat r = (c1 - c0) * f + c0;
++        if (sat) r = sh_sat(r);
++        sfpi::dst_reg[d + 2] = r;
++    }
++}
++
 +// Fast per-vector uniform-mip sampling (Nearest-mip & Trilinear, TXL / TXB / implicit screen-space dFdx/dFdy).
 +// A 32-lane SFPU vector covers one 4x8 pixel block, so a single representative-quad LOD + uniform (m0, m1)
 +// pair avoids 6-8x multi-mip scatter/gather loops and ~30 tensix_sync() stalls while preserving smooth trilinear!
  __attribute__((noinline)) inline void sh_tex2d_mip_slow(
      const ShTri& s, uint32_t d, uint32_t sampler, uint32_t tex_mode, bool sat) {
      using namespace ttr::layout;
-@@ -817,40 +892,47 @@ __attribute__((noinline)) inline void sh_tex2d_mip_slow(
+@@ -817,40 +917,47 @@ __attribute__((noinline)) inline void sh_tex2d_mip_slow(
      const float max_mip_f = static_cast<float>(max_mip);
      const float hi_lod = max_lod_s < max_mip_f ? max_lod_s : max_mip_f;
  
@@ -4778,7 +5586,7 @@ index 7622fdf..b7e9a75 100644
  
      auto get_mip_wh = [&](uint32_t m, uint32_t& lw, uint32_t& lh) {
          const uint32_t packed_wh = mbx[kTexMbxMips + (sampler * kTexMaxMips + m) * 2u + 1u];
-@@ -858,155 +940,62 @@ __attribute__((noinline)) inline void sh_tex2d_mip_slow(
+@@ -858,155 +965,66 @@ __attribute__((noinline)) inline void sh_tex2d_mip_slow(
          lh = ((packed_wh >> 12) & 0xFFFu) + 1u;
      };
  
@@ -4943,13 +5751,13 @@ index 7622fdf..b7e9a75 100644
 -        }
 -    }
 +
-+    // 3. True trilinear (exactly 2 gathers: m0 and m1, blended by scalar frac).
++    // 3. True trilinear (exactly 2 gathers: m0 and m1, blended by scalar frac; sparse-masked Dest MMIO + batched RGB blend).
 +    uint32_t* uw_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxUvScratch + 0u) * 4u);
 +    uint32_t* vw_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxUvScratch + 32u) * 4u);
 +    uint32_t* c0_buf = reinterpret_cast<uint32_t*>(s.tex_mbx + (kTexMbxMipScratch + 0u) * 4u);
 +    ckernel::tensix_sync();
-+    sh_dest_read_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
-+    sh_dest_read_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
++    sh_dest_read_vec32_masked(kRegBase + kTmpA + s.vec_idx, uw_buf, s.active_mask);
++    sh_dest_read_vec32_masked(kRegBase + kTmpB + s.vec_idx, vw_buf, s.active_mask);
 +
 +    uint32_t lw0 = W0, lh0 = H0;
 +    get_mip_wh(m0, lw0, lh0);
@@ -4957,25 +5765,54 @@ index 7622fdf..b7e9a75 100644
 +    ckernel::tensix_sync();
      for (uint32_t ch = 0; ch < 4u; ch++) {
 -        sh_dest_write_vec32(d + ch + s.vec_idx, c0_buf + ch * 32u);
-+        sh_dest_read_vec32(d + ch + s.vec_idx, c0_buf + ch * 32u);
++        sh_dest_read_vec32_masked(d + ch + s.vec_idx, c0_buf + ch * 32u, s.active_mask);
      }
 +
 +    uint32_t lw1 = W0, lh1 = H0;
 +    get_mip_wh(m1, lw1, lh1);
-+    sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, uw_buf);
-+    sh_dest_write_vec32(kRegBase + kTmpB + s.vec_idx, vw_buf);
++    sh_dest_write_vec32_masked(kRegBase + kTmpA + s.vec_idx, uw_buf, s.active_mask);
++    sh_dest_write_vec32_masked(kRegBase + kTmpB + s.vec_idx, vw_buf, s.active_mask);
 +    ckernel::tensix_sync();
 +    sh_tex_sample_mip_core(s, d, sampler, m1, filt, is_srgb, lw1, lh1, false);
++    ckernel::tensix_sync();
++    sh_dest_write_vec32_masked(kRegBase + kTmpA + s.vec_idx, c0_buf + 0u * 32u, s.active_mask);
++    sh_dest_write_vec32_masked(kRegBase + kTmpB + s.vec_idx, c0_buf + 1u * 32u, s.active_mask);
++    sh_dest_write_vec32_masked(kRegBase + kTmpC + s.vec_idx, c0_buf + 2u * 32u, s.active_mask);
      ckernel::tensix_sync();
-+    for (uint32_t ch = 0; ch < 4u; ch++) {
-+        sh_dest_write_vec32(kRegBase + kTmpA + s.vec_idx, c0_buf + ch * 32u);
-+        ckernel::tensix_sync();
-+        sh_mip_lerp_ch_scalar(d + ch, frac, sat);
-+    }
++    sh_mip_lerp_rgb_scalar(d, frac, sat);
++    ckernel::tensix_sync();
++    sh_dest_write_vec32_masked(kRegBase + kTmpA + s.vec_idx, c0_buf + 3u * 32u, s.active_mask);
++    ckernel::tensix_sync();
++    sh_mip_lerp_ch_scalar(d + 3u, frac, sat);
  }
  
  // Software Texture Unit (Workstream 2 + Wave 2B Mipmaps): fast path for non-mipmapped textures
-@@ -1296,8 +1285,8 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_eval_bf(
+@@ -1151,9 +1169,9 @@ __attribute__((always_inline)) inline void sh_run(const ShTri& s) {
+                 const uint32_t fl = instr_flags(w0);
+                 const uint32_t tex_mode = (fl & kFlagTexShadow) ? 3u : (fl & kFlagTexLod) ? 1u : (fl & kFlagTexBias) ? 2u : 0u;
+                 if (tex_mode != 0u) {
+-                    sfpi::dst_reg[kRegBase + kTmpC] = sh_src(in[3] >> 4, s.consts);
++                    sfpi::dst_reg[kRegBase + kTmpC] = sh_src(tex_lod_operand(in[3]), s.consts);
+                 }
+-                sh_tex2d(s, instr_dst(w0), a, b, in[3] & 0xFu, (fl & kFlagSat) != 0u, tex_mode);
++                sh_tex2d(s, instr_dst(w0), a, b, tex_sampler_id(in[3]), (fl & kFlagSat) != 0u, tex_mode);
+                 continue;
+             }
+             case kOpDdx:
+@@ -1213,9 +1231,9 @@ __attribute__((noinline)) inline void sh_jit_helper_dispatch(
+         case 7u: {
+             sfpi::vFloat u = sfpi::dst_reg[kRegBase + kTmpA];
+             sfpi::vFloat v = sfpi::dst_reg[kRegBase + kTmpB];
+-            const uint32_t samp = (op_arg >> 8) & 0xFu;
+-            const uint32_t tex_mode = (op_arg >> 12) & 0x3u;
+-            sh_tex2d(*s, dst_row, u, v, samp, (op_arg >> 16) != 0u, tex_mode);
++            const uint32_t samp = (op_arg >> 8) & 0xFFu;
++            const uint32_t tex_mode = (op_arg >> 16) & 0x3u;
++            sh_tex2d(*s, dst_row, u, v, samp, (op_arg >> 20) != 0u, tex_mode);
+             break;
+         }
+         case 8u: sh_deriv_vec(dst_row, src_row, s->vec_idx, 0u); break;
+@@ -1296,8 +1314,8 @@ __attribute__((always_inline)) inline sfpi::vFloat sh_eval_bf(
  __attribute__((noinline)) inline void sh_write_rgba16f(
      const ShTri& s, uint32_t o, uint32_t rg_row, uint32_t ba_row, uint32_t kill_row) {
      sfpi::vFloat active = sfpi::dst_reg[kill_row];
@@ -4986,7 +5823,7 @@ index 7622fdf..b7e9a75 100644
              sfpi::vUInt r16 = sh_f32_to_f16(sfpi::dst_reg[o + 0]);
              sfpi::vUInt g16 = sh_f32_to_f16(sfpi::dst_reg[o + 1]);
              sfpi::dst_reg[rg_row] = r16 | (g16 << 16);
-@@ -1310,7 +1299,10 @@ __attribute__((noinline)) inline void sh_write_rgba16f(
+@@ -1310,7 +1328,10 @@ __attribute__((noinline)) inline void sh_write_rgba16f(
              sfpi::vUInt a16 = sh_f32_to_f16(sfpi::dst_reg[o + 3]);
  #endif
              sfpi::dst_reg[ba_row] = b16 | (a16 << 16);
@@ -4998,7 +5835,7 @@ index 7622fdf..b7e9a75 100644
              sfpi::dst_reg[kRegBase + kTmpA] = sfpi::vFloat(sfpi::dst_reg[o + 3]);
              sfpi::vUInt ba_w = sfpi::vUInt(sfpi::dst_reg[ba_row]);
              sfpi::dst_reg[kRegBase + kTmpB] = sh_f16_to_f32(ba_w >> 16);
-@@ -1349,8 +1341,8 @@ __attribute__((noinline)) inline void sh_write_rgba16f(
+@@ -1349,8 +1370,8 @@ __attribute__((noinline)) inline void sh_write_rgba16f(
                  }
              }
          }
@@ -5008,7 +5845,7 @@ index 7622fdf..b7e9a75 100644
  }
  #else
  __attribute__((noinline)) inline void sh_blend_general(const ShTri& s, uint32_t o, uint32_t c_row, uint32_t kill_row) {
-@@ -1393,14 +1385,14 @@ __attribute__((noinline)) inline void sh_blend_general(const ShTri& s, uint32_t
+@@ -1393,14 +1414,14 @@ __attribute__((noinline)) inline void sh_blend_general(const ShTri& s, uint32_t
  // The fragment colour in registers out..out+3, written to the packed colour, blended with it if the triangle blends
  // (ttr::blend_channel / BlendDesc, core/src/ttraster/tile.h & frame.h).
  // Note: custom blend_mode >= 6 (and all RGBA16F writes) are dispatched outside v_if at CC stack depth 0.
@@ -5025,7 +5862,7 @@ index 7622fdf..b7e9a75 100644
  #ifdef RASTER_TARGET_SRGB
          sfpi::vUInt acc = raster_quantize(sh_linear_to_srgb(sfpi::dst_reg[o + 0]));
          acc = acc | (raster_quantize(sh_linear_to_srgb(sfpi::dst_reg[o + 1])) << 8);
-@@ -1411,30 +1403,31 @@ __attribute__((always_inline)) inline void sh_write_colour_at(const ShTri& s) {
+@@ -1411,30 +1432,31 @@ __attribute__((always_inline)) inline void sh_write_colour_at(const ShTri& s) {
          sfpi::vFloat r = sfpi::dst_reg[o], g = sfpi::dst_reg[o + 1], b = sfpi::dst_reg[o + 2], a = sfpi::dst_reg[o + 3];
          sfpi::dst_reg[kSlotR * kVectors + VEC_OFF] = sh_pack(r, g, b, a);
  #endif
@@ -5073,7 +5910,7 @@ index 7622fdf..b7e9a75 100644
  
  // Phase 1 of a vector: the active flag. Lanes inside the triangle (edge tests, unless the whole vector is inside) that pass the
  // depth test (all 8 OpenGL/Vulkan compare ops: Less, LEqual, Always, Greater, GEqual, Equal, NotEqual, Never) get 0, others -1.
-@@ -1522,24 +1515,37 @@ __attribute__((always_inline)) inline void sh_load_inputs_at(const ShTri& s) {
+@@ -1522,24 +1544,37 @@ __attribute__((always_inline)) inline void sh_load_inputs_at(const ShTri& s) {
  template <uint32_t REG_OFF, uint32_t VEC_OFF, uint32_t KILL_REG>
  __attribute__((always_inline)) inline void sh_commit_at(const ShTri& s) {
      sfpi::vFloat active = sfpi::dst_reg[kRegBase + KILL_REG];
@@ -5118,7 +5955,7 @@ index 7622fdf..b7e9a75 100644
  #if (RASTER_PLANE_MASK & 1)
  #ifdef RASTER_TARGET_RGBA16F
      if (!s.no_color_write) {
-@@ -1614,24 +1620,37 @@ __attribute__((always_inline)) inline void sh_shade(const ShTri& s) {
+@@ -1614,24 +1649,37 @@ __attribute__((always_inline)) inline void sh_shade(const ShTri& s) {
      sh_dispatch(s);
  #endif
      sfpi::vFloat active = sfpi::dst_reg[kRegBase + kKillReg];
@@ -5163,7 +6000,104 @@ index 7622fdf..b7e9a75 100644
  #if (RASTER_PLANE_MASK & 1)
  #ifdef RASTER_TARGET_RGBA16F
      if (!s.no_color_write) {
-@@ -1740,6 +1759,7 @@ inline void raster_triangle_shader(
+@@ -1681,6 +1729,17 @@ __attribute__((always_inline)) inline void sh_vis_depth(
+ #undef VIS_WRITE_HIT
+ }
+ 
++__attribute__((always_inline)) inline void sh_dst_skip_8() {
++    sfpi::dst_reg += 3;
++    sfpi::dst_reg += 3;
++    sfpi::dst_reg += 2;
++}
++
++__attribute__((always_inline)) inline void sh_dst_skip_16() {
++    sh_dst_skip_8();
++    sh_dst_skip_8();
++}
++
+ inline void raster_vis_shader(const volatile float* rec, float vis_tag) {
+     using namespace ttr::layout;
+     const volatile uint32_t* u = reinterpret_cast<const volatile uint32_t*>(rec);
+@@ -1695,36 +1754,55 @@ inline void raster_vis_shader(const volatile float* rec, float vis_tag) {
+     const float zc = rec[9], zx = rec[10], zy = rec[11];
+     const volatile uint32_t* classes = u + kVecClass;
+     for (uint32_t half = 0; half < 2; half++) {
+-        uint32_t bits = classes[half];
+-        for (uint32_t i = 0; i < 16; i++) {
+-            const uint32_t cls = bits & 3u;
+-            bits >>= 2;
+-            if (cls == 2u) {
+-                if (depth_func == 2u && !depth_write) {
+-                    if (!no_color_write) { sfpi::dst_reg[kSlotId * kVectors] = vis_tag; }
+-                } else {
+-                    sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+-                    sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+-                    sh_vis_depth(depth_func, depth_write, no_color_write, zc, zx, zy, vis_tag, dx, dy);
++        const uint32_t hbits = classes[half];
++        if (hbits == 0u) {
++            sh_dst_skip_16();
++            continue;
++        }
++        for (uint32_t face = 0; face < 2; face++) {
++            uint32_t fbits = (hbits >> (face * 16u)) & 0xFFFFu;
++            if (fbits == 0u) {
++                sh_dst_skip_8();
++                continue;
++            }
++            for (uint32_t p = 0; p < 4; p++) {
++                uint32_t pbits = fbits & 0xFu;
++                fbits >>= 4;
++                if (pbits == 0u) {
++                    sfpi::dst_reg += 2;
++                    continue;
+                 }
+-            } else if (cls == 1u) {
+-                sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
+-                sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+-                sfpi::vFloat e0 = a0 * dx + (b0 * dy + c0);
+-                v_if (e0 >= 0.0f) {
+-                    sfpi::vFloat e1 = a1 * dx + (b1 * dy + c1);
+-                    v_if (e1 >= 0.0f) {
+-                        sfpi::vFloat e2 = a2 * dx + (b2 * dy + c2);
+-                        v_if (e2 >= 0.0f) {
++                for (uint32_t lane = 0; lane < 2; lane++) {
++                    const uint32_t cls = pbits & 3u;
++                    pbits >>= 2;
++                    if (cls == 2u) {
++                        if (depth_func == 2u && !depth_write) {
++                            if (!no_color_write) { sfpi::dst_reg[kSlotId * kVectors] = vis_tag; }
++                        } else {
++                            sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
++                            sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
+                             sh_vis_depth(depth_func, depth_write, no_color_write, zc, zx, zy, vis_tag, dx, dy);
+                         }
++                    } else if (cls == 1u) {
++                        sfpi::vFloat dx = sfpi::dst_reg[kSlotDx * kVectors];
++                        sfpi::vFloat dy = sfpi::dst_reg[kSlotDy * kVectors];
++                        sfpi::vFloat e0 = a0 * dx + (b0 * dy + c0);
++                        v_if (e0 >= 0.0f) {
++                            sfpi::vFloat e1 = a1 * dx + (b1 * dy + c1);
++                            v_if (e1 >= 0.0f) {
++                                sfpi::vFloat e2 = a2 * dx + (b2 * dy + c2);
++                                v_if (e2 >= 0.0f) {
++                                    sh_vis_depth(depth_func, depth_write, no_color_write, zc, zx, zy, vis_tag, dx, dy);
++                                }
++                                v_endif;
++                            }
++                            v_endif;
++                        }
+                         v_endif;
+                     }
+-                    v_endif;
++                    sfpi::dst_reg++;
+                 }
+-                v_endif;
+             }
+-            sfpi::dst_reg++;
+         }
+     }
+ }
+@@ -1740,63 +1818,99 @@ inline void raster_triangle_shader(
      load_shader_tri(s, rec, table, cx, cy);
      if (s.depth_func == 7u || (s.no_color_write && !s.depth_write)) return;
      s.tex_mbx = tex_mbx;
@@ -5171,41 +6105,144 @@ index 7622fdf..b7e9a75 100644
      if (vis_mask != 0u) {
          s.depth_write = 0u;  // depth already written in Visibility Pass 1
      }
-@@ -1784,6 +1804,7 @@ inline void raster_triangle_shader(
-             for (uint32_t lane = 0; lane < 2; lane++) {
-                 if (act_arr[lane]) {
-                     s.vec_idx = half * 16u + p * 2u + lane;
-+                    s.active_mask = 0xFFFFFFFFu;
+     const bool use_pair = sh_has_pair(s.prog) || (s.jit_x2_fn != nullptr);
+     const volatile uint32_t* classes = reinterpret_cast<const volatile uint32_t*>(rec) + ttr::layout::kVecClass;
+     for (uint32_t half = 0; half < 2; half++) {
+-        uint32_t bits = classes[half];
+-        uint32_t vm = vis_mask >> (half * 16u);
+-        for (uint32_t p = 0; p < 8; p++) {
+-            const uint32_t cls0 = bits & 3u;
+-            const uint32_t cls1 = (bits >> 2) & 3u;
+-            bits >>= 4;
+-            const uint32_t vm0 = vm & 1u;
+-            const uint32_t vm1 = (vm >> 1) & 1u;
+-            vm >>= 2;
+-            const bool active0 = vis_mask != 0u ? (vm0 != 0u) : (cls0 != 0u);
+-            const bool active1 = vis_mask != 0u ? (vm1 != 0u) : (cls1 != 0u);
+-            if (use_pair && active0 && active1) {
+-                s.vec_idx = half * 16u + p * 2u;
+-                if (vis_mask != 0u) {
+-                    sfpi::dst_reg[kRegBase + kPairKill0] = -1.0f;
+-                    sfpi::vFloat c0 = sfpi::dst_reg[kSlotId * kVectors + 0];
+-                    v_if (c0 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill0] = 0.0f; }
+-                    v_endif;
+-                    sfpi::dst_reg[kRegBase + kPairKill1] = -1.0f;
+-                    sfpi::vFloat c1 = sfpi::dst_reg[kSlotId * kVectors + 1];
+-                    v_if (c1 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill1] = 0.0f; }
+-                    v_endif;
+-                } else {
+-                    if (cls0 == 1u) sh_active_partial_at<0, kPairKill0>(s);
+-                    else sh_active_full_at<0, kPairKill0>(s);
+-                    if (cls1 == 1u) sh_active_partial_at<1, kPairKill1>(s);
+-                    else sh_active_full_at<1, kPairKill1>(s);
+-                }
+-                sh_shade_pair(s);
+-                sfpi::dst_reg++;
+-                sfpi::dst_reg++;
++        const uint32_t hbits = classes[half];
++        const uint32_t hvm = (vis_mask >> (half * 16u)) & 0xFFFFu;
++        if ((vis_mask != 0u && hvm == 0u) || (vis_mask == 0u && hbits == 0u)) {
++            sh_dst_skip_16();
++            continue;
++        }
++        for (uint32_t face = 0; face < 2; face++) {
++            uint32_t bits = (hbits >> (face * 16u)) & 0xFFFFu;
++            uint32_t vm = (hvm >> (face * 8u)) & 0xFFu;
++            if ((vis_mask != 0u && vm == 0u) || (vis_mask == 0u && bits == 0u)) {
++                sh_dst_skip_8();
+                 continue;
+             }
+-            const uint32_t cls_arr[2] = {cls0, cls1};
+-            const bool act_arr[2] = {active0, active1};
+-            for (uint32_t lane = 0; lane < 2; lane++) {
+-                if (act_arr[lane]) {
+-                    s.vec_idx = half * 16u + p * 2u + lane;
++            for (uint32_t fp = 0; fp < 4; fp++) {
++                const uint32_t p = face * 4u + fp;
++                const uint32_t cls0 = bits & 3u;
++                const uint32_t cls1 = (bits >> 2) & 3u;
++                bits >>= 4;
++                const uint32_t vm0 = vm & 1u;
++                const uint32_t vm1 = (vm >> 1) & 1u;
++                vm >>= 2;
++                const bool active0 = vis_mask != 0u ? (vm0 != 0u) : (cls0 != 0u);
++                const bool active1 = vis_mask != 0u ? (vm1 != 0u) : (cls1 != 0u);
++                if (!active0 && !active1) {
++                    sfpi::dst_reg += 2;
++                    continue;
++                }
++                if (use_pair && active0 && active1) {
++                    s.vec_idx = half * 16u + p * 2u;
                      if (vis_mask != 0u) {
-                         sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
-                         sfpi::vFloat cur = sfpi::dst_reg[kSlotId * kVectors];
-@@ -1794,6 +1815,24 @@ inline void raster_triangle_shader(
+-                        sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
+-                        sfpi::vFloat cur = sfpi::dst_reg[kSlotId * kVectors];
+-                        v_if (cur == vis_tag) { sfpi::dst_reg[kRegBase + kKillReg] = 0.0f; }
++                        sfpi::dst_reg[kRegBase + kPairKill0] = -1.0f;
++                        sfpi::vFloat c0 = sfpi::dst_reg[kSlotId * kVectors + 0];
++                        v_if (c0 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill0] = 0.0f; }
++                        v_endif;
++                        sfpi::dst_reg[kRegBase + kPairKill1] = -1.0f;
++                        sfpi::vFloat c1 = sfpi::dst_reg[kSlotId * kVectors + 1];
++                        v_if (c1 == vis_tag) { sfpi::dst_reg[kRegBase + kPairKill1] = 0.0f; }
+                         v_endif;
+-                    } else if (cls_arr[lane] == 1u) {
+-                        sh_active_partial(s);
                      } else {
-                         sh_active_full(s);
-                     }
-+#ifdef RASTER_TEXTURES
-+                    // Build 32-bit active lane mask from kKillReg sign bits: skips completely-occluded Pass 3
-+                    // vectors AND stops NCRISC writer.cpp from gathering GDDR6 texels for dead/extrapolated pixels!
-+                    if (vis_mask != 0u || cls_arr[lane] == 1u || s.depth_func != 2u) {
-+                        uint32_t kbuf[32];
-+                        ckernel::tensix_sync();
-+                        sh_dest_read_vec32(kRegBase + kKillReg + s.vec_idx, kbuf);
-+                        uint32_t am = 0u;
-+                        for (uint32_t bi = 0; bi < 32u; bi++) {
-+                            if ((kbuf[bi] & 0x80000000u) == 0u) am |= (1u << bi);
-+                        }
-+                        if (am == 0u) {
-+                            sfpi::dst_reg++;
-+                            continue;
-+                        }
-+                        s.active_mask = am;
+-                        sh_active_full(s);
++                        if (cls0 == 1u) sh_active_partial_at<0, kPairKill0>(s);
++                        else sh_active_full_at<0, kPairKill0>(s);
++                        if (cls1 == 1u) sh_active_partial_at<1, kPairKill1>(s);
++                        else sh_active_full_at<1, kPairKill1>(s);
 +                    }
++                    sh_shade_pair(s);
++                    sfpi::dst_reg += 2;
++                    continue;
++                }
++                const uint32_t cls_arr[2] = {cls0, cls1};
++                const bool act_arr[2] = {active0, active1};
++                for (uint32_t lane = 0; lane < 2; lane++) {
++                    if (act_arr[lane]) {
++                        s.vec_idx = half * 16u + p * 2u + lane;
++                        s.active_mask = 0xFFFFFFFFu;
++                        if (vis_mask != 0u) {
++                            sfpi::dst_reg[kRegBase + kKillReg] = -1.0f;
++                            sfpi::vFloat cur = sfpi::dst_reg[kSlotId * kVectors];
++                            v_if (cur == vis_tag) { sfpi::dst_reg[kRegBase + kKillReg] = 0.0f; }
++                            v_endif;
++                        } else if (cls_arr[lane] == 1u) {
++                            sh_active_partial(s);
++                        } else {
++                            sh_active_full(s);
++                        }
++#ifdef RASTER_TEXTURES
++                        // Build 32-bit active lane mask from kKillReg sign bits: skips completely-occluded Pass 3
++                        // vectors AND stops NCRISC writer.cpp from gathering GDDR6 texels for dead/extrapolated pixels!
++                        if (vis_mask != 0u || cls_arr[lane] == 1u || s.depth_func != 2u) {
++                            uint32_t kbuf[32];
++                            ckernel::tensix_sync();
++                            sh_dest_read_vec32(kRegBase + kKillReg + s.vec_idx, kbuf);
++                            uint32_t am = 0u;
++                            for (uint32_t bi = 0; bi < 32u; bi++) {
++                                if ((kbuf[bi] & 0x80000000u) == 0u) am |= (1u << bi);
++                            }
++                            if (am == 0u) {
++                                sfpi::dst_reg++;
++                                continue;
++                            }
++                            s.active_mask = am;
++                        }
 +#endif
-                     sh_shade(s);   // the only single-vector call site
++                        sh_shade(s);   // the only single-vector call site
+                     }
+-                    sh_shade(s);   // the only single-vector call site
++                    sfpi::dst_reg++;
                  }
-                 sfpi::dst_reg++;
+-                sfpi::dst_reg++;
+             }
+         }
+     }
 diff --git a/core/src/tensix/kernels/compute.cpp b/core/src/tensix/kernels/compute.cpp
-index a8f8008..d47c101 100644
+index a8f8008..9756c69 100644
 --- a/core/src/tensix/kernels/compute.cpp
 +++ b/core/src/tensix/kernels/compute.cpp
 @@ -28,8 +28,8 @@
@@ -5229,8 +6266,12 @@ index a8f8008..d47c101 100644
      (void)clear_hi;
  
      constexpr auto cb_tri = tt::CBIndex::c_0;
-@@ -97,7 +99,7 @@ void kernel_main() {
-     cb_wait_front(cb_tex_mbx, 1);
+@@ -94,10 +96,10 @@ void kernel_main() {
+     (void)vis_meta;
+ #ifdef RASTER_TEXTURES
+     constexpr auto cb_tex_mbx = tt::CBIndex::c_5;
+-    cb_wait_front(cb_tex_mbx, 1);
++    cb_wait_front(cb_tex_mbx, 2);
      const uint32_t tex_mbx = get_tile_address(cb_tex_mbx, 0);
      MATH({
 -        ckernel::configure_dest_access<ckernel::MathThreadId>(DataFormat::UInt32, false);
@@ -5272,23 +6313,28 @@ index a8f8008..d47c101 100644
          uint32_t n_pages = 1;
  #ifdef RASTER_SHADERS
          float tile_cx = 0.0f, tile_cy = 0.0f;   // the tile centre in window pixels
-         uint32_t vis_count = 0, vis_pages = 0, vis_done = 0;
+-        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0;
+-        (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done;
++        uint32_t vis_count = 0, vis_pages = 0, vis_done = 0, face_mask = 0xFu;
 +        uint32_t chunk_pages = 0, chunk_recs = 0;
-         (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done;
++        (void)tile_cx; (void)tile_cy; (void)vis_count; (void)vis_pages; (void)vis_done; (void)face_mask;
 +        (void)chunk_pages; (void)chunk_recs;
  #endif
          for (uint32_t p = 0; p < n_pages; p++) {
              cb_wait_front(cb_tri, 1);
-@@ -135,6 +165,8 @@ void kernel_main() {
+@@ -134,7 +164,11 @@ void kernel_main() {
+                 tile_cy = word_to_float(words[kHdrCy]);
                  vis_count = words[kHdrVisCount];
                  vis_pages = words[kHdrVisPages];
++                face_mask = words[kHdrFaceMask];
++                if (face_mask == 0u) face_mask = 0xFu;
                  vis_done = 0;
 +                chunk_pages = 0;
 +                chunk_recs = 0;
  #else
                  n_pages = pages_for_records(remaining);
  #endif
-@@ -148,8 +180,8 @@ void kernel_main() {
+@@ -148,8 +182,8 @@ void kernel_main() {
                  (void)rec_slot;
                  if (vis_count > 0u && p < vis_pages) {
  #if (RASTER_PLANE_MASK & 5)
@@ -5299,7 +6345,7 @@ index a8f8008..d47c101 100644
                      const uint32_t* src_p = reinterpret_cast<const uint32_t*>(page);
                      for (uint32_t w = 0; w < kTileWords; w += 4) {
                          dst_p[w + 0] = src_p[w + 0];
-@@ -163,24 +195,29 @@ void kernel_main() {
+@@ -163,25 +197,31 @@ void kernel_main() {
                          const volatile float* rec = reinterpret_cast<const volatile float*>(page + slot * kRecordBytes);
                          const uint32_t flags = words[slot * kRecordWords + kFlags];
                          if (flags == kPageEnd) break;
@@ -5337,9 +6383,11 @@ index a8f8008..d47c101 100644
 +                        volatile uint32_t* vd =
 +                            reinterpret_cast<volatile uint32_t*>(0xFFBD8000u) + ckernel::sfpu::kSlotId * kTileWords;
                          for (uint32_t f = 0; f < 4u; f++) {
++                            if ((face_mask & (1u << f)) == 0u) continue;
                              const uint32_t f_base = f << 8;
                              const uint32_t v_face = f << 3;
-@@ -193,16 +230,16 @@ void kernel_main() {
+                             for (uint32_t row = 0; row < 16u; row++) {
+@@ -193,16 +233,16 @@ void kernel_main() {
                                          const uint32_t exp = ((w >> 23) & 0xFFu) - 127u;
                                          const uint32_t mant = (w & 0x007FFFFFu) | 0x00800000u;
                                          const uint32_t ri = (mant >> (23u - exp)) - 1u;
@@ -5359,7 +6407,7 @@ index a8f8008..d47c101 100644
                              const uint32_t vm = vis_mask[r];
                              if (vm == 0u) continue;
                              const volatile float* rec =
-@@ -211,17 +248,41 @@ void kernel_main() {
+@@ -211,17 +251,41 @@ void kernel_main() {
                                  DST_SYNC_MODE, DST_ACCUM_MODE, raster_triangle_shader, 0, VectorMode::RC_custom, rec,
                                  prog_table, tile_cx, tile_cy, vm, -static_cast<float>(r + 1u), tex_mbx);
                          }
@@ -5411,7 +6459,7 @@ index a8f8008..d47c101 100644
                          }
                      }
                  } else {
-@@ -302,7 +363,7 @@ void kernel_main() {
+@@ -302,7 +366,7 @@ void kernel_main() {
  #ifdef RASTER_TEXTURES
      // Leave RISC_DEST_ACCESS_CTRL in the hardware default (Float32, swizzle enabled) for subsequent kernels.
      MATH({
@@ -5421,10 +6469,10 @@ index a8f8008..d47c101 100644
      });
  #endif
 diff --git a/core/src/tensix/kernels/raster_layout.h b/core/src/tensix/kernels/raster_layout.h
-index 7694395..3c7f390 100644
+index 7694395..d971926 100644
 --- a/core/src/tensix/kernels/raster_layout.h
 +++ b/core/src/tensix/kernels/raster_layout.h
-@@ -90,10 +90,10 @@ constexpr uint32_t kHdrTileY = 2;
+@@ -90,10 +90,11 @@ constexpr uint32_t kHdrTileY = 2;
  constexpr uint32_t kHdrPages = 3;   // pages of the block (in shader frames the pages are not derived from the record count)
  constexpr uint32_t kHdrCx = 4;      // shader frames: centre of the tile in window pixels, as float bits (tx * 32 + 16)
  constexpr uint32_t kHdrCy = 5;
@@ -5434,24 +6482,121 @@ index 7694395..3c7f390 100644
 -constexpr uint32_t kVisMaxRecords = 1024;
 +constexpr uint32_t kHdrVisCount = 6;   // shader frames: leading opaque non-blend non-kill records for chunked 2-pass L1 visibility buffer (0: off)
 +constexpr uint32_t kHdrVisPages = 7;   // total pages spanned by those kHdrVisCount records (streamed in <= kVisMaxPages chunks)
++constexpr uint32_t kHdrFaceMask = 8;   // 4-bit active 16x16 face mask (bits 0..3 = TL, TR, BL, BR; 0 = all 4 faces 0xF)
 +constexpr uint32_t kVisMaxPages = 64;  // 256 KiB L1 scratch per chunk for tile records in visibility-buffer pass
 +constexpr uint32_t kVisMaxRecords = 2048;
  
  // Software Texture Unit (Workstream 2, RASTER_TEXTURES):
  //   tex_buf_ page 0: 16 TexDesc entries (8 words each = 128 words, rest padded to 4 KiB).
-@@ -130,6 +130,7 @@ constexpr uint32_t kTexMbxMip = 3;
+@@ -104,25 +105,26 @@ constexpr uint32_t kVisMaxRecords = 1024;
+ //     words   4..35:  coords[32] = packed (iy0 << 16) | ix0 (bilinear: +1 biased so 0 means -1)
+ //     words  36..163: taps[128]  = nearest: taps[0..31]; bilinear: c00[0..31], c10[0..31], c01[0..31], c11[0..31]
+ //     words 256..383: TexDesc[16] copied from tex_buf_ page 0 at startup (readable by both NCRISC and TRISC1).
+-constexpr uint32_t kTexMaxSamplers = 16;
++constexpr uint32_t kTexMaxSamplers = 24;
+ constexpr uint32_t kTexMaxMips = 12;
+ constexpr uint32_t kTexDescWords = 8;
+ constexpr uint32_t kTexCacheSlots = 128;  // 128 * 4 KiB = 512 KiB/core = 60 MiB chip-wide L1 software texture cache
+-// Page 0 of tex_buf_ (1024 uint32 words):
+-//   0..127:   TexDesc[16] (8 words each)
+-//   128..175: TexLodParams[16] (3 float words each: lod_bias, min_lod, max_lod)
+-//   192..575: MipTable[16][12] (2 words each: base_page, width | (height << 12) | (tiles_x << 24))
+-constexpr uint32_t kTexPageLodParams = 128;
+-constexpr uint32_t kTexPageMips = 192;
+-// Mailbox cb_tex_mbx (1024 uint32 words):
++// Page 0 of tex_buf_ (1024 uint32 words = 4 KiB):
++//   0..191:   TexDesc[24] (8 words each)
++//   192..263: TexLodParams[24] (3 float words each: lod_bias, min_lod, max_lod)
++//   264..839: MipTable[24][12] (2 words each: base_page, width | (height << 12) | (tiles_x << 24))
++constexpr uint32_t kTexPageLodParams = 192;
++constexpr uint32_t kTexPageMips = 264;
++// Mailbox cb_tex_mbx (2 pages = 2048 uint32 words = 8 KiB):
+ //   0..3:     cmd, sampler, filter, mip_level
+ //   4..35:    coords[32]
+ //   36..163:  taps[128]
+ //   164..227: uv scratch (uw[32], vw[32])
+-//   256..383: TexDesc[16]
+-//   384..431: TexLodParams[16]
+-//   448..831: MipTable[16][12]
+-//   832..1023: mipmap scratch (c0[4*32], frac_lod[32], tmp[32])
++//   228:      active_mask
++//   256..447: TexDesc[24]
++//   448..519: TexLodParams[24]
++//   520..1095: MipTable[24][12]
++//   1152..1343: mipmap scratch (c0[4*32], frac_lod[32], tmp[32])
+ constexpr uint32_t kTexMbxCmd = 0;
+ constexpr uint32_t kTexMbxSampler = 1;
+ constexpr uint32_t kTexMbxFilter = 2;
+@@ -130,10 +132,11 @@ constexpr uint32_t kTexMbxMip = 3;
  constexpr uint32_t kTexMbxCoords = 4;
  constexpr uint32_t kTexMbxTaps = 36;
  constexpr uint32_t kTexMbxUvScratch = 164;
 +constexpr uint32_t kTexMbxActiveMask = 228;
  constexpr uint32_t kTexMbxDescs = 256;
- constexpr uint32_t kTexMbxLodParams = 384;
- constexpr uint32_t kTexMbxMips = 448;
+-constexpr uint32_t kTexMbxLodParams = 384;
+-constexpr uint32_t kTexMbxMips = 448;
+-constexpr uint32_t kTexMbxMipScratch = 832;
++constexpr uint32_t kTexMbxLodParams = 448;
++constexpr uint32_t kTexMbxMips = 520;
++constexpr uint32_t kTexMbxMipScratch = 1152;
+ 
+ // TexDesc word offsets (8 uint32 words per sampler):
+ constexpr uint32_t kTdBasePage = 0;
+diff --git a/core/src/tensix/kernels/shader_isa.h b/core/src/tensix/kernels/shader_isa.h
+index 5e72df3..f945964 100644
+--- a/core/src/tensix/kernels/shader_isa.h
++++ b/core/src/tensix/kernels/shader_isa.h
+@@ -46,10 +46,16 @@ constexpr uint32_t kMaxRegs = 61;          // vector registers: rows of the thre
+ constexpr uint32_t kMaxConsts = 1024;      // scalars in the constant table
+ constexpr uint32_t kMaxInstructions = 2048;
+ constexpr uint32_t kMaxInputs = 32;        // varying components (eight vec4)
+-constexpr uint32_t kMaxTextures = 16;      // 2D RGBA8 texture samplers per frame
++constexpr uint32_t kMaxTextures = 24;      // 2D RGBA8 texture samplers per frame
+ constexpr uint32_t kMaxMipLevels = 12;     // mip levels 0..11 (up to 2048 -> 1)
+ constexpr uint32_t kInstrWords = 4;
+ 
++constexpr uint32_t tex_sampler_id(uint32_t w3) { return (w3 & 0xFu) | (((w3 >> 20) & 0x3u) << 4); }
++constexpr uint32_t tex_lod_operand(uint32_t w3) { return (w3 >> 4) & 0xFFFFu; }
++constexpr uint32_t tex_pack_w3(uint32_t s, uint32_t lod = 0u) {
++    return (s & 0xFu) | (((s >> 4) & 0x3u) << 20) | ((lod & 0xFFFFu) << 4);
++}
++
+ enum TexWrap : uint32_t {
+     kWrapRepeat = 0,
+     kWrapClamp = 1,
 diff --git a/core/src/tensix/kernels/writer.cpp b/core/src/tensix/kernels/writer.cpp
-index 52fc5da..785b1e5 100644
+index 52fc5da..ee70f5e 100644
 --- a/core/src/tensix/kernels/writer.cpp
 +++ b/core/src/tensix/kernels/writer.cpp
-@@ -150,6 +150,7 @@ void kernel_main() {
+@@ -66,7 +66,7 @@ void kernel_main() {
+     constexpr uint32_t cb_tex_cache = tt::CBIndex::c_4;
+     constexpr uint32_t cb_tex_mbx = tt::CBIndex::c_5;
+     const uint32_t cache_base = get_write_ptr(cb_tex_cache);
+-    cb_reserve_back(cb_tex_mbx, 1);
++    cb_reserve_back(cb_tex_mbx, 2);
+     const uint32_t mbx_addr = get_write_ptr(cb_tex_mbx);
+     volatile uint32_t* mbx = reinterpret_cast<volatile uint32_t*>(mbx_addr);
+ 
+@@ -97,7 +97,7 @@ void kernel_main() {
+     }
+     mbx[kTexMbxCmd] = 0u;
+     asm volatile("fence" ::: "memory");
+-    cb_push_back(cb_tex_mbx, 1);
++    cb_push_back(cb_tex_mbx, 2);
+ 
+     // Direct-mapped 128 x 4 KiB (512 KiB) cache tag directory + Morton LUTs in 2-cycle local RAM (stack).
+     constexpr uint32_t kSlotMask = kTexCacheSlots - 1u;
+@@ -132,7 +132,8 @@ void kernel_main() {
+                 break;
+             }
+             if (cmd == 1u) {
+-                const uint32_t samp = mbx[kTexMbxSampler] & (kTexMaxSamplers - 1u);
++                const uint32_t samp_raw = mbx[kTexMbxSampler];
++                const uint32_t samp = samp_raw < kTexMaxSamplers ? samp_raw : 0u;
+                 const uint32_t filt = mbx[kTexMbxFilter];
+                 const uint32_t mip = mbx[kTexMbxMip];
+                 const TexDescLocal& td = descs[samp];
+@@ -150,6 +151,7 @@ void kernel_main() {
                  }
                  const uint32_t ws = td.wrap_s;
                  const uint32_t wt = td.wrap_t;
@@ -5459,7 +6604,7 @@ index 52fc5da..785b1e5 100644
                  const uint32_t* __restrict__ coords = reinterpret_cast<const uint32_t*>(mbx_addr + kTexMbxCoords * 4u);
                  uint32_t* __restrict__ taps = reinterpret_cast<uint32_t*>(mbx_addr + kTexMbxTaps * 4u);
  
-@@ -157,8 +158,9 @@ void kernel_main() {
+@@ -157,8 +159,9 @@ void kernel_main() {
                  const uint32_t* __restrict__ cur_ptr = nullptr;
  
                  if (filt == 0u) {
@@ -5471,7 +6616,7 @@ index 52fc5da..785b1e5 100644
                          const uint32_t c = tex_from_dest_raw(coords[i]);
                          const uint32_t x = static_cast<uint32_t>(wrap_idx(static_cast<int32_t>(c & 0xFFFFu), W, ws));
                          const uint32_t y = static_cast<uint32_t>(wrap_idx(static_cast<int32_t>(c >> 16), H, wt));
-@@ -169,10 +171,59 @@ void kernel_main() {
+@@ -169,10 +172,59 @@ void kernel_main() {
                          }
                          taps[i] = cur_ptr[ry32[y & 31u] | rx32[x & 31u]];
                      }
@@ -5534,7 +6679,7 @@ index 52fc5da..785b1e5 100644
                          const uint32_t c = tex_from_dest_raw(coords[i]);
                          const int32_t ix = static_cast<int32_t>(c & 0xFFFFu) - 1;
                          const int32_t iy = static_cast<int32_t>(c >> 16) - 1;
-@@ -189,14 +240,12 @@ void kernel_main() {
+@@ -189,14 +241,12 @@ void kernel_main() {
                          const uint32_t lx0 = x0 & 31u, ly0 = y0 & 31u;
                          const uint32_t bx1 = x1 >> 5, by1 = y1 >> 5;
                          if (__builtin_expect(bx1 == bx0 && by1 == by0, 1)) {
@@ -5553,7 +6698,7 @@ index 52fc5da..785b1e5 100644
                          } else {
                              const uint32_t lx1 = x1 & 31u, ly1 = y1 & 31u;
                              const uint32_t pg10 = base_pg + by0 * tx_stride + bx1;
-@@ -206,14 +255,12 @@ void kernel_main() {
+@@ -206,14 +256,12 @@ void kernel_main() {
                              const uint32_t* p01 = (pg01 == pg00) ? cur_ptr : fetch_page(pg01);
                              const uint32_t* p11 = (pg11 == pg00) ? cur_ptr : (pg11 == pg10) ? p10 : (pg11 == pg01) ? p01 : fetch_page(pg11);
                              const uint32_t* p00 = (tags[(pg00 ^ (pg00 >> 7)) & kSlotMask] == pg00) ? cur_ptr : fetch_page(pg00);
@@ -5573,7 +6718,7 @@ index 52fc5da..785b1e5 100644
                  }
                  asm volatile("fence" ::: "memory");
 diff --git a/core/src/tensix/multichip.cpp b/core/src/tensix/multichip.cpp
-index 284ad64..3a4e46e 100644
+index 284ad64..04f7d78 100644
 --- a/core/src/tensix/multichip.cpp
 +++ b/core/src/tensix/multichip.cpp
 @@ -43,9 +43,41 @@ MultiChipRenderer::MultiChipRenderer(size_t n_chips) {
@@ -5662,7 +6807,7 @@ index 284ad64..3a4e46e 100644
                      uint8_t* row = dout.depth + static_cast<size_t>(dy) * dout.depth_stride;
                      if (dout.depth_format == 7) {
                          for (uint32_t i = 0; i < cw; i++) std::memcpy(row + static_cast<size_t>(tx + i) * 8u, &clear_d32, 4u);
-@@ -232,31 +269,85 @@ MultiChipFrame MultiChipRenderer::render(
+@@ -232,31 +269,222 @@ MultiChipFrame MultiChipRenderer::render(
              }
          });
      }
@@ -5682,34 +6827,171 @@ index 284ad64..3a4e46e 100644
 +        const char* fs = std::getenv("TTR_MC_FORCE_SPLIT");
 +        s_force_split = (fs != nullptr && fs[0] != '\0' && fs[0] != '0') ? 1 : 0;
 +    }
++    static int s_subtile_split = -1;
++    if (s_subtile_split < 0) {
++        const char* ss = std::getenv("TTR_SUBTILE_SPLIT");
++        s_subtile_split = (ss != nullptr && ss[0] == '0') ? 0 : 1;
++    }
 +    size_t total_recs = 0;
 +    for (const auto& [tx, ty] : active) {
 +        total_recs += bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).size();
 +    }
 +    const bool shaded = !frame.shaders.empty();
 +    const size_t cores_per_chip = renderers_[0]->worker_cores().size();
++    const bool do_subtile = shaded && s_subtile_split != 0 && !active.empty();
++
++    struct SubTileItem {
++        int tx, ty;
++        uint8_t fmask;
++        uint32_t fc[4];
++        double w;
++    };
++    auto face_subset_weight = [&](uint8_t fm, const uint32_t fc[4]) -> double {
++        double w = 0.0;
++        for (int f = 0; f < 4; f++) {
++            if (!(fm & (1u << f))) continue;
++            w += (fc[f] > 0u) ? (62.5 + static_cast<double>(fc[f])) : 1.0;
++        }
++        return w;
++    };
++    auto build_items = [&](size_t core_budget) -> std::vector<SubTileItem> {
++        std::vector<SubTileItem> items;
++        items.reserve(std::max(active.size(), core_budget));
++        for (const auto& [tx, ty] : active) {
++            SubTileItem it{tx, ty, 0xFu, {0, 0, 0, 0}, 0.0};
++            if (do_subtile && active.size() < core_budget) {
++                const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
++                const int32_t mx = (tx * 32 + 16) * 16;
++                const int32_t my = (ty * 32 + 16) * 16;
++                for (const BinEntry& e : entries) {
++                    if (e.coverage == TileCoverage::Full) {
++                        it.fc[0]++; it.fc[1]++; it.fc[2]++; it.fc[3]++;
++                        continue;
++                    }
++                    const SetupTriangle& tri = setup.tris[e.tri];
++                    const int32_t xmin = std::min({tri.x[0], tri.x[1], tri.x[2]});
++                    const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
++                    const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
++                    const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
++                    const bool hl = xmin < mx, hr = xmax >= mx, ht = ymin < my, hb = ymax >= my;
++                    if (ht && hl) it.fc[0]++;
++                    if (ht && hr) it.fc[1]++;
++                    if (hb && hl) it.fc[2]++;
++                    if (hb && hr) it.fc[3]++;
++                }
++                it.w = face_subset_weight(0xFu, it.fc);
++            } else {
++                it.w = tile_weight(bins, tx, ty, shaded);
++            }
++            items.push_back(it);
++        }
++        if (!do_subtile || items.size() >= core_budget) return items;
++        // Greedily split heaviest tiles 2-way along the best axis (H {0x3,0xC} vs V {0x5,0xA}, then
++        // individual 16x16 faces) using exact per-face record counts until idle Blackhole cores are full!
++        while (items.size() < core_budget) {
++            size_t best = items.size();
++            double best_w = 0.0;
++            for (size_t i = 0; i < items.size(); i++) {
++                const uint8_t fm = items[i].fmask;
++                if (__builtin_popcount(fm) < 2) continue;
++                // Only split if at least 2 active faces in this item have records!
++                int non_empty = 0;
++                for (int f = 0; f < 4; f++) if ((fm & (1u << f)) && items[i].fc[f] > 0u) non_empty++;
++                if (non_empty < 2) continue;
++                if (items[i].w > best_w) {
++                    best_w = items[i].w;
++                    best = i;
++                }
++            }
++            if (best >= items.size() || best_w < 80.0) break;
++            const SubTileItem cur = items[best];
++            uint8_t m_a = 0, m_b = 0;
++            if (cur.fmask == 0xFu) {
++                const double h_max = std::max(face_subset_weight(0x3u, cur.fc), face_subset_weight(0xCu, cur.fc));
++                const double v_max = std::max(face_subset_weight(0x5u, cur.fc), face_subset_weight(0xAu, cur.fc));
++                if (v_max < h_max) { m_a = 0x5u; m_b = 0xAu; }
++                else { m_a = 0x3u; m_b = 0xCu; }
++            } else {
++                // Split any 2-face mask (0x3, 0xC, 0x5, 0xA) into its two individual 16x16 faces.
++                const uint8_t lo = static_cast<uint8_t>(cur.fmask & static_cast<uint8_t>(-static_cast<int>(cur.fmask)));
++                m_a = lo;
++                m_b = static_cast<uint8_t>(cur.fmask ^ lo);
++            }
++            SubTileItem a = cur, b = cur;
++            a.fmask = m_a; a.w = face_subset_weight(m_a, cur.fc);
++            b.fmask = m_b; b.w = face_subset_weight(m_b, cur.fc);
++            items[best] = a;
++            items.push_back(b);
++        }
++        return items;
++    };
++    auto plan_items = [&](const std::vector<CoreCoord>& cores, const std::vector<SubTileItem>& items) -> std::vector<CorePlan> {
++        if (items.empty() || cores.empty()) return {};
++        const size_t parts = std::min(cores.size(), items.size());
++        std::vector<CorePlan> plan(parts);
++        for (size_t i = 0; i < parts; i++) plan[i].core = cores[i];
++        if (items.size() <= parts) {
++            for (size_t i = 0; i < items.size(); i++) {
++                plan[i].tiles.emplace_back(items[i].tx, items[i].ty);
++                plan[i].face_masks.push_back(items[i].fmask);
++            }
++            return plan;
++        }
++        std::vector<SubTileItem> sorted = items;
++        std::stable_sort(sorted.begin(), sorted.end(), [](const SubTileItem& a, const SubTileItem& b) { return a.w > b.w; });
++        std::vector<double> load(parts, 0.0);
++        for (const SubTileItem& it : sorted) {
++            size_t best = 0;
++            for (size_t p = 1; p < parts; p++) if (load[p] < load[best]) best = p;
++            plan[best].tiles.emplace_back(it.tx, it.ty);
++            plan[best].face_masks.push_back(it.fmask);
++            load[best] += it.w;
++        }
++        return plan;
++    };
++
 +    const bool use_single_chip =
 +        !s_force_split && chips() > 1 && !active.empty() &&
-+        active.size() <= cores_per_chip && total_recs <= 2400;
++        (do_subtile ? (active.size() * 4u <= cores_per_chip) : (active.size() <= cores_per_chip)) &&
++        total_recs <= 2400;
 +
 +    if (use_single_chip) {
 +        const size_t chosen = rr_chip_.fetch_add(1, std::memory_order_relaxed) % chips();
++        const auto items = build_items(cores_per_chip);
 +        out.times.partition_ms = ms_since(t0);
 +        DeviceOptions chip_opt = opt;
 +        if (chip_opt.host_threads == 0) {
 +            chip_opt.host_threads = std::max<size_t>(1, std::thread::hardware_concurrency());
 +        }
-+        const auto plan = plan_balanced(renderers_[chosen]->worker_cores(), active, bins, shaded);
++        const auto plan = plan_items(renderers_[chosen]->worker_cores(), items);
 +        DeviceFrame part = renderers_[chosen]->render(frame, setup, bins, plan, chip_opt, &fb_);
 +        out.times.chip[chosen] = part.times;
-+        out.times.chip_tiles[chosen] = active.size();
-+        out.times.chip_records[chosen] = total_recs;
++        out.times.chip_tiles[chosen] = items.size();
++        out.times.chip_records[chosen] = part.times.records;
 +        out.fb = &fb_;
 +        out.times.wall_ms = ms_since(t_start);
 +        return out;
 +    }
 +
-+    const auto bands = split_balanced(active, bins, chips(), shaded);
++    const size_t total_cores = chips() * cores_per_chip;
++    std::vector<SubTileItem> items = build_items(total_cores);
++    std::stable_sort(items.begin(), items.end(), [](const SubTileItem& a, const SubTileItem& b) { return a.w > b.w; });
++    std::vector<std::vector<SubTileItem>> bands(chips());
++    std::vector<double> chip_load(chips(), 0.0);
++    const bool cap_by_cores = items.size() <= total_cores;
++    for (const SubTileItem& it : items) {
++        size_t best = 0;
++        double best_l = 1e300;
++        for (size_t c = 0; c < chips(); c++) {
++            if (cap_by_cores && bands[c].size() >= cores_per_chip) continue;
++            if (chip_load[c] < best_l) {
++                best_l = chip_load[c];
++                best = c;
++            }
++        }
++        bands[best].push_back(it);
++        chip_load[best] += it.w;
++    }
 +    out.times.partition_ms = ms_since(t0);
 +
      DeviceOptions chip_opt = opt;
@@ -5735,7 +7017,7 @@ index 284ad64..3a4e46e 100644
 +            std::lock_guard<std::mutex> lk(wp->mu);
 +            wp->fn = [&, c]() {
 +                try {
-+                    const auto plan = plan_balanced(renderers_[c]->worker_cores(), bands[c], bins, shaded);
++                    const auto plan = plan_items(renderers_[c]->worker_cores(), bands[c]);
 +                    parts[c] = renderers_[c]->render(frame, setup, bins, plan, chip_opt, &fb_);
 +                } catch (...) {
 +                    errors[c] = std::current_exception();
@@ -5744,17 +7026,17 @@ index 284ad64..3a4e46e 100644
 +            wp->has_job = true;
 +        }
 +        wp->cv_go.notify_one();
-+    }
+     }
+-    for (auto& t : threads) {
+-        t.join();
 +    if (chips() > 0) {
 +        try {
-+            const auto plan0 = plan_balanced(renderers_[0]->worker_cores(), bands[0], bins, shaded);
++            const auto plan0 = plan_items(renderers_[0]->worker_cores(), bands[0]);
 +            parts[0] = renderers_[0]->render(frame, setup, bins, plan0, chip_opt, &fb_);
 +        } catch (...) {
 +            errors[0] = std::current_exception();
 +        }
-     }
--    for (auto& t : threads) {
--        t.join();
++    }
 +    for (size_t c = 1; c < chips(); c++) {
 +        ChipWorker* wp = workers_[c - 1].get();
 +        std::unique_lock<std::mutex> lk(wp->mu);
@@ -5762,6 +7044,17 @@ index 284ad64..3a4e46e 100644
      }
      for (auto& e : errors) {
          if (e) {
+@@ -266,9 +494,7 @@ MultiChipFrame MultiChipRenderer::render(
+     for (size_t c = 0; c < chips(); c++) {
+         out.times.chip[c] = parts[c].times;
+         out.times.chip_tiles[c] = bands[c].size();
+-        for (const auto& [tx, ty] : bands[c]) {
+-            out.times.chip_records[c] += bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty)).size();
+-        }
++        out.times.chip_records[c] = parts[c].times.records;
+     }
+     out.fb = &fb_;
+     out.times.wall_ms = ms_since(t_start);
 diff --git a/core/src/tensix/multichip.h b/core/src/tensix/multichip.h
 index 5b92f4a..2abf904 100644
 --- a/core/src/tensix/multichip.h
@@ -5797,8 +7090,38 @@ index 5b92f4a..2abf904 100644
  };
  
  }  // namespace ttr
+diff --git a/core/src/tensix/shader_codegen.cpp b/core/src/tensix/shader_codegen.cpp
+index 7e459b6..0f6f5cf 100644
+--- a/core/src/tensix/shader_codegen.cpp
++++ b/core/src/tensix/shader_codegen.cpp
+@@ -151,7 +151,7 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level)
+         if (op == kOpTex) {
+             const uint32_t fl = instr_flags(in[0]);
+             if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
+-                const uint32_t lw = in[3] >> 4;
++                const uint32_t lw = tex_lod_operand(in[3]);
+                 if (lw & kSrcConst) {
+                     const uint32_t ci = lw & kSrcIndexMask;
+                     if (ci < n_consts) {
+@@ -256,14 +256,14 @@ void program(Writer& w, const ShaderProgram& p, uint32_t index, uint32_t level)
+                 operand(w, names[k], in[1 + k], from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
+             }
+             if (tex_mode != 0u) {
+-                const uint32_t lw = in[3] >> 4;
++                const uint32_t lw = tex_lod_operand(in[3]);
+                 const int32_t from = reaching[n][2];
+                 const uint32_t ci = lw & kSrcIndexMask;
+                 const std::string cloc = (lw & kSrcConst) && ci < n_consts && const_local[ci] ? "kc" + std::to_string(ci) : std::string();
+                 operand(w, "l", lw, from >= 0 && local[static_cast<size_t>(from)] ? "d" + std::to_string(from) : std::string(), cloc);
+                 w.line("        sfpi::dst_reg[kRegBase + kTmpC] = l;");
+             }
+-            w.line("        sh_tex2d(s, %uu, a, b, %uu, %s, %uu);", instr_dst(in[0]), in[3] & 0xFu,
++            w.line("        sh_tex2d(s, %uu, a, b, %uu, %s, %uu);", instr_dst(in[0]), tex_sampler_id(in[3]),
+                    (fl & kFlagSat) ? "true" : "false", tex_mode);
+             w.line("    }");
+             continue;
 diff --git a/core/src/tensix/shader_jit.cpp b/core/src/tensix/shader_jit.cpp
-index 9b39a90..bd4a7ca 100644
+index 9b39a90..168a1da 100644
 --- a/core/src/tensix/shader_jit.cpp
 +++ b/core/src/tensix/shader_jit.cpp
 @@ -278,7 +278,7 @@ uint32_t scratch_needed_x1(uint32_t op) {
@@ -5810,6 +7133,35 @@ index 9b39a90..bd4a7ca 100644
          case kOpSlt: case kOpSge: case kOpSeq: case kOpSne: return 5;  // d, a, b, ta, tb
          case kOpCmp: case kOpSel: return 5;   // d, a, b, c, ta
          case kOpKill: return 1;
+@@ -352,7 +352,7 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
+         if (op == kOpTex) {
+             const uint32_t fl = instr_flags(in[0]);
+             if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
+-                const uint32_t lw = in[3] >> 4;
++                const uint32_t lw = tex_lod_operand(in[3]);
+                 if (lw & kSrcConst) {
+                     const uint32_t ci = lw & kSrcIndexMask;
+                     if (ci < n_consts) {
+@@ -535,7 +535,7 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
+                 const uint32_t v = load_src(1);
+                 em.sfpstore(v, kTmpB);
+                 if (tex_mode != 0u) {
+-                    const uint32_t lw = in[3] >> 4;
++                    const uint32_t lw = tex_lod_operand(in[3]);
+                     const uint32_t t = req_lreg();
+                     const bool has_abs = (lw & kSrcAbs) != 0;
+                     const bool has_neg = (lw & kSrcNeg) != 0;
+@@ -561,8 +561,8 @@ std::vector<uint32_t> compile_x1(const ShaderProgram& p) {
+                     }
+                     em.sfpstore(t, kTmpC);
+                 }
+-                const uint32_t samp = in[3] & 0xFu;
+-                const uint32_t op_arg = 7u | (samp << 8) | (tex_mode << 12) | (sat ? (1u << 16) : 0u);
++                const uint32_t samp = tex_sampler_id(in[3]);
++                const uint32_t op_arg = 7u | (samp << 8) | (tex_mode << 16) | (sat ? (1u << 20) : 0u);
+                 em.emit_raw(rv_addi(10, 8, 0));                                   // mv a0, s0 (const ShTri*)
+                 rv_emit_u32(em.code, 11, op_arg);                                 // li a1, op_arg
+                 em.emit_raw(rv_addi(12, 0, static_cast<int32_t>(dst_reg)));       // li a2, dst_reg
 diff --git a/core/src/tensix/tensix_backend.cpp b/core/src/tensix/tensix_backend.cpp
 index ef4bb9f..17f22c6 100644
 --- a/core/src/tensix/tensix_backend.cpp
@@ -5825,10 +7177,38 @@ index ef4bb9f..17f22c6 100644
      opt.direct = &out;
      t0 = Clock::now();
 diff --git a/core/src/tensix/tensix_renderer.cpp b/core/src/tensix/tensix_renderer.cpp
-index c0ee0de..30d1fb5 100644
+index c0ee0de..954f8e2 100644
 --- a/core/src/tensix/tensix_renderer.cpp
 +++ b/core/src/tensix/tensix_renderer.cpp
-@@ -276,39 +276,60 @@ std::vector<std::pair<int, int>> all_tiles(uint32_t tiles_x, uint32_t tiles_y) {
+@@ -141,11 +141,17 @@ std::vector<uint32_t> build_program_table(const Frame& frame, bool enable_jit) {
+     return t;
+ }
+ 
++inline void face_vec_mask(uint8_t fmask, uint32_t& m0, uint32_t& m1) {
++    m0 = ((fmask & 1u) ? 0x0000FFFFu : 0u) | ((fmask & 2u) ? 0xFFFF0000u : 0u);
++    m1 = ((fmask & 4u) ? 0x0000FFFFu : 0u) | ((fmask & 8u) ? 0xFFFF0000u : 0u);
++}
++
+ // Encode one (tile, triangle) record at word offset `at` of `w`. `shaded`: the frame has shader triangles, so every record
+ // carries its depth and blend state in the flags and the kernel's shader path draws it.
+ void encode_record(
+     std::vector<uint32_t>& w, size_t at, const Frame& frame, const SetupResult& setup, const SetupTriangle& tri,
+-    TileCoverage cov, int tx, int ty, DepthFunc frame_depth, bool shaded, uint32_t plane_mask, uint64_t* vec_counts = nullptr) {
++    TileCoverage cov, int tx, int ty, DepthFunc frame_depth, bool shaded, uint32_t plane_mask, uint64_t* vec_counts = nullptr,
++    const VectorClasses* pre_vc = nullptr) {
+     using namespace layout;
+     for (int e = 0; e < 3; e++) {
+         const TileEdge te = make_tile_edge(tri.edge[e], tx, ty);
+@@ -214,7 +220,7 @@ void encode_record(
+                  (!tri.color_write ? kFlagNoColorWrite : 0u);
+     }
+     w[at + kFlags] = flags;
+-    const VectorClasses vc = classify_vectors(tri, tx, ty, cov);
++    const VectorClasses vc = pre_vc != nullptr ? *pre_vc : classify_vectors(tri, tx, ty, cov);
+     w[at + kVecClass + 0] = vc.word[0];
+     w[at + kVecClass + 1] = vc.word[1];
+     if (vec_counts != nullptr) {
+@@ -276,39 +282,60 @@ std::vector<std::pair<int, int>> all_tiles(uint32_t tiles_x, uint32_t tiles_y) {
      return t;
  }
  
@@ -5908,7 +7288,7 @@ index c0ee0de..30d1fb5 100644
      for (size_t i = 0; i < parts; i++) {
          if (chunks[i].empty()) {
              continue;
-@@ -438,7 +459,7 @@ RasterKernels create_raster_kernels(
+@@ -438,7 +465,7 @@ RasterKernels create_raster_kernels(
          defines["RASTER_TARGET_SRGB"] = "1";
      } else if (frame.target_format == TargetFormat::Rgba16F) {
          defines["RASTER_TARGET_RGBA16F"] = "1";
@@ -5917,7 +7297,7 @@ index c0ee0de..30d1fb5 100644
              defines["RASTER_VIS_NONNEG_ALPHA"] = "1";
          }
      }
-@@ -650,15 +671,86 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -650,15 +677,154 @@ DeviceFrame TensixRenderer::render_impl(
              throw std::runtime_error("the shader programs of the frame do not fit the program table (" + std::to_string(kMaxTablePages) + " pages)");
          }
      }
@@ -5987,6 +7367,71 @@ index c0ee0de..30d1fb5 100644
 +        }
 +    };
 +
++    auto plan_face_mask = [&](size_t c, size_t ti) -> uint8_t {
++        if (ti < plan[c].face_masks.size()) {
++            const uint8_t fm = plan[c].face_masks[ti] & 0xFu;
++            if (fm != 0u) return fm;
++        }
++        return 0xFu;
++    };
++
++    // For sub-tile face-split jobs (face_mask != 0xF), filter triangles to those actually intersecting
++    // the assigned 16x16 face(s) in parallel across host threads before sizing DRAM pages.
++    struct FilteredTile {
++        std::vector<BinEntry> entries;
++        std::vector<VectorClasses> vcs;
++    };
++    struct SubJobRef {
++        int tx, ty;
++        uint8_t fmask;
++    };
++    std::vector<std::vector<int>> sub_map(plan.size());
++    std::vector<SubJobRef> sub_refs;
++    for (size_t c = 0; c < plan.size(); c++) {
++        sub_map[c].assign(plan[c].tiles.size(), -1);
++        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
++            const uint8_t fm = plan_face_mask(c, ti);
++            if (fm != 0xFu) {
++                sub_map[c][ti] = static_cast<int>(sub_refs.size());
++                sub_refs.push_back({plan[c].tiles[ti].first, plan[c].tiles[ti].second, fm});
++            }
++        }
++    }
++    std::vector<FilteredTile> filtered_tiles(sub_refs.size());
++    if (!sub_refs.empty()) {
++        parallel_for(sub_refs.size(), opt.host_threads, [&](size_t si) {
++            const SubJobRef& sr = sub_refs[si];
++            const auto& raw_entries = bins.tile(static_cast<uint32_t>(sr.tx), static_cast<uint32_t>(sr.ty));
++            uint32_t m0 = 0u, m1 = 0u;
++            face_vec_mask(sr.fmask, m0, m1);
++            FilteredTile& ft = filtered_tiles[si];
++            ft.entries.reserve(raw_entries.size());
++            ft.vcs.reserve(raw_entries.size());
++            const int32_t mx = (sr.tx * 32 + 16) * 16;
++            const int32_t my = (sr.ty * 32 + 16) * 16;
++            const bool want_l = (sr.fmask & 0x5u) != 0u, want_r = (sr.fmask & 0xAu) != 0u;
++            const bool want_t = (sr.fmask & 0x3u) != 0u, want_b = (sr.fmask & 0xCu) != 0u;
++            for (const BinEntry& e : raw_entries) {
++                const SetupTriangle& tri = setup.tris[e.tri];
++                if (e.coverage != TileCoverage::Full) {
++                    const int32_t xmin = std::min({tri.x[0], tri.x[1], tri.x[2]});
++                    const int32_t xmax = std::max({tri.x[0], tri.x[1], tri.x[2]});
++                    const int32_t ymin = std::min({tri.y[0], tri.y[1], tri.y[2]});
++                    const int32_t ymax = std::max({tri.y[0], tri.y[1], tri.y[2]});
++                    if ((!want_l && xmax < mx) || (!want_r && xmin >= mx) ||
++                        (!want_t && ymax < my) || (!want_b && ymin >= my))
++                        continue;
++                }
++                VectorClasses vc = classify_vectors(tri, sr.tx, sr.ty, e.coverage);
++                vc.word[0] &= m0;
++                vc.word[1] &= m1;
++                if (vc.word[0] == 0u && vc.word[1] == 0u) continue;
++                ft.entries.push_back(e);
++                ft.vcs.push_back(vc);
++            }
++        });
++    }
++
 +    std::vector<uint32_t>& first_page = first_page_scratch_[opt.slot];
 +    std::vector<uint32_t>& n_pages = n_pages_scratch_[opt.slot];
 +    std::vector<uint32_t>& first_block = first_block_scratch_[opt.slot];
@@ -5998,16 +7443,21 @@ index c0ee0de..30d1fb5 100644
      for (size_t c = 0; c < plan.size(); c++) {
          first_page[c] = pages_total;
          first_block[c] = blocks_total;
-         for (const auto& [tx, ty] : plan[c].tiles) {
-             const auto& entries = bins.tile(tx, ty);
+-        for (const auto& [tx, ty] : plan[c].tiles) {
+-            const auto& entries = bins.tile(tx, ty);
 -            pages_total += shaded ? layout_shader_block(frame, setup, entries, nullptr)
 -                                  : pages_for_records(static_cast<uint32_t>(entries.size()));
++        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
++            const auto [tx, ty] = plan[c].tiles[ti];
++            const int si = sub_map[c][ti];
++            const auto& entries = si >= 0 ? filtered_tiles[static_cast<size_t>(si)].entries
++                                          : bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
 +            pages_total += preload_pg + (shaded ? layout_shader_block(frame, setup, entries, nullptr)
 +                                                : pages_for_records(static_cast<uint32_t>(entries.size())));
              out.tile_rendered[static_cast<size_t>(ty) * frame.tiles_x() + tx] = 1;
          }
          n_pages[c] = pages_total - first_page[c];
-@@ -674,7 +766,7 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -674,15 +840,24 @@ DeviceFrame TensixRenderer::render_impl(
      // a triangle with any other depth function takes the general path.
      const DepthFunc kernel_depth = frame.depth_func == DepthFunc::LessEqual ? DepthFunc::LessEqual : DepthFunc::Less;
      struct CoreCounts {
@@ -6016,19 +7466,30 @@ index c0ee0de..30d1fb5 100644
      };
      std::vector<CoreCounts> counts(plan.size());
      auto encode_core = [&](size_t c) {
-@@ -682,6 +774,10 @@ DeviceFrame TensixRenderer::render_impl(
+         CoreCounts& cc = counts[c];
          size_t base = static_cast<size_t>(first_page[c]) * (kPageBytes / 4);
          std::vector<uint32_t> position;
-         for (const auto& [tx, ty] : plan[c].tiles) {
+-        for (const auto& [tx, ty] : plan[c].tiles) {
+-            const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
++        for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
++            const auto [tx, ty] = plan[c].tiles[ti];
++            const uint8_t fm = plan_face_mask(c, ti);
++            const int si = sub_map[c][ti];
 +            if (preload_depth) {
 +                pack_preload_depth_tile(&words[base], static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
 +                base += kTileWords;
 +            }
-             const auto& entries = bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
++            const auto& entries = si >= 0 ? filtered_tiles[static_cast<size_t>(si)].entries
++                                          : bins.tile(static_cast<uint32_t>(tx), static_cast<uint32_t>(ty));
++            const auto* pre_vcs = si >= 0 ? &filtered_tiles[static_cast<size_t>(si)].vcs : nullptr;
              const uint32_t block_pages = shaded ? layout_shader_block(frame, setup, entries, &position)
                                                  : pages_for_records(static_cast<uint32_t>(entries.size()));
-@@ -693,14 +789,15 @@ DeviceFrame TensixRenderer::render_impl(
+             words[base + kHdrRecords] = static_cast<uint32_t>(entries.size());
+@@ -691,16 +866,18 @@ DeviceFrame TensixRenderer::render_impl(
+             words[base + kHdrPages] = block_pages;
+             put_float(words, base + kHdrCx, static_cast<float>(tx * kTileSize + kTileSize / 2));
              put_float(words, base + kHdrCy, static_cast<float>(ty * kTileSize + kTileSize / 2));
++            words[base + kHdrFaceMask] = static_cast<uint32_t>(fm);
              if (shaded) {
                  uint32_t vis_count = 0, vis_pages = 0;
 -                const bool vis_nonneg_alpha = is_f16 && opt.direct != nullptr && (opt.direct->color_flags & 4u) != 0u;
@@ -6046,7 +7507,7 @@ index c0ee0de..30d1fb5 100644
                          vis_count++;
                          vis_pages = pg;
                      }
-@@ -711,6 +808,10 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -711,12 +888,17 @@ DeviceFrame TensixRenderer::render_impl(
                  }
                  words[base + kHdrVisCount] = vis_count;
                  words[base + kHdrVisPages] = vis_pages;
@@ -6057,7 +7518,15 @@ index c0ee0de..30d1fb5 100644
              }
              for (size_t i = 0; i < entries.size(); i++) {
                  const SetupTriangle& tri = setup.tris[entries[i].tri];
-@@ -784,121 +885,316 @@ DeviceFrame TensixRenderer::render_impl(
+                 uint64_t vc[2] = {0, 0};
+                 const size_t at = shaded ? base + static_cast<size_t>(position[i]) * kRecordWords : base + (i + 1) * kRecordWords;
+-                encode_record(words, at, frame, setup, tri, entries[i].coverage, tx, ty, kernel_depth, shaded, mask, vc);
++                encode_record(words, at, frame, setup, tri, entries[i].coverage, tx, ty, kernel_depth, shaded, mask, vc,
++                              pre_vcs != nullptr ? &(*pre_vcs)[i] : nullptr);
+                 if (shaded) {
+                     // The next record starts on the next page: mark the unused tail of this one.
+                     const uint32_t slot_end = position[i] % kRecordsPerPage + record_slots(frame, tri);
+@@ -784,121 +966,316 @@ DeviceFrame TensixRenderer::render_impl(
          }
      }
      if (textured) {
@@ -6474,7 +7943,7 @@ index c0ee0de..30d1fb5 100644
          }
      }
  
-@@ -922,7 +1218,7 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -922,7 +1299,7 @@ DeviceFrame TensixRenderer::render_impl(
      // Build a cache key over every compile-time parameter of the program.
      std::string pkey;
      pkey.reserve(128);
@@ -6483,7 +7952,7 @@ index c0ee0de..30d1fb5 100644
      pkey += std::to_string(mask) + "|" + (opt.float_planes ? "1" : "0") + "|" +
              (frame.depth_func == DepthFunc::LessEqual ? "1" : "0") + "|" + (opt.cover_count ? "1" : "0") + "|" +
              (shaded ? "1" : "0") + "|" + (textured ? "1" : "0") + "|" + (compiled ? "1" : "0") + "|" +
-@@ -951,7 +1247,7 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -951,10 +1328,10 @@ DeviceFrame TensixRenderer::render_impl(
          if (shaded) {
              make_cb(tt::CBIndex::c_1, kMaxTablePages);
              make_cb(tt::CBIndex::c_2, kVisMaxPages);
@@ -6491,8 +7960,12 @@ index c0ee0de..30d1fb5 100644
 +            make_cb(tt::CBIndex::c_3, 3);  // kVisMaxRecords * 6 bytes = 12 KiB (vis_mask + rec_slot)
              if (textured) {
                  make_cb(tt::CBIndex::c_4, kTexCacheSlots);
-                 make_cb(tt::CBIndex::c_5, 1);
-@@ -984,25 +1280,31 @@ DeviceFrame TensixRenderer::render_impl(
+-                make_cb(tt::CBIndex::c_5, 1);
++                make_cb(tt::CBIndex::c_5, 2);
+             }
+         }
+         for (uint32_t bit = 0; bit < 5; bit++) {
+@@ -984,25 +1361,31 @@ DeviceFrame TensixRenderer::render_impl(
      const uint32_t clear_r_bits = float_bits(frame.clear_color[0]);
      const uint32_t clear_g_bits = float_bits(frame.clear_color[1]);
      const uint32_t clear_b_bits = float_bits(frame.clear_color[2]);
@@ -6530,7 +8003,7 @@ index c0ee0de..30d1fb5 100644
                  const size_t c = static_cast<size_t>(pi);
                  const uint32_t nt = static_cast<uint32_t>(plan[c].tiles.size());
                  SetRuntimeArgs(prog, entry->reader, core, {in_addr, first_page[c], n_pages[c], table_pages});
-@@ -1010,15 +1312,19 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1010,15 +1393,19 @@ DeviceFrame TensixRenderer::render_impl(
                  else SetRuntimeArgs(prog, entry->writer, core, {out_addr, first_block[c], nt});
                  SetRuntimeArgs(
                      prog, entry->compute, core,
@@ -6552,7 +8025,7 @@ index c0ee0de..30d1fb5 100644
      if (sync_stages) distributed::Finish(cq);  // optional barrier to isolate upload time
      out.times.upload_ms = ms_since(t0);
  
-@@ -1039,6 +1345,33 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1039,6 +1426,33 @@ DeviceFrame TensixRenderer::render_impl(
          {distributed::ShardDataTransfer{shard0}.host_data(raw.data()).region(BufferRegion(0, out_bytes))}, out_buf_, true);
      out.times.read_ms = ms_since(t0);
      trace("  device section done", opt.slot);
@@ -6586,7 +8059,33 @@ index c0ee0de..30d1fb5 100644
      }   // device_lock released
      // Untile: a tile holds four 16x16 faces (TL, TR, BL, BR), each row-major, so every face row is a
      // 16-word copy into the frame. Colour is a plain copy; depth is a plain copy; the id plane is
-@@ -1076,6 +1409,7 @@ DeviceFrame TensixRenderer::render_impl(
+@@ -1046,20 +1460,23 @@ DeviceFrame TensixRenderer::render_impl(
+     struct Job {
+         uint32_t block;
+         int tx, ty;
++        uint8_t face_mask;
+     };
+     std::vector<Job> jobs;
+     jobs.reserve(blocks_total);
+     {
+         uint32_t block = 0;
+         for (size_t c = 0; c < plan.size(); c++) {
+-            for (const auto& [tx, ty] : plan[c].tiles) {
+-                jobs.push_back({block++, tx, ty});
++            for (size_t ti = 0; ti < plan[c].tiles.size(); ti++) {
++                const auto [tx, ty] = plan[c].tiles[ti];
++                jobs.push_back({block++, tx, ty, plan_face_mask(c, ti)});
+             }
+         }
+     }
+     auto decode = [&](const Job& job) {
+         const uint32_t block = job.block;
+         const int tx = job.tx, ty = job.ty;
++        const uint8_t fmask = job.face_mask;
+         uint32_t rank = 0;
+         if (opt.direct != nullptr) {
+             const DirectOutput& dout = *opt.direct;
+@@ -1076,12 +1493,14 @@ DeviceFrame TensixRenderer::render_impl(
                          const uint32_t* tile_ba = &raw[(static_cast<size_t>(block) * planes + ba_rank) * kTileWords];
                          const bool opq16 = (cflags & 2u) != 0u;
                          const bool to_rgb10a2 = (cflags & 4u) != 0u;
@@ -6594,7 +8093,14 @@ index c0ee0de..30d1fb5 100644
                          auto qn = [](float v, float mx) -> uint32_t {
                              if (!(v > 0.0f)) return 0u;
                              if (v >= 1.0f) return static_cast<uint32_t>(mx);
-@@ -1104,9 +1438,17 @@ DeviceFrame TensixRenderer::render_impl(
+                             return static_cast<uint32_t>(std::floor(v * mx + 0.5f));
+                         };
+                         for (uint32_t face = 0; face < 4; face++) {
++                            if ((fmask & (1u << face)) == 0u) continue;
+                             const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
+                             if (px >= fw) continue;
+                             const uint32_t count = std::min(16u, fw - px);
+@@ -1104,9 +1523,17 @@ DeviceFrame TensixRenderer::render_impl(
                                      }
                                      continue;
                                  }
@@ -6613,8 +8119,32 @@ index c0ee0de..30d1fb5 100644
                                      for (uint32_t i = 0; i < count; i++) {
                                          out32[2 * i + 0] = src_rg[i];
                                          out32[2 * i + 1] = src_ba[i];
+@@ -1128,6 +1555,7 @@ DeviceFrame TensixRenderer::render_impl(
+                         }
+                     } else {
+                         for (uint32_t face = 0; face < 4; face++) {
++                            if ((fmask & (1u << face)) == 0u) continue;
+                             const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
+                             if (px >= fw) continue;
+                             const uint32_t count = std::min(16u, fw - px);
+@@ -1155,6 +1583,7 @@ DeviceFrame TensixRenderer::render_impl(
+                     }
+                 } else if (bit == 1 && dout.depth != nullptr) {
+                     for (uint32_t face = 0; face < 4; face++) {
++                        if ((fmask & (1u << face)) == 0u) continue;
+                         const uint32_t px = static_cast<uint32_t>(tx) * 32u + (face & 1u) * 16u;
+                         if (px >= fw) continue;
+                         const uint32_t count = std::min(16u, fw - px);
+@@ -1202,6 +1631,7 @@ DeviceFrame TensixRenderer::render_impl(
+             }
+             const uint32_t* tile = &raw[(static_cast<size_t>(block) * planes + rank++) * kTileWords];
+             for (uint32_t face = 0; face < 4; face++) {
++                if ((fmask & (1u << face)) == 0u) continue;
+                 for (uint32_t r = 0; r < 16; r++) {
+                     const uint32_t* src = tile + face * 256 + r * 16;
+                     const size_t idx = fb.index(tx * 32 + (face & 1) * 16, ty * 32 + (face >> 1) * 16 + r);
 diff --git a/core/src/tensix/tensix_renderer.h b/core/src/tensix/tensix_renderer.h
-index ba2bae7..7115170 100644
+index ba2bae7..0de6021 100644
 --- a/core/src/tensix/tensix_renderer.h
 +++ b/core/src/tensix/tensix_renderer.h
 @@ -13,6 +13,7 @@
@@ -6625,7 +8155,15 @@ index ba2bae7..7115170 100644
  #include <utility>
  #include <vector>
  
-@@ -122,6 +123,14 @@ private:
+@@ -32,6 +33,7 @@ namespace ttr {
+ struct CorePlan {
+     tt::tt_metal::CoreCoord core;                      // logical worker core
+     std::vector<std::pair<int, int>> tiles;            // (tx, ty)
++    std::vector<uint8_t> face_masks;                   // optional per-tile 4-bit 16x16 face mask (empty -> 0xF all faces)
+ };
+ 
+ struct DeviceOptions {
+@@ -122,6 +124,14 @@ private:
      struct CachedProgram {
          std::unique_ptr<tt::tt_metal::distributed::MeshWorkload> workload;
          tt::tt_metal::KernelHandle reader = 0, writer = 0, compute = 0;
@@ -6640,7 +8178,7 @@ index ba2bae7..7115170 100644
      };
      DeviceFrame render_impl(
          const Frame& frame, const SetupResult& setup, const TileBins& bins, const std::vector<CorePlan>& plan, const DeviceOptions& opt,
-@@ -132,12 +141,19 @@ private:
+@@ -132,12 +142,19 @@ private:
      std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> in_buf_, out_buf_, tex_buf_;
      size_t in_pages_cap_ = 0, out_pages_cap_ = 0, tex_pages_cap_ = 0;
      uint64_t tex_cache_sig_ = 0;
@@ -6660,7 +8198,7 @@ index ba2bae7..7115170 100644
      // One frame at a time uses the chip (buffers, program, upload, run, read-back); encoding and untiling of
      // frames in other slots overlap with it.
      std::mutex device_mutex_;
-@@ -155,17 +171,18 @@ std::vector<CorePlan> plan_row_major(
+@@ -155,17 +172,18 @@ std::vector<CorePlan> plan_row_major(
  std::vector<std::pair<int, int>> all_tiles(uint32_t tiles_x, uint32_t tiles_y);
  
  // Estimated cost of drawing a tile, in arbitrary units: a fixed part per tile plus one per triangle
@@ -6714,3 +8252,85 @@ index a994790..e512f4e 100644
 +}
 +
  }  // namespace ttr
+diff --git a/core/src/ttraster/shader.cpp b/core/src/ttraster/shader.cpp
+index 1f71559..c6b207a 100644
+--- a/core/src/ttraster/shader.cpp
++++ b/core/src/ttraster/shader.cpp
+@@ -59,8 +59,9 @@ std::string validate_shader(const ShaderProgram& p) {
+         for (uint32_t s = 0; s < 3; s++) {
+             const uint32_t w = in.w[1 + s];
+             if (op == kOpTex && s == 2) {
+-                const uint32_t samp = w & 0xFu;
+-                const uint32_t lod_op = w >> 4;
++                if (w & 0xFFC00000u) return where + "reserved sampler bits";
++                const uint32_t samp = tex_sampler_id(w);
++                const uint32_t lod_op = tex_lod_operand(w);
+                 if (samp >= kMaxTextures) return where + "sampler index out of range";
+                 if (fl & (kFlagTexLod | kFlagTexBias | kFlagTexShadow)) {
+                     if (lod_op & ~(kSrcIndexMask | kSrcConst | kSrcNeg | kSrcAbs)) return where + "reserved lod operand bits";
+@@ -305,11 +306,11 @@ ShaderResult run_shader(const ShaderProgram& p, const float* inputs, const float
+         const float a = v[0], b = v[1], c = v[2];
+         if (op == kOpTex) {
+             const uint32_t fl = instr_flags(in.w[0]);
+-            const uint32_t samp = in.w[3] & 0xFu;
++            const uint32_t samp = tex_sampler_id(in.w[3]);
+             const bool is_txl = (fl & kFlagTexLod) != 0u;
+             const bool is_txb = (fl & kFlagTexBias) != 0u;
+             const bool is_shd = (fl & kFlagTexShadow) != 0u;
+-            const float arg3 = (is_txl || is_txb || is_shd) ? eval_src_val(in.w[3] >> 4, p, r) : 0.0f;
++            const float arg3 = (is_txl || is_txb || is_shd) ? eval_src_val(tex_lod_operand(in.w[3]), p, r) : 0.0f;
+             float rgba[4];
+             if (is_shd) sample_tex2d_shadow(textures, n_textures, samp, a, b, arg3, rgba);
+             else sample_tex2d_lod(textures, n_textures, samp, a, b, arg3, is_txl, rgba);
+@@ -388,7 +389,7 @@ void run_shader_quad(
+             continue;
+         }
+         if (op == kOpTex) {
+-            const uint32_t samp = in.w[3] & 0xFu;
++            const uint32_t samp = tex_sampler_id(in.w[3]);
+             const bool is_txl = (fl & kFlagTexLod) != 0u;
+             const bool is_txb = (fl & kFlagTexBias) != 0u;
+             const bool is_shd = (fl & kFlagTexShadow) != 0u;
+@@ -398,7 +399,7 @@ void run_shader_quad(
+             for (int q = 0; q < 4; q++) {
+                 uq[q] = eval_src_val(in.w[1], p, rq[q]);
+                 vq[q] = eval_src_val(in.w[2], p, rq[q]);
+-                lod_arg[q] = (is_txl || is_txb || is_shd) ? eval_src_val(in.w[3] >> 4, p, rq[q]) : 0.0f;
++                lod_arg[q] = (is_txl || is_txb || is_shd) ? eval_src_val(tex_lod_operand(in.w[3]), p, rq[q]) : 0.0f;
+             }
+             if (is_shd) {
+                 for (int q = 0; q < 4; q++) {
+@@ -495,7 +496,7 @@ uint32_t ShaderBuilder::tex2d(uint32_t dst4, Src u, Src v, uint32_t sampler, boo
+     in.w[0] = make_word0(kOpTex, sat ? kFlagSat : 0u, dst4);
+     in.w[1] = u.bits;
+     in.w[2] = v.bits;
+-    in.w[3] = sampler;
++    in.w[3] = tex_pack_w3(sampler);
+     p_.code.push_back(in);
+     return dst4;
+ }
+diff --git a/scripts/build_mesa.sh b/scripts/build_mesa.sh
+index 7cad1a4..5f7c926 100755
+--- a/scripts/build_mesa.sh
++++ b/scripts/build_mesa.sh
+@@ -70,6 +70,20 @@ if git -C "$src" apply --reverse --check "$patch2" 2>/dev/null; then
+ else
+     git -C "$src" apply "$patch2"
+ fi
++if [[ $llvm == 1 ]]; then
++    patch3="$root/api/gl/patches/0003-lavapipe-ue58-compat.patch"
++    if git -C "$src" apply --reverse --check "$patch3" 2>/dev/null; then
++        echo "lavapipe compat patch already applied"
++    else
++        git -C "$src" apply "$patch3"
++    fi
++    patch4="$root/api/gl/patches/0004-draw-llvm-parallel-vs.patch"
++    if git -C "$src" apply --reverse --check "$patch4" 2>/dev/null; then
++        echo "draw_llvm parallel VS patch already applied"
++    else
++        git -C "$src" apply "$patch4"
++    fi
++fi
+ lpdir="$src/src/gallium/drivers/llvmpipe"
+ cp "$root/api/gl/llvmpipe_tensix/"lp_tensix.[ch] "$root/core/include/ttraster/ttraster_isa.h" "$lpdir/"
+ sed 's/ttr_prog/lp_ttr_prog/g; s/SP_TENSIX_SHADER_H/LP_TENSIX_SHADER_H/g; s/sp_tensix_shader\.h/lp_tensix_shader.h/g' \

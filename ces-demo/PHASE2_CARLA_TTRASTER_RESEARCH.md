@@ -150,3 +150,13 @@
 | `1280×640` (`LP_NUM_THREADS=4` 부스 CPU 공유) | 11.1× | **168.0 ms** (vs CPU 181.4 ms) | 376.4 ms | **4.77 FPS** (vs CPU 4.55) | **CPU 단독 대비 역전, PSNR 54.02 dB** |
 | `1920×960` Full HD (`LP_NUM_THREADS=12`) | 25.0× | **189.9 ms** (vs CPU 190.1 ms) | 416.6 ms | 4.25 FPS | 12스레드 Ryzen 9700X AVX-512 대등 |
 
+### 5.3 Round 2 추가 최적화 (Zero-Fallback, 16×16 Sub-Tile Split, Parallel `draw_llvm` VS, UE5 CVar)
+
+| 최적화 단계 | 주요 구현 | 단독 `sharp` 2-Cam / 7-Cam (종합 FPS) | 라이브 4-Chip 부스 (`2560×1440`) |
+| --- | --- | :---: | :---: |
+| Round 1 기준 (`831c618`) | 80 MiB GDDR6 텍스처 풀, Chunked VisBuf, LPT, 100% JIT | 102.0 / 248.7 ms (**7.62 FPS**) | 210 / 355 ms (**3.86 FPS**) |
+| Tier 1 (UE5 `Engine.ini` + `HZBOcclusion=2` + `LP_NUM_THREADS=8`) | `r.HZBOcclusion=2`로 측면 카메라 1,630개 H/W 오클루전 쿼리 제거, Bloom/EyeAdaptation/SkyLUT 경량화 (`Compute 1.69 → 0.66 ms`) | 98.2 / 209.4 ms (**8.30 FPS**) | — |
+| Tier 2-4 (MOV-Compacting Allocator + 24-Sampler ISA) | `TTR_OP_TEX`/`V_OUT` 프래그멘테이션 즉시 `MOV` 컴팩션 + 3-op remat (레지스터 폴백 **10,938 → 0건**), `TTR_MAX_TEXTURES=24` (8 KiB 2-page mailbox, 폴백 **-63%**) | 98.6 / 212.8 ms | — |
+| Tier 2-5 (`16×16` Sub-Tile H/V Split + 계층형 SFPU 스킵 + `TTR_FAST_MIP=1`) | 유휴 220 Blackhole 코어 전체 활용(정확한 per-face bbox 가중 2-way H/V 분할), `dst_reg` 빈 half/face/pair 1-사이클 스킵, 마스크드 Trilinear MMIO (**BasePass `6.8 → 3.1–3.8 ms`, 2× 가속**, `ttr_tex_bench` 1080p 16-layer **171.6 FPS / 10.42 Gpix/s**) | 92.7 / 192.7 ms (**8.87 FPS**) | — |
+| **Tier 2-6 + Tier 1-3 (Parallel `draw_llvm` VS + 부스 스케줄링)** | `draw_pt_vsplit` `SEGMENT_SIZE=4096`/`MAP_SIZE=1024`, 영속 스핀-조건변수 워커 풀로 순수 VS 멀티스레드 병렬화 (`TTR_VS_THREADS=4..6`, `MAE=0.0001`), RViz2/Compare `nice -n 5` + `live_stream_node.py` 1600×900 직접 합성 | **91.5 / 189.3 ms (8.98 FPS, +17.8%)** | **193.5 / 299.2 ms (4.66 FPS, p50 5.27 FPS, +20.7%)** |
+

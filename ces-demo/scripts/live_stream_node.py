@@ -117,7 +117,7 @@ class LiveStreamNode(Node):
         self.create_subscription(Image, "/ces/ui/ae_right", self._on_ae_right, qos_rel)
         self.create_subscription(Image, "/ces/ui/compare", self._on_comp, qos_rel)
         self.create_subscription(String, "/ces/ui/vp_stats", self._on_vp_stats, qos_ui)
-        self.create_timer(0.08, self._emit)
+        self.create_timer(0.10, self._emit)
 
     def _on_vp_top(self, msg: Image) -> None:
         im = _decode_img(msg)
@@ -156,14 +156,13 @@ class LiveStreamNode(Node):
             vt, ar, cp, vs = self.vp_top, self.ae_right, self.comp, dict(self.vp_stats)
         if vt is None and ar is None:
             return
-        left_top = cv2.resize(vt, (1270, 624)) if vt is not None else np.full((624, 1270, 3), 20, np.uint8)
-        left_bot = _render_vp_radar(vs, 1270, 546)
+        left_top = cv2.resize(vt, (799, 432), interpolation=cv2.INTER_LINEAR) if vt is not None else np.full((432, 799, 3), 20, np.uint8)
+        left_bot = _render_vp_radar(vs, 799, 378)
         left = np.vstack([left_top, left_bot])
-        right = cv2.resize(ar, (1272, 1170)) if ar is not None else np.full((1170, 1272, 3), 20, np.uint8)
-        top = np.hstack([left, np.full((1170, 2, 3), (38, 46, 60), np.uint8), right])
-        bot = cv2.resize(cp, (2544, 132)) if cp is not None else np.full((132, 2544, 3), 16, np.uint8)
-        full = np.vstack([top, bot])
-        out = cv2.resize(full, (OUT_W, OUT_H), interpolation=cv2.INTER_LINEAR)
+        right = cv2.resize(ar, (799, 810), interpolation=cv2.INTER_LINEAR) if ar is not None else np.full((810, 799, 3), 20, np.uint8)
+        top = np.hstack([left, np.full((810, 2, 3), (38, 46, 60), np.uint8), right])
+        bot = cv2.resize(cp, (OUT_W, 90), interpolation=cv2.INTER_LINEAR) if cp is not None else np.full((90, OUT_W, 3), 16, np.uint8)
+        out = np.vstack([top, bot])
         ok, enc = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 78])
         if ok:
             tmp = OUT_PATH.with_suffix(".tmp.jpg")

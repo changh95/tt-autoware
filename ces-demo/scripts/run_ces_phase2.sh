@@ -151,8 +151,10 @@ fi
 XODR_HOST_PATH="$CARLA_MAPS_DIR/${MAP_NAME}.xodr"
 RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
 
-CARLA_LP_THREADS="${CARLA_LP_THREADS:-12}"
-CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_LP_THREADS="${CARLA_LP_THREADS:-8}"
+CARLA_VS_THREADS="${CARLA_VS_THREADS:-4}"
+CARLA_FAST_MIP="${CARLA_FAST_MIP:-1}"
+CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
 CARLA_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_PORT}"
 
 if [ "$DRY" = 1 ]; then
@@ -270,6 +272,28 @@ trap 'exit 130' INT TERM
 
 # Launch CARLA 1.0 on Blackhole Chip 2 & Chip 3 via tt-raster + Mesa 26.3.0 (unless --carla-external)
 if [ "$CARLA_EXT" = 0 ]; then
+  if [ "${CARLA_KEEP_ENGINE_INI:-0}" != "1" ]; then
+    CARLA_INI_DIR="$HOME/.config/Epic/CarlaUnreal/Saved/Config/Linux"
+    mkdir -p "$CARLA_INI_DIR"
+    cat >"$CARLA_INI_DIR/Engine.ini" <<'UEINI'
+[ConsoleVariables]
+r.HZBOcclusion=2
+r.BloomQuality=0
+r.EyeAdaptationQuality=0
+r.LightShaftQuality=0
+r.SSR.Quality=0
+r.Tonemapper.Quality=0
+r.TranslucencyLightingVolume.Blur=0
+r.MaterialQualityLevel=0
+r.SkyAtmosphere.FastSkyLUT.Width=64
+r.SkyAtmosphere.FastSkyLUT.Height=32
+r.SkyAtmosphere.AerialPerspectiveLUT.Width=16
+r.SkyAtmosphere.SampleCountMax=8
+r.StaticMeshLODDistanceScale=3.0
+r.SkeletalMeshLODBias=3
+r.ViewDistanceScale=0.65
+UEINI
+  fi
   log "launching CARLA 1.0 on Blackhole Chip 2 & Chip 3 (tt-raster + Mesa 26.3.0, port=$CARLA_PORT)"
   CARLA_CMD=(
     env
@@ -283,6 +307,8 @@ if [ "$CARLA_EXT" = 0 ]; then
     TTR_LP_CHIPS=2
     TTR_ALLOW_ZPREPASS=0
     TTR_IGNORE_WRITEONLY_STENCIL=1
+    "TTR_FAST_MIP=${CARLA_FAST_MIP}"
+    "TTR_VS_THREADS=${CARLA_VS_THREADS}"
     "LP_NUM_THREADS=${CARLA_LP_THREADS}"
     "VK_ICD_FILENAMES=${MESA_ICD}"
     "$CARLA_DIR/CarlaUnreal.sh"
@@ -440,7 +466,7 @@ QStatusBar { background-color: #0d121c; color: #94a3b8; border-top: 1px solid #1
 QPushButton { background-color: #151c29; color: #cbd5e1; border: 1px solid #243044; border-radius: 3px; padding: 2px 8px; }
 QSS
 log "launching Single Native Autoware RViz2 window (${W}x${H}) on $DISP"
-cxd "export DISPLAY=$DISP $GL_ENV; exec rviz2 -d /ces_out/ces_unified.rviz -s '' -stylesheet /ces_out/rviz_ces_dark.qss >/ces_out/rviz_unified.log 2>&1"
+cxd "export DISPLAY=$DISP $GL_ENV; exec nice -n 5 rviz2 -d /ces_out/ces_unified.rviz -s '' -stylesheet /ces_out/rviz_ces_dark.qss >/ces_out/rviz_unified.log 2>&1"
 sleep 4
 
 # Start Phase 1's unmodified inference + comparison nodes (`visionpilot`, `autoe2e`, `compare`)
@@ -455,7 +481,7 @@ NODE_ARGS=(
 log "starting VisionPilot (Chip $VP_CHIP), AutoE2E (Chip $AE_CHIP), and Compare ROS 2 nodes"
 cxd "exec python3 -B /ces_scripts/ces_replay_node.py --role visionpilot ${NODE_ARGS[*]} >/ces_out/node_vp.log 2>&1"
 cxd "exec python3 -B /ces_scripts/ces_replay_node.py --role autoe2e ${NODE_ARGS[*]} >/ces_out/node_ae.log 2>&1"
-cxd "exec python3 -B /ces_scripts/ces_replay_node.py --role compare ${NODE_ARGS[*]} >/ces_out/node_cmp.log 2>&1"
+cxd "exec nice -n 5 python3 -B /ces_scripts/ces_replay_node.py --role compare ${NODE_ARGS[*]} >/ces_out/node_cmp.log 2>&1"
 sleep 1
 
 # Start Phase 2 CARLA 1.0 Closed-Loop Player with mounted carla-1.0 cp310 wheel on PYTHONPATH
@@ -513,7 +539,7 @@ while :; do
   if [ "$WATCHDOG" = 1 ]; then
     if ! cx 'pgrep -x rviz2 >/dev/null'; then
       log "WATCHDOG: rviz2 exited; restarting unified window"
-      cxd "export DISPLAY=$DISP $GL_ENV; exec rviz2 -d /ces_out/ces_unified.rviz -s '' -stylesheet /ces_out/rviz_ces_dark.qss >>/ces_out/rviz_unified.log 2>&1"
+      cxd "export DISPLAY=$DISP $GL_ENV; exec nice -n 5 rviz2 -d /ces_out/ces_unified.rviz -s '' -stylesheet /ces_out/rviz_ces_dark.qss >>/ces_out/rviz_unified.log 2>&1"
     fi
     for _r in visionpilot autoe2e compare; do
       if ! cx "pgrep -f 'ces_replay_node.py --role ${_r}' >/dev/null"; then
