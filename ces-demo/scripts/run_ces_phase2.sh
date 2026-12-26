@@ -20,7 +20,7 @@
 #   --traffic N                   Number of CARLA Traffic Manager NPC vehicles per server (default: 24)
 #   --postprocess                 Enable UE5 camera postprocess effects (photorealistic sky + AutoExposure)
 #   --unload-foliage              Unload Foliage/Particles/Decals/Props layers for max FPS (20+ FPS closed-loop)
-#   --cam-preset PRESET           Camera resolution preset: fast (default, 384px 22+ FPS) | crisp (512px ~20 FPS) | sharp (640px) | full (1024px)
+#   --cam-preset PRESET           Camera resolution preset: crisp (default, 512px ~20 FPS) | fast (384px 20+ FPS) | sharp (640px) | full (1024px)
 #   --quality-level TIER          CARLA quality tier: Low (default, max FPS) | Medium (+ 512px CSM sun shadows)
 #   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.033333 = 30 Hz, exact 10 Hz AE history)
 #   --target-speed MPS            Cruise target speed in m/s (default: 12.5)
@@ -70,7 +70,7 @@ TTRASTER_LIB="${TTRASTER_LIB:-$EXPERIMENTS_DIR/tt-raster/build/core/libttraster.
 
 X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
 DUAL_CARLA="auto"
-DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="24"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="fast"
+DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="24"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="crisp"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"; CARLA_AE_PORT="2010"; CARLA_AE_TM_PORT="8010"; AE_PORT_SET=0
 
@@ -346,17 +346,18 @@ r.BloomQuality=0
 r.EyeAdaptationQuality=0
 r.LightShaftQuality=0
 r.SSR.Quality=0
-r.Tonemapper.Quality=0
+r.Tonemapper.Quality=2
 r.TranslucencyLightingVolume.Blur=0
-r.MaterialQualityLevel=0
-r.MaxAnisotropy=0
-r.SkyAtmosphere.FastSkyLUT.Width=32
-r.SkyAtmosphere.FastSkyLUT.Height=16
-r.SkyAtmosphere.AerialPerspectiveLUT.Width=8
-r.SkyAtmosphere.SampleCountMax=4
-r.StaticMeshLODDistanceScale=4.5
-r.SkeletalMeshLODBias=3
-r.ViewDistanceScale=0.45
+r.MaterialQualityLevel=1
+r.Streaming.MipBias=0
+r.MaxAnisotropy=4
+r.SkyAtmosphere.FastSkyLUT.Width=64
+r.SkyAtmosphere.FastSkyLUT.Height=32
+r.SkyAtmosphere.AerialPerspectiveLUT.Width=16
+r.SkyAtmosphere.SampleCountMax=8
+r.StaticMeshLODDistanceScale=1.0
+r.SkeletalMeshLODBias=0
+r.ViewDistanceScale=1.0
 UEINI
 }
 

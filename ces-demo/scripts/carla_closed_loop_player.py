@@ -1690,7 +1690,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         carla_map = world.get_map()
         scene_name = args.map
 
-        def _configure_world(w_obj: Any, t_client: Any, t_port: int) -> Tuple[Any, Any]:
+        def _configure_world_only(w_obj: Any) -> Any:
             orig_s = w_obj.get_settings()
             st = w_obj.get_settings()
             st.synchronous_mode = True
@@ -1717,17 +1717,19 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     carla.MapLayer.ParkedVehicles,
                     carla.MapLayer.StreetLights,
                     carla.MapLayer.Props,
-                    carla.MapLayer.Walls,
                 ):
                     try:
                         w_obj.unload_map_layer(layer)
                     except Exception:  # noqa: BLE001
                         pass
                 w_obj.tick()
+            return orig_s
+
+        def _init_tm(t_client: Any, t_port: int) -> Any:
             tm_obj = t_client.get_trafficmanager(t_port)
             tm_obj.set_synchronous_mode(True)
-            tm_obj.set_global_distance_to_leading_vehicle(2.5)
-            return orig_s, tm_obj
+            tm_obj.set_global_distance_to_leading_vehicle(4.5)
+            return tm_obj
 
         # Build OpenDRIVE rasterizer
         xodr_path = Path(args.xodr) if args.xodr else None
@@ -1749,8 +1751,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             rasterizer = XODR.OpenDriveRasterizer.from_carla_map(carla_map)
         node.get_logger().info(f"OpenDRIVE rasterizer ready: {rasterizer.stats}")
 
-        # Configure primary CARLA server (Chip 2 in Dual-CARLA mode, or Chip 2+3 in single-server mode)
-        orig_settings, tm = _configure_world(world, client, int(args.tm_port))
+        # Load & configure BOTH CARLA worlds FIRST before initializing any TrafficManager!
+        # (CARLA's static TrafficManager::_tm_map resets ALL TMs on any client's load_world(),
+        #  so calling load_world() on server #2 after tm #1 exists causes a 30s reset stall.)
+        orig_settings = _configure_world_only(world)
 
         if is_dual_server:
             client_ae = carla.Client(args.carla_host, int(args.ae_carla_port))
@@ -1761,9 +1765,12 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 node.get_logger().info(f"Loading CARLA map {args.map} on AE server :{args.ae_carla_port} (was {ae_map_name})")
                 world_ae = client_ae.load_world(args.map)
             carla_map_ae = world_ae.get_map()
-            orig_settings_ae, tm_ae = _configure_world(world_ae, client_ae, ae_tm_port)
+            orig_settings_ae = _configure_world_only(world_ae)
             bp_lib_ae = world_ae.get_blueprint_library()
+            tm = _init_tm(client, int(args.tm_port))
+            tm_ae = _init_tm(client_ae, ae_tm_port)
         else:
+            tm = _init_tm(client, int(args.tm_port))
             world_ae = world
             carla_map_ae = carla_map
             tm_ae = tm
@@ -1949,7 +1956,12 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 try:
                     tm_obj.auto_lane_change(npc, False)
                     tm_obj.ignore_lights_percentage(npc, 100.0)
-                    tm_obj.vehicle_percentage_speed_difference(npc, float(-38 + (cnt % 7) * 6))
+                    # Explicit calm highway speed (40-52 km/h) independent of 90 km/h map speed signs!
+                    des_kmh = float(40 + (cnt % 5) * 3)
+                    if hasattr(tm_obj, "set_desired_speed"):
+                        tm_obj.set_desired_speed(npc, des_kmh)
+                    else:
+                        tm_obj.vehicle_percentage_speed_difference(npc, float(35 + (cnt % 5) * 4))
                 except Exception:  # noqa: BLE001
                     pass
                 fwd_n = tf_npc.get_forward_vector()
@@ -2069,20 +2081,55 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
         _recycle_seq_vp = [0]
         _recycle_seq_ae = [0]
+        pending_reengage_vp: List[Tuple[Any, float]] = []
+        pending_reengage_ae: List[Tuple[Any, float]] = []
 
-        def _recycle_world_npcs(cmap_obj: Any, ref_egos: Sequence[Any], n_list: List[Any], stuck_map: Dict[int, int], seq_box: List[int]) -> None:
+        def _flush_pending_reengage() -> None:
+            # Re-register recycled NPCs 1 tick AFTER set_transform so TrafficManager reads the NEW
+            # world snapshot and builds a fresh lane-centered waypoint buffer (zero U-turns / lane swerves!).
+            for plist, tm_o, tp_v in (
+                (pending_reengage_vp, tm, int(args.tm_port)),
+                (pending_reengage_ae, tm_ae if is_dual_server else tm, ae_tm_port if is_dual_server else int(args.tm_port)),
+            ):
+                if not plist or tm_o is None:
+                    continue
+                for npc_r, des_kmh in plist:
+                    try:
+                        npc_r.set_autopilot(True, tp_v)
+                        tm_o.auto_lane_change(npc_r, False)
+                        tm_o.ignore_lights_percentage(npc_r, 100.0)
+                        if hasattr(tm_o, "set_desired_speed"):
+                            tm_o.set_desired_speed(npc_r, float(des_kmh))
+                        else:
+                            tm_o.vehicle_percentage_speed_difference(npc_r, 40.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                plist.clear()
+
+        def _recycle_world_npcs(
+            cmap_obj: Any, ref_egos: Sequence[Any], n_list: List[Any],
+            stuck_map: Dict[int, int], seq_box: List[int],
+            t_port: int, pending_list: List[Tuple[Any, float]],
+        ) -> None:
             if not n_list:
                 return
             ref_tfs = [e.get_transform() for e in ref_egos]
             ref_locs = [t.location for t in ref_tfs]
             ref_fwds = [t.get_forward_vector() for t in ref_tfs]
-            all_locs = [a.get_location() for a in n_list] + ref_locs
+            all_locs = []
+            for a in n_list:
+                try:
+                    all_locs.append(a.get_location())
+                except Exception:  # noqa: BLE001
+                    pass
+            all_locs.extend(ref_locs)
             recycled = 0
             for npc in n_list:
                 if recycled >= 10:
                     break
                 try:
-                    nloc = npc.get_location()
+                    ntf = npc.get_transform()
+                    nloc = ntf.location
                     nvel = npc.get_velocity()
                 except Exception:  # noqa: BLE001
                     continue
@@ -2093,7 +2140,16 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     (float(nloc.x) - float(rl.x)) * float(rf.x) + (float(nloc.y) - float(rl.y)) * float(rf.y) < -75.0
                     for rl, rf in zip(ref_locs, ref_fwds)
                 )
-                if d_min < 165.0 and not far_behind_all and stuck_map.get(npc.id, 0) < 3:
+                # Also immediately recycle any NPC that drifted off-lane or spun sideways!
+                off_lane = False
+                wp_chk = cmap_obj.get_waypoint(nloc, project_to_road=True)
+                if wp_chk is not None:
+                    lat_e = math.hypot(float(nloc.x) - float(wp_chk.transform.location.x),
+                                       float(nloc.y) - float(wp_chk.transform.location.y))
+                    dyaw_e = abs(XODR.wrap_pi(math.radians(float(ntf.rotation.yaw) - float(wp_chk.transform.rotation.yaw))))
+                    if lat_e > 2.2 or dyaw_e > 0.65:
+                        off_lane = True
+                if not off_lane and d_min < 165.0 and not far_behind_all and stuck_map.get(npc.id, 0) < 2:
                     continue
                 seq = seq_box[0]
                 seq_box[0] = seq + 1
@@ -2139,11 +2195,16 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     continue
                 tf_new = carla.Transform(carla.Location(x=tx, y=ty, z=tz), target_wp.transform.rotation)
                 try:
+                    # Unregister from TrafficManager FIRST to wipe stale waypoint buffer_map (ALSM::RemoveActor),
+                    # teleport cleanly, and re-register on the next tick once world snapshot reflects tf_new!
+                    npc.set_autopilot(False, t_port)
+                    npc.apply_control(carla.VehicleControl(throttle=0.2, steer=0.0, brake=0.0))
                     npc.set_transform(tf_new)
                     fv = tf_new.get_forward_vector()
-                    v_roll = 11.0 + float((seq % 4) * 0.9)
+                    v_roll = 10.5 + float((seq % 4) * 0.7)
                     npc.set_target_velocity(carla.Vector3D(fv.x * v_roll, fv.y * v_roll, 0.0))
                     npc.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+                    pending_list.append((npc, float(40 + (seq % 5) * 3)))
                     stuck_map[npc.id] = 0
                     all_locs.append(tf_new.location)
                     recycled += 1
@@ -2152,10 +2213,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
 
         def _recycle_distant_npcs() -> None:
             if is_dual_server:
-                _recycle_world_npcs(carla_map, [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp)
-                _recycle_world_npcs(carla_map_ae, [ego_ae], npc_actors_ae, npc_stuck_ticks_ae, _recycle_seq_ae)
+                _recycle_world_npcs(carla_map, [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp, int(args.tm_port), pending_reengage_vp)
+                _recycle_world_npcs(carla_map_ae, [ego_ae], npc_actors_ae, npc_stuck_ticks_ae, _recycle_seq_ae, ae_tm_port, pending_reengage_ae)
             else:
-                _recycle_world_npcs(carla_map, [ego, ego_ae] if is_dual_ego else [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp)
+                _recycle_world_npcs(carla_map, [ego, ego_ae] if is_dual_ego else [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp, int(args.tm_port), pending_reengage_vp)
 
         # Attach cameras & collision sensor
         ae_stride = max(1, int(round(1.0 / max(1e-3, float(args.delta) * float(args.ae_hz)))))
@@ -2213,6 +2274,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         )
         if interleave_ae_front:
             # Advance 1 tick so surround cameras spawn strictly on the opposite parity (ODD) from AE front (EVEN)!
+            if is_dual_server:
+                world.tick()
             world_ae.tick()
             stagger_gap = 2
         else:
@@ -2226,6 +2289,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             )
             if stagger_gap > 0:
                 for _ in range(stagger_gap):
+                    if is_dual_server:
+                        world.tick()
                     world_ae.tick()
                 # Drain intermediate warmup images while staggering surround camera spawn phases
                 for _q in (q_vp, *q_ae.values()):
@@ -2665,7 +2730,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 else:
                     ae_ep_tick += 1
 
-            if total_tick > 0 and (total_tick % 60 == 0):
+            _flush_pending_reengage()
+            if total_tick > 0 and (total_tick % 45 == 0):
                 _recycle_distant_npcs()
 
             # 1-Frame Async Pipeline: kick frame N+1 GameThread+RenderThread NOW so they overlap frame N's

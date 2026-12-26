@@ -27,7 +27,11 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
 OUT_PATH = Path(sys.argv[1] if len(sys.argv) > 1 else "/ces_out/live_stream.jpg")
-OUT_W, OUT_H = 1600, 900
+LEFT_W, RIGHT_W, DIV_W = 1270, 1272, 2
+TOP_H, RADAR_H, BOT_H = 624, 546, 132
+PANEL_H = TOP_H + RADAR_H  # 1170 (exact 1:1 match for /ces/ui/ae_right!)
+OUT_W = LEFT_W + DIV_W + RIGHT_W  # 2544 (exact 1:1 native 1440p-class width, zero downscale blur!)
+OUT_H = PANEL_H + BOT_H           # 1302
 
 
 def _decode_img(msg: Image):
@@ -156,14 +160,23 @@ class LiveStreamNode(Node):
             vt, ar, cp, vs = self.vp_top, self.ae_right, self.comp, dict(self.vp_stats)
         if vt is None and ar is None:
             return
-        left_top = cv2.resize(vt, (799, 432), interpolation=cv2.INTER_LINEAR) if vt is not None else np.full((432, 799, 3), 20, np.uint8)
-        left_bot = _render_vp_radar(vs, 799, 378)
+        left_top = (
+            vt if (vt is not None and vt.shape[1] == LEFT_W and vt.shape[0] == TOP_H)
+            else (cv2.resize(vt, (LEFT_W, TOP_H), interpolation=cv2.INTER_AREA) if vt is not None else np.full((TOP_H, LEFT_W, 3), 20, np.uint8))
+        )
+        left_bot = _render_vp_radar(vs, LEFT_W, RADAR_H)
         left = np.vstack([left_top, left_bot])
-        right = cv2.resize(ar, (799, 810), interpolation=cv2.INTER_LINEAR) if ar is not None else np.full((810, 799, 3), 20, np.uint8)
-        top = np.hstack([left, np.full((810, 2, 3), (38, 46, 60), np.uint8), right])
-        bot = cv2.resize(cp, (OUT_W, 90), interpolation=cv2.INTER_LINEAR) if cp is not None else np.full((90, OUT_W, 3), 16, np.uint8)
+        right = (
+            ar if (ar is not None and ar.shape[1] == RIGHT_W and ar.shape[0] == PANEL_H)
+            else (cv2.resize(ar, (RIGHT_W, PANEL_H), interpolation=cv2.INTER_AREA) if ar is not None else np.full((PANEL_H, RIGHT_W, 3), 20, np.uint8))
+        )
+        top = np.hstack([left, np.full((PANEL_H, DIV_W, 3), (38, 46, 60), np.uint8), right])
+        bot = (
+            cp if (cp is not None and cp.shape[1] == OUT_W and cp.shape[0] == BOT_H)
+            else (cv2.resize(cp, (OUT_W, BOT_H), interpolation=cv2.INTER_AREA) if cp is not None else np.full((BOT_H, OUT_W, 3), 16, np.uint8))
+        )
         out = np.vstack([top, bot])
-        ok, enc = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 78])
+        ok, enc = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 90])
         if ok:
             tmp = OUT_PATH.with_suffix(".tmp.jpg")
             tmp.write_bytes(enc.tobytes())
