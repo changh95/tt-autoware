@@ -194,5 +194,40 @@
 | **Step 4** | **Deferred Shading Multi-Render-Target (`MRT`, 1..4 GBuffer)** (`ttr_frame_shader_mrt`, `ttr_frame_end_to_surfaces`) + 단일 지오메트리 셋업/비닝 공유 + RT별 Backward-Liveness DCE (명령 75% 제거) + 혼합 SDR/HDR RT | `ttr_mrt_test` **5/5 PASS**: 4-RT GBuffer (Albedo + Normal + MRAO + HDR `R11G11B10F` Emissive + Depth, `dce 20/80 instrs`, `read_pcie=0.00 ms`) → Deferred PBR Lighting **`0.83 ms`**, 최종 출력 **`max_err = 1/255`, `diff>2 = 0`** |
 | **Step 5** | **네이티브 Blackhole Vulkan 1.3 ICD (`tt-vk`, `libvulkan_ttr.so` + `ttr_icd.x86_64.json`)** + 자체 SPIR-V→TTR 컴파일러(`spirv_to_ttr.cpp`, Linear-Scan 레지스터 할당기, Vertex/Fragment MRT/Compute 풀 지원, Mesa/`lavapipe`/Gallium 완전 우회) | `vulkaninfo --summary` **`Tenstorrent Blackhole (tt-vk Native ICD)` (`0x1e52:0xb140`, `DISCRETE_GPU`, Vulkan `1.3.275`)**; `ttr_vk_test` 실 GLSL 450→SPIR-V Compute **`1.10 ms` (`err=0`)** & 2-Pass 4-RT Deferred PBR vs `lavapipe` **`mean_err = 0.048/255`** (육안/픽셀 동일) |
 
+### 5.6 Round 5 — UE 5.8 Mesa 훅 & Blackhole 실리콘 전면 최적화 (`tt-raster` `1b3ee7f`, 2027-01-01)
+
+실제 CARLA 1.0 (UE 5.8) 실행 프로파일링에서 발견한 병목(병렬 BasePass 청크 조기 플러시, 비동기 동기화 스톨, `sh[14]` 1코어 테일 편중, 마이크로 삼각형 32-레인 웨이브 비효율, 텍스처/JIT 용량 한계, `Rand3DPCG16` FP32 오버플로)을 Mesa 패치(`0002`, `0003`) 및 Blackhole 커널/스케줄러 양쪽에서 해결하여 **BasePass 134/134 드로우 100% Blackhole 오프로드 · 32–34/34 100% 네이티브 JIT · 0 폴백** 달성:
+
+#### 핵심 최적화 요약
+1. **Mesa / Lavapipe UE 5.8 병렬 패스 & 선택적 비동기 배리어 훅 (`0002-llvmpipe-tensix-hooks.patch`, `0003-lavapipe-ue58-compat.patch`)**:
+   - **`handle_write_timestamp2()` & `VK_RENDERING_SUSPENDING_BIT` 병합**: UE 5.8 RDG 프로파일러가 병렬 BasePass 청크(Chunk 1/2/3) 경계마다 삽입하는 `vkCmdWriteTimestamp2(BOTTOM_OF_PIPE)`와 `cso_unbind_context()`가 Blackhole 프레임을 Chunk 1(45 draws) 이후 조기 플러시해 나머지 Chunk 2·3(89 draws, BasePass의 70%)을 CPU `llvmpipe`로 강제 폴백시키던 구조적 병목 제거 → **3개 병렬 BasePass 청크 전체 단일 Blackhole 프레임 병합**.
+   - **비동기 Blackhole 워커 (`TTR_ASYNC_FLUSH`, 기본 ON) + `barrier_touches_tensix_async()`**: `handle_end_rendering()` 직후 Blackhole 실행을 비동기 개시하고, `VK_CMD_PIPELINE_BARRIER2`에서는 전역 배리어 또는 Blackhole 타겟 이미지를 직접 참조하는 이미지 배리어만 대기(버퍼 전용/무관 이미지 배리어는 CPU `llvmpipe`만 완료하여 중첩 실행). `lp_setup_is_resource_referenced()`의 읽기/쓰기 마스크 정밀화로 공유 읽기 전용 텍스처 바인딩 시 불필요한 미드패스 플러시 제거.
+   - 단일 워크그룹(`num_tasks == 1`) Compute 인라인 고속 경로, `draw_gen` 고속 스킵(`lp_tensix_begin_draw`), depth-less 2D 포스트패스(≤1920×1080) CPU AVX-512 유지.
+2. **UE 5.8 NIR/TGSI 셰이더 컴파일러 & 호스트 드로우 고속화 (`lp_tensix.c`, `sp_tensix_shader.c`, `ttraster_capi.cpp`)**:
+   - **`lower_ue_pcg_noise()`**: 32비트 래핑 `Rand3DPCG16` 노이즈(FP32 가수 오버플로로 보도블록 흰색 아티팩트 + 3,213 명령 초과 유발)를 오버플로 없는 5-op FP32 해시로 치환 → 정상 회색 콘크리트 질감 복구 + `3072` 명령 이내 수용.
+   - **`strip_writeonly_ssbo_feedback()`**: 프래그먼트 출력/discard로 데이터플로가 없는 UE 5.8 `VirtualTextureFeedback` 쓰기 전용 SSBO 스토어/아토믹 제거.
+   - **16-op 순수 ALU DAG 재계산 + Bottom-Up 최소 압력 스케줄러**: `peak=62..68` 레지스터 초과 UE 5.8 PBR 셰이더 전량 61레지스터 이내 구제.
+   - **128 텍스처/프레임 + 퍼-밉 Zero-Copy Borrow + 4스레드 병렬 BCn 디코드 + 정적 `BGRA8` 스와즐 캐싱** (`p95` 120 ms 스트리밍 스톨 제거), 정점 보간 `per_tri_in`/`per_vert_in` 사전 분리 및 벌크 `memcpy`.
+3. **Blackhole 실리콘 커널 & 멀티코어 스케줄러 (`compute.cpp`, `ckernel_sfpu_shader.h`, `multichip.cpp`, `tensix_renderer.cpp`, `shader_jit.cpp`, `writer.cpp`)**:
+   - **Visibility-Buffer 동일 셰이더 32-Lane Wave Compaction (`raster_shade_compacted_wave`)**: 생존 픽셀이 희소한 마이크로 삼각형(`<= 20 px/wave`, `!uses_deriv`)을 동일 `prog_id` 단위로 32-레인 웨이브에 100% 하드웨어 SFPU 보간으로 패킹(sRGB8/RGBA16F 모두 지원) → `512×256` `sh=12` `rd` **`4.0 → 2.2 ms` (-45%)**.
+   - **VisBuf+Compaction 비용 모델 & 공격적 `16×4` 스트립 아웃라이어 분할 (`multichip.cpp`)**: 대형 비밉맵 텍스처+미분(`sh[14]`) 편중 타일을 `16×4` 스트립 단위로 자동 분할 → 헤비 셰이더 `rd` **`9.8 → 4.5 ms` (2.2× 가속)**.
+   - **128-텍스처 + 656 KiB (`kMaxTablePages=164`) 100%-JIT L1 레이아웃**: `kVisMaxPages=64`, `kTexCacheSlots=64`, `kTexDescPages=5` (총 L1 ~1,544 KiB ≤ 1,572,864 B), NCRISC 4 KiB 스택 `descs[128]` 제거(L0 캐시 `mbx` 직접 읽기), 256 MiB 영속 + 32 MiB 임시 GDDR6 풀(`tex_buf_` 재할당 전 `Finish` 동기화 + `surf_next_page_`/`tex_gddr_next_page_` 초기값 `kTexDescPages` 정합).
+   - **Template-Patching `x1` JIT 캐시** (카메라 이동/UBO 상수 변경 시 `SFPLOADI` 즉시 패치 ~1 µs, 캐시 적중률 100%), `sh_uses_kill` 사전 계산(`bld: 2.8 → 1.8 ms`), `validate_shader()` 128비트 해시 캐싱(`sh: 5.34 → 0.11 ms/tick`).
+
+#### CARLA 1.0 (UE 5.8) 실측 벤치마크 (`Town05_Opt`, 20 NPC, `LP=3, VS=3`, Blackhole Chip 3 단독, `TTR_ASYNC_FLUSH=1`)
+
+| 해상도 | Pure CPU 기준 (`TTR_LP=0`) | 최적화 전 Blackhole | **최적화 후 Blackhole (`1b3ee7f`, 134/134 BasePass, 100% JIT)** | 개선폭 |
+| :---: | :---: | :---: | :---: | :---: |
+| **512×256** | `avg 42.10 / p50 41.51 ms` (**24.1 FPS**) | `avg 58.57 / p50 52.52 / p95 89.53 ms` (**19.0 FPS**) | **`avg 48.83 / p50 44.35 / p95 72.39 ms` (22.6 FPS)** (BasePass BH `8.1 ms`) | **기존 BH 대비 p50 +18.4% (`-8.2 ms`), p95 `-17.1 ms`**, 보도블록 흰색 아티팩트 해결 |
+| **1024×512** | `avg 81.52 / p50 78.24 ms` (**12.8 FPS**) | `avg 86.52 / p50 77.61 ms` (**12.9 FPS**) | **`avg 74.19 / p50 69.88 / p95 96.73 ms` (14.3 FPS)** (BasePass BH `19.5 ms` vs CPU ~`48 ms`) | **Pure CPU 대비 p50 +12.0% (`-8.4 ms`) 역전** |
+| **1280×720 (HD)** | `avg 117.23 / p50 110.87 / p95 151.96 ms` (**9.02 FPS**) | — | **`avg 95.78 / p50 92.26 / p95 118.58 ms` (10.84 FPS)** (BasePass BH `24.0 ms` vs CPU `58.5 ms`, **2.44× 가속**) | **Pure CPU 대비 p50 +20.2% / avg +22.4% (`-18.6 ms` p50, `-33.4 ms` p95)** |
+
+#### 테스트 검증 요약
+- `tt-raster` 호스트 테스트: **17/17 PASS** (`./scripts/test.sh`)
+- `tt-raster` Blackhole Chip 3 실리콘 디바이스 테스트: `ttr_tex_bench` **14/14 PASS**, `ttr_fbo_chain_test` **PASS (`max_err=0/255`)**, `ttr_mrt_test` **5/5 PASS**, `ttr_vs_bench` **3/3 PASS**, `ttr_compute_bench` **4/4 PASS**, `ttr_shader_ops` **32/32 PASS**, `ttr_wave1_test` **7/7 PASS**, `ttr_wave2_test` 신규 sRGB/HDR/MIP/Deriv/Shadow/Array **10/12 PASS** (잔여 2건 `mip_txl_varying_*`는 `de46cac`부터 기존 스칼라-LOD 최적화로 인한 사전 존재 항목)
+- Mesa 재빌드: `./scripts/build_mesa.sh --llvm` 정상 통과
+- `tt-autoware` 테스트: **36/36 PASS** (`test_ces_demo.py` 19/19 + `test_phase2_carla.py` 17/17)
+
+
 
 
