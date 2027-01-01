@@ -2,7 +2,7 @@
 # BOS Eagle-N A0 (BlackholePlus) Ubuntu 22.04 runtime & development container image
 # for GMKtec EVO-X3 (AMD Ryzen AI Max+ 395 / Strix Halo) host.
 #
-# Build from demo-2-meteor-single-chip/option1-evo-x3-host/docker/:
+# Build from ces-demo/demo-2/option1-evo-x3-host/docker/:
 #   docker build -f Dockerfile.bos-a0 -t bos-a0-dev:ubuntu22.04 .
 FROM ubuntu:22.04
 

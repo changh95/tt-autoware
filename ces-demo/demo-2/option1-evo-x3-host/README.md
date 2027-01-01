@@ -25,7 +25,7 @@ All measurements below were collected live on this platform (`variant=gather`, `
 Run all commands from this directory:
 
 ```bash
-cd demo-2-meteor-single-chip/option1-evo-x3-host
+cd ces-demo/demo-2/option1-evo-x3-host
 ```
 
 ### 1. Preflight Check
