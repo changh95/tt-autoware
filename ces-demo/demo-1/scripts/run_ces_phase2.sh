@@ -7,7 +7,7 @@
 #   DISPLAY         : Single Native Autoware RViz2 Window (ces_unified.rviz) inside ttaw-ces-viz
 #
 # Usage:
-#   ces-demo/scripts/run_ces_phase2.sh [options]
+#   ces-demo/demo-1/scripts/run_ces_phase2.sh [options]
 #
 # Options:
 #   --booth                       Live exhibition booth mode (= --x11 --watchdog + idle/sleep inhibit)
@@ -223,7 +223,7 @@ check_server_health() {
   local label="$1" url="$2" expected="$3" body
   body="$(curl -fsS -m 5 "${url}/health" 2>/dev/null || true)"
   grep -q '"status" *: *"ok"' <<<"$body" && grep -q "$expected" <<<"$body" \
-    || die "$label server not healthy at ${url}/health (got: ${body:-unreachable}); start via: ces-demo/scripts/ces_serve.sh start all --wait" 3
+    || die "$label server not healthy at ${url}/health (got: ${body:-unreachable}); start via: ces-demo/demo-1/scripts/ces_serve.sh start all --wait" 3
   printf '%s\n' "$body"
 }
 mkdir -p "$RUN_DIR/ros_log" "$RUN_DIR/carla_py"

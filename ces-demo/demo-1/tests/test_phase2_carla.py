@@ -12,8 +12,8 @@ Covers:
   5. `bash -n run_ces_phase2.sh`, `run_ces_phase2.sh --dry-run`, and `carla_closed_loop_player.py --dry-run`
 
 Usage:
-  ~/ttaw-phase0/venv/carla10/bin/python -B ces-demo/tests/test_phase2_carla.py
-  python3 -B ces-demo/tests/test_phase2_carla.py
+  ~/ttaw-phase0/venv/carla10/bin/python -B ces-demo/demo-1/tests/test_phase2_carla.py
+  python3 -B ces-demo/demo-1/tests/test_phase2_carla.py
 """
 from __future__ import annotations
 

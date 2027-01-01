@@ -13,15 +13,15 @@
 #   * Never reads secrets (`~/.env`, `~/.cache/huggingface/token`).
 #
 # Usage:
-#   ces-demo/scripts/ces_serve.sh preflight [vision-pilot|auto-e2e|all] [options]
-#   ces-demo/scripts/ces_serve.sh start     <vision-pilot|auto-e2e|all> [--wait [SEC]] [options]
-#   ces-demo/scripts/ces_serve.sh wait      <vision-pilot|auto-e2e|all> [SEC] [options]
-#   ces-demo/scripts/ces_serve.sh status    [vision-pilot|auto-e2e|all] [--json] [options]
-#   ces-demo/scripts/ces_serve.sh health    [vision-pilot|auto-e2e|all] [options]
-#   ces-demo/scripts/ces_serve.sh smoke     <vision-pilot|auto-e2e|all> [-n N] [options]
-#   ces-demo/scripts/ces_serve.sh stop      <vision-pilot|auto-e2e|all> [options]
+#   ces-demo/demo-1/scripts/ces_serve.sh preflight [vision-pilot|auto-e2e|all] [options]
+#   ces-demo/demo-1/scripts/ces_serve.sh start     <vision-pilot|auto-e2e|all> [--wait [SEC]] [options]
+#   ces-demo/demo-1/scripts/ces_serve.sh wait      <vision-pilot|auto-e2e|all> [SEC] [options]
+#   ces-demo/demo-1/scripts/ces_serve.sh status    [vision-pilot|auto-e2e|all] [--json] [options]
+#   ces-demo/demo-1/scripts/ces_serve.sh health    [vision-pilot|auto-e2e|all] [options]
+#   ces-demo/demo-1/scripts/ces_serve.sh smoke     <vision-pilot|auto-e2e|all> [-n N] [options]
+#   ces-demo/demo-1/scripts/ces_serve.sh stop      <vision-pilot|auto-e2e|all> [options]
 #
-# Options (override ces-demo/config/ces_demo.ini):
+# Options (override ces-demo/demo-1/config/ces_demo.ini):
 #   --config PATH          Path to ces_demo.ini
 #   --chip N               Override Blackhole chip index (0..3; single-model commands only)
 #   --port P               Override TCP port (single-model commands only)

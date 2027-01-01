@@ -10,12 +10,12 @@
 #     standard user CLI auth (`hf auth login` / `git` credential helper) and fail with clear instructions.
 #
 # Usage:
-#   ces-demo/scripts/setup_qb2.sh --check                  # Read-only audit of current QB2 state
-#   ces-demo/scripts/setup_qb2.sh --phase1 [options]       # Phase 1: host + python + images + weights + kitscenes + verify
-#   ces-demo/scripts/setup_qb2.sh --phase2 [options]       # Phase 2: host + python + images + weights + ttraster + carla-bin + verify
-#   ces-demo/scripts/setup_qb2.sh --phase2-fwd [options]   # Phase 2 + full Forward-Shading Shipping source build (Town04_Opt + Town05_Opt)
-#   ces-demo/scripts/setup_qb2.sh --all [options]          # Phase 1 + Phase 2 (prebuilt CARLA 1.0 binary) + verify
-#   ces-demo/scripts/setup_qb2.sh --stage <NAME> [...]     # Run specific stage(s) only (repeatable)
+#   ces-demo/demo-1/scripts/setup_qb2.sh --check                  # Read-only audit of current QB2 state
+#   ces-demo/demo-1/scripts/setup_qb2.sh --phase1 [options]       # Phase 1: host + python + images + weights + kitscenes + verify
+#   ces-demo/demo-1/scripts/setup_qb2.sh --phase2 [options]       # Phase 2: host + python + images + weights + ttraster + carla-bin + verify
+#   ces-demo/demo-1/scripts/setup_qb2.sh --phase2-fwd [options]   # Phase 2 + full Forward-Shading Shipping source build (Town04_Opt + Town05_Opt)
+#   ces-demo/demo-1/scripts/setup_qb2.sh --all [options]          # Phase 1 + Phase 2 (prebuilt CARLA 1.0 binary) + verify
+#   ces-demo/demo-1/scripts/setup_qb2.sh --stage <NAME> [...]     # Run specific stage(s) only (repeatable)
 #
 # Stages:
 #   host       Check OS/KMD/FW/hugepages/Docker, write ~/ttaw-phase0/env.local.sh & ~/.config/tt-raster/host.env,
@@ -46,7 +46,7 @@ set -euo pipefail
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(dirname "$SELF")"
 CES_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-REPO_ROOT="$(cd "$CES_ROOT/.." && pwd)"
+REPO_ROOT="$(cd "$CES_ROOT/../.." && pwd)"
 PATCH_DIR="$CES_ROOT/patches"
 CONFIG_PY="$SCRIPT_DIR/ces_config.py"
 CONFIG_FILE="${CES_DEMO_CONFIG:-$CES_ROOT/config/ces_demo.ini}"
@@ -152,7 +152,7 @@ if [ "${#STAGES[@]}" -gt 0 ]; then
   done
 fi
 
-# Load single-source-of-truth pins from ces-demo/config/ces_demo.ini
+# Load single-source-of-truth pins from ces-demo/demo-1/config/ces_demo.ini
 eval "$(python3 -B "$CONFIG_PY" host --config "$CONFIG_FILE" --shell)"
 eval "$(python3 -B "$CONFIG_PY" model vision-pilot --config "$CONFIG_FILE" --shell | sed 's/^MOD_/VP_/')"
 eval "$(python3 -B "$CONFIG_PY" model auto-e2e --config "$CONFIG_FILE" --shell | sed 's/^MOD_/AE_/')"
@@ -779,6 +779,6 @@ for s in "${STAGES[@]}"; do
   esac
 done
 log "Done! Next steps on QuietBox2 (with chips idle):"
-log "  1) Start Chip 0 & Chip 1 servers:  ces-demo/scripts/ces_serve.sh start all --wait 1500"
-log "  2) Phase 1 (KITScenes):            DISPLAY=:0 ces-demo/scripts/run_ces_demo.sh --booth --size 2560x1440"
-log "  3) Phase 2 (CARLA 1.0 4-Chip):     DISPLAY=:0 ces-demo/scripts/run_ces_phase2.sh --booth --driver dual-ego --map Town05_Opt --traffic 60 --postprocess --unload-foliage --cam-preset fast --quality-level Low --size 2560x1440"
+log "  1) Start Chip 0 & Chip 1 servers:  ces-demo/demo-1/scripts/ces_serve.sh start all --wait 1500"
+log "  2) Phase 1 (KITScenes):            DISPLAY=:0 ces-demo/demo-1/scripts/run_ces_demo.sh --booth --size 2560x1440"
+log "  3) Phase 2 (CARLA 1.0 4-Chip):     DISPLAY=:0 ces-demo/demo-1/scripts/run_ces_phase2.sh --booth --driver dual-ego --map Town05_Opt --traffic 60 --postprocess --unload-foliage --cam-preset fast --quality-level Low --size 2560x1440"

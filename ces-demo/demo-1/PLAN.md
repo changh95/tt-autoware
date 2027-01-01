@@ -36,7 +36,7 @@
 - [x] 12시간 부스 모드(`--booth` = `--x11 --loop --watchdog` + 절전 방지) 및 오프라인 MP4 녹화 검증
 
 ### M4. Clean-State QB2 재현 자동화 및 문서화
-- [x] `ces-demo/scripts/setup_qb2.sh` (`--check`, `--phase1`, `--phase2`, `--phase2-fwd`, `--all`, `--dry-run`), `ces-demo/patches/` 3종, `ces-demo/SETUP_QB2.md` 완성
+- [x] `ces-demo/demo-1/scripts/setup_qb2.sh` (`--check`, `--phase1`, `--phase2`, `--phase2-fwd`, `--all`, `--dry-run`), `ces-demo/demo-1/patches/` 3종, `ces-demo/demo-1/SETUP_QB2.md` 완성
 
 ### M5. 전시 부스 법무/라이선스 최종 확인 *(오너 진행)*
 - [ ] **KITScenes Multimodal** (CC BY-NC 4.0 + `kitscenes.com` 표기) 및 **AutoE2E 체크포인트** (`kitscenes-epoch-5`, CC BY-NC-SA 4.0)의 상업 전시 부스 사용 법무 검토 서명 확보 (Phase 2 CARLA 1.0은 MIT 라이선스 시뮬레이터를 사용하여 데이터셋 의존성 제거)

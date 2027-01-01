@@ -6,7 +6,7 @@ Tenstorrent **QuietBox2 (`tt-quietbox`)** 한 대(Blackhole `p300c` × 2 = **4�
 - **Phase 2 (All 4 Chips: Chip 0 + Chip 1 + Chip 2 & 3)**: **On-Box CARLA 1.0 (UE 5.8 Forward-Shading + `tt-raster` + Mesa 26.3.0)** 실시간 **Dual-Ego 클로즈드루프** (`Town05_Opt` 6차선 고층빌딩 순환고속도로, 60대 다차선 트래픽, 360° 구름 스카이돔, 3D 경사로 정합 오버레이)
 
 > **Clean-State QuietBox2 처음부터 설치하기**
-> 새 QuietBox2 머신에서 시스템 패키지·Python venv·Docker 이미지·모델 가중치·KITScenes·`tt-metal`·`tt-raster`·Mesa 26.3.0·CARLA 1.0을 자동으로 다운로드/패치/빌드하려면 **[SETUP_QB2.md](SETUP_QB2.md)** 및 **`ces-demo/scripts/setup_qb2.sh`** 를 사용하세요.
+> 새 QuietBox2 머신에서 시스템 패키지·Python venv·Docker 이미지·모델 가중치·KITScenes·`tt-metal`·`tt-raster`·Mesa 26.3.0·CARLA 1.0을 자동으로 다운로드/패치/빌드하려면 **[SETUP_QB2.md](SETUP_QB2.md)** 및 **`ces-demo/demo-1/scripts/setup_qb2.sh`** 를 사용하세요.
 >
 > **CES 데모 범위 격리 (Scope Isolation)**
 > 이 디렉터리(`ces-demo/`)는 기존 Phase 0–5 Autoware TensorRT 백엔드 전환 작업(`config/autoware_tt.ini`, `overlay/`, `scripts/tt/ttserve.sh` 등)과 **완전히 분리**되어 있습니다.
@@ -30,7 +30,7 @@ Tenstorrent **QuietBox2 (`tt-quietbox`)** 한 대(Blackhole `p300c` × 2 = **4�
 | --- | --- | --- | --- | --- | --- |
 | **LEFT (Ego #1)** | **VisionPilot 3-in-1** (AutoSteer 2.0 + AutoSpeed 2.0 + AutoDrive) | `changh95/vision_pilot-p150@2c4e3c3` (`tt-model/vision_pilot-p150:99a4c4665281`) | **Board 0 / Chip 0** (`/dev/tenstorrent/0`) | `:20000` / `tt-ces-vision-pilot` | **device ~8.0–8.5 ms (~120 FPS)**, 직선 헤딩 흔들림 `±0.2°`, 평균 차선 오차 `0.03–0.09 m` |
 | **RIGHT (Ego #2)** | **AutoE2E Reactive v1.0** (6-Cam BEV + 14-ch HD Map + 2-ch Route + GRU) | `changh95/auto_e2e-p150@b272532` (`tt-model/auto_e2e-p150:1b0867ec22d4`) | **Board 0 / Chip 1** (`/dev/tenstorrent/1`) | `:20001` / `tt-ces-auto-e2e` | **device ~490 ms (2.04 FPS)** + 매 프레임 실시간 3D 코리더/HD Map 갱신, 평균 차선 오차 `0.04–0.09 m` |
-| **SIMULATOR** | **CARLA 1.0 Forward-Shading + `tt-raster` + Mesa 26.3.0** | `carla-simulator/carla@1.0` + `tt-raster@f76a123` + `mesa-26.3.0` (`ces-demo/patches/`) | **Board 1 / Chip 2 & 3** (`/dev/tenstorrent/2,3`) | `127.0.0.1:2000` (호스트 네이티브) | **~5.0–5.9 FPS 라이브** (`Town05_Opt`, 60대 NPC, Dual-Ego 7카메라, `196–202 ms/tick`) |
+| **SIMULATOR** | **CARLA 1.0 Forward-Shading + `tt-raster` + Mesa 26.3.0** | `carla-simulator/carla@1.0` + `tt-raster@f76a123` + `mesa-26.3.0` (`ces-demo/demo-1/patches/`) | **Board 1 / Chip 2 & 3** (`/dev/tenstorrent/2,3`) | `127.0.0.1:2000` (호스트 네이티브) | **~5.0–5.9 FPS 라이브** (`Town05_Opt`, 60대 NPC, Dual-Ego 7카메라, `196–202 ms/tick`) |
 
 - **Board 0 ↔ Board 1 완전 격리**: Chip 0/1 컨테이너는 `/dev/tenstorrent/<N>` 단일 매핑 + per-chip `flock` (`/tmp/ttaw-ces-chip{0,1}.lock`), Board 1 `tt-raster`는 `TT_VISIBLE_DEVICES=2,3` + `~/.config/tt-raster/host.env` + `TTR_DISPATCH_CORE=worker`로 교차 칩 간섭 **0건**.
 
@@ -68,7 +68,7 @@ Tenstorrent **QuietBox2 (`tt-quietbox`)** 한 대(Blackhole `p300c` × 2 = **4�
 ## 3. 디렉터리 구조
 
 ```text
-ces-demo/
+ces-demo/demo-1/
 ├── README.md                              # 이 문서 (Phase 1 + Phase 2 개요, 4칩 배치, 운영 가이드)
 ├── SETUP_QB2.md                           # Clean-State QuietBox2 전체 다운로드·패치·빌드 가이드
 ├── PLAN.md                                # Phase 1 & Phase 2 마일스톤, 검증 현황 및 리스크 관리
@@ -105,29 +105,29 @@ ces-demo/
 ### Step 0. Clean-State 점검 & 단위 테스트 (칩 미접근)
 ```bash
 # 1) 현재 QB2 환경 및 아티팩트 일괄 감사
-ces-demo/scripts/setup_qb2.sh --check
+ces-demo/demo-1/scripts/setup_qb2.sh --check
 
 # (새 QB2라면 SETUP_QB2.md 참고 후 아래로 설치)
-# ces-demo/scripts/setup_qb2.sh --phase2-fwd --install-apt   # 또는 --phase2 / --phase1 / --all
+# ces-demo/demo-1/scripts/setup_qb2.sh --phase2-fwd --install-apt   # 또는 --phase2 / --phase1 / --all
 
 # 2) 설정 검증 및 전체 단위 테스트 (Phase 1 + Phase 2)
-python3 -B ces-demo/scripts/ces_config.py check
-~/ttaw-phase0/venv/kitscenes/bin/python -B ces-demo/tests/test_ces_demo.py
-PYTHONPATH=/tmp/carla_py312 ~/ttaw-phase0/venv/kitscenes/bin/python -B ces-demo/tests/test_phase2_carla.py
+python3 -B ces-demo/demo-1/scripts/ces_config.py check
+~/ttaw-phase0/venv/kitscenes/bin/python -B ces-demo/demo-1/tests/test_ces_demo.py
+PYTHONPATH=/tmp/carla_py312 ~/ttaw-phase0/venv/kitscenes/bin/python -B ces-demo/demo-1/tests/test_phase2_carla.py
 ```
 
 ### Step 1. Chip 0 (VisionPilot) + Chip 1 (AutoE2E) 동시 기동
 ```bash
 docker network inspect ttaw >/dev/null 2>&1 || docker network create ttaw
-ces-demo/scripts/ces_serve.sh preflight all
-ces-demo/scripts/ces_serve.sh start all --wait 1500
-ces-demo/scripts/ces_serve.sh health all
-ces-demo/scripts/ces_serve.sh smoke all
+ces-demo/demo-1/scripts/ces_serve.sh preflight all
+ces-demo/demo-1/scripts/ces_serve.sh start all --wait 1500
+ces-demo/demo-1/scripts/ces_serve.sh health all
+ces-demo/demo-1/scripts/ces_serve.sh smoke all
 ```
 
 ### Step 2A. Phase 2 — 4-Chip CARLA 1.0 Closed-Loop 라이브 실행 (`Town05_Opt`, 60대 트래픽)
 ```bash
-DISPLAY=:0 ces-demo/scripts/run_ces_phase2.sh \
+DISPLAY=:0 ces-demo/demo-1/scripts/run_ces_phase2.sh \
   --booth \
   --driver dual-ego \
   --map Town05_Opt \
@@ -140,7 +140,7 @@ DISPLAY=:0 ces-demo/scripts/run_ces_phase2.sh \
   --size 2560x1440
 
 # 오프라인 60초 MP4 녹화 (Xvfb + ffmpeg)
-ces-demo/scripts/run_ces_phase2.sh \
+ces-demo/demo-1/scripts/run_ces_phase2.sh \
   --record --driver dual-ego --map Town05_Opt --traffic 60 \
   --postprocess --unload-foliage --cam-preset fast --quality-level Low \
   --max-duration 60 --size 2560x1440
@@ -148,10 +148,10 @@ ces-demo/scripts/run_ces_phase2.sh \
 
 ### Step 2B. Phase 1 — KITScenes Multimodal 라이브 실행
 ```bash
-DISPLAY=:0 ces-demo/scripts/run_ces_demo.sh --booth --size 2560x1440
+DISPLAY=:0 ces-demo/demo-1/scripts/run_ces_demo.sh --booth --size 2560x1440
 
 # 데이터셋 없이 내장 Synthetic 장면으로 파이프라인 확인
-DISPLAY=:0 ces-demo/scripts/run_ces_demo.sh --x11 --synthetic --loop --size 2560x1440
+DISPLAY=:0 ces-demo/demo-1/scripts/run_ces_demo.sh --x11 --synthetic --loop --size 2560x1440
 ```
 
 ### Step 3. 원격 브라우저 실시간 시청 (Tailscale MJPEG)
@@ -164,8 +164,8 @@ pkill -TERM -f "run_ces_phase2.sh" || true
 pkill -TERM -f "CarlaUnreal-Linux-Shipping" || true
 
 # Chip 0 & Chip 1 모델 서버 종료
-ces-demo/scripts/ces_serve.sh stop all
-ces-demo/scripts/ces_serve.sh status all
+ces-demo/demo-1/scripts/ces_serve.sh stop all
+ces-demo/demo-1/scripts/ces_serve.sh status all
 ```
 
 ---
@@ -173,7 +173,7 @@ ces-demo/scripts/ces_serve.sh status all
 ## 5. 전시 부스 운영 체크리스트 및 안전 수칙
 
 ### 개장 전 점검 (~5분)
-- [ ] **호스트 감사**: `ces-demo/scripts/setup_qb2.sh --check` → 필수 항목 누락 0건, `/dev/hugepages-1G` 여유 ≥ 4
+- [ ] **호스트 감사**: `ces-demo/demo-1/scripts/setup_qb2.sh --check` → 필수 항목 누락 0건, `/dev/hugepages-1G` 여유 ≥ 4
 - [ ] **디스플레이**: `HDMI-1` `2560×1440`, 절전/화면잠금 비활성화 확인
 - [ ] **모델 서버**: `ces_serve.sh status all` & `ces_serve.sh health all` → Chip 0 (`:20000`) / Chip 1 (`:20001`) 모두 `status=ok`, `orphan=no`
 - [ ] **실시간 레이턴시**: VisionPilot ~8–12 ms (~120 FPS), AutoE2E ~490 ms (2.04 FPS), CARLA 1.0 ~5.0 FPS (60 NPC)

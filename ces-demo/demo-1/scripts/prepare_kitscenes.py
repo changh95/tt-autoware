@@ -18,7 +18,7 @@ Output layout (outside git, default `~/data/tt-autoware/ces-kitscenes/<scene_sho
   autoe2e_steps/step_<idx:04d>.npz
 
 Run with the kitscenes venv:
-  ~/ttaw-phase0/venv/kitscenes/bin/python -B ces-demo/scripts/prepare_kitscenes.py --scenes ba826f49 d96782f8
+  ~/ttaw-phase0/venv/kitscenes/bin/python -B ces-demo/demo-1/scripts/prepare_kitscenes.py --scenes ba826f49 d96782f8
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ import kitscenes
 import numpy as np
 from scipy.linalg import rq
 
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "autoware"))
 import kitscenes_lib as KL  # noqa: E402
 

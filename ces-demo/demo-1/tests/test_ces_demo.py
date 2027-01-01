@@ -5,8 +5,8 @@ Runs cleanly on the bare QuietBox2 host (Python 3.12 stdlib + PyYAML, no numpy/c
 and exercises optional numpy/cv2 paths automatically when run inside the Autoware container.
 
 Usage:
-  python3 -B ces-demo/tests/test_ces_demo.py
-  python3 -m unittest discover -s ces-demo/tests -v
+  python3 -B ces-demo/demo-1/tests/test_ces_demo.py
+  python3 -m unittest discover -s ces-demo/demo-1/tests -v
 """
 from __future__ import annotations
 

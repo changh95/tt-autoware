@@ -11,7 +11,7 @@ Endpoints:
   /            Static directory / recorded MP4 archive (with HTTP Byte-Range support)
 
 Usage:
-  python3 -B ces-demo/scripts/serve_tailscale.py [BIND_IP] [PORT] [ROOT_DIR]
+  python3 -B ces-demo/demo-1/scripts/serve_tailscale.py [BIND_IP] [PORT] [ROOT_DIR]
 """
 from __future__ import annotations
 

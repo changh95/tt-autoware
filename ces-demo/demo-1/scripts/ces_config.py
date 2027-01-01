@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""ces_config.py - Pure-stdlib reader and validator for ces-demo/config/ces_demo.ini.
+"""ces_config.py - Pure-stdlib reader and validator for ces-demo/demo-1/config/ces_demo.ini.
 
 Zero external dependencies (stdlib only, Python 3.9+), zero side effects, chip-free, Docker-free.
 Used by ces_serve.sh, run_ces_demo.sh, ces_rviz_lib.py, ces_replay_node.py, and tests/test_ces_demo.py.
 
 CLI:
-  python3 ces-demo/scripts/ces_config.py check [--config PATH]
-  python3 ces-demo/scripts/ces_config.py show  [--config PATH] [--json]
-  python3 ces-demo/scripts/ces_config.py model <vision-pilot|auto-e2e> [--config PATH] [--shell]
-  python3 ces-demo/scripts/ces_config.py host  [--config PATH] [--shell]
+  python3 ces-demo/demo-1/scripts/ces_config.py check [--config PATH]
+  python3 ces-demo/demo-1/scripts/ces_config.py show  [--config PATH] [--json]
+  python3 ces-demo/demo-1/scripts/ces_config.py model <vision-pilot|auto-e2e> [--config PATH] [--shell]
+  python3 ces-demo/demo-1/scripts/ces_config.py host  [--config PATH] [--shell]
 """
 from __future__ import annotations
 
@@ -415,7 +415,7 @@ def _emit_shell(prefix: str, mapping: Mapping[str, Any]) -> str:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Inspect and validate ces-demo/config/ces_demo.ini")
+    ap = argparse.ArgumentParser(description="Inspect and validate ces-demo/demo-1/config/ces_demo.ini")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     for name in ("check", "show", "host"):

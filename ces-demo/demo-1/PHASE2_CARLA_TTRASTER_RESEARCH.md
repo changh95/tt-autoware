@@ -1,6 +1,6 @@
 # Phase 2 Research: CARLA 1.0 + `tt-raster` on QuietBox2 (Blackhole Chip 2 & Chip 3)
 
-> **Status (Updated 2026-12-23)**: **Phase 2 implementation COMPLETE & VERIFIED** on QuietBox2 (All 4 Blackhole Chips: Chip 0 VisionPilot + Chip 1 AutoE2E + Chip 2 & 3 CARLA 1.0 Forward-Shading Shipping `Town05_Opt` 60-car Dual-Ego @ ~5.0 FPS). See [README.md](README.md), [SETUP_QB2.md](SETUP_QB2.md), and `ces-demo/patches/` for the reproducible build & patches. The sections below are preserved as the original 2026-12-16 pre-implementation research archive.
+> **Status (Updated 2026-12-23)**: **Phase 2 implementation COMPLETE & VERIFIED** on QuietBox2 (All 4 Blackhole Chips: Chip 0 VisionPilot + Chip 1 AutoE2E + Chip 2 & 3 CARLA 1.0 Forward-Shading Shipping `Town05_Opt` 60-car Dual-Ego @ ~5.0 FPS). See [README.md](README.md), [SETUP_QB2.md](SETUP_QB2.md), and `ces-demo/demo-1/patches/` for the reproducible build & patches. The sections below are preserved as the original 2026-12-16 pre-implementation research archive.
 > **Verified Chip Allocation**:
 > - **Board 0 (`p300c` #0)**: Chip 0 = VisionPilot 3-in-1 (`:20000`), Chip 1 = AutoE2E Reactive v1.0 (`:20001`) — *already verified running concurrently in Phase 1*
 > - **Board 1 (`p300c` #1)**: Chip 2 & Chip 3 = **CARLA 1.0 + `/home/ttuser/experiments/tt-raster`** (100% On-Box, no external PC)
@@ -129,7 +129,7 @@
 
 ## 5. `tt-raster` UE 5.8 Forward PBR 최적화 실측 결과 (2026-12-23, QuietBox2 Chip 2 & 3)
 
-`ces-demo/patches/tt-raster-ue58-blackhole.patch`에 통합된 12단계 핵심 최적화로 UE 5.8 Forward BasePass + Translucent BasePass 전체(도로, 3D PerlinNoise, 건물, 60대 차량, Octahedral SkyLightCubemap 반사, 차량 유리창)를 Blackhole Chip 2 & 3의 162–220개 Tensix 코어에서 **PSNR 54.02 dB (MAE 0.210/255)** 품질로 실시간 오프로드 달성:
+`ces-demo/demo-1/patches/tt-raster-ue58-blackhole.patch`에 통합된 12단계 핵심 최적화로 UE 5.8 Forward BasePass + Translucent BasePass 전체(도로, 3D PerlinNoise, 건물, 60대 차량, Octahedral SkyLightCubemap 반사, 차량 유리창)를 Blackhole Chip 2 & 3의 162–220개 Tensix 코어에서 **PSNR 54.02 dB (MAE 0.210/255)** 품질로 실시간 오프로드 달성:
 
 ### 5.1 핵심 최적화 요약
 1. **비균일 깊이 타일 프리로드 (`TTR_OUT_PRELOAD_DEPTH`) + 읽기 전용 깊이 스킵 (`TTR_OUT_DEPTH_READONLY`) + 빈 타일 클리어 스킵 (`TTR_OUT_SKIP_EMPTY_FILL`)**: Z-Prepass 이후 `LOAD_OP_LOAD` Reverse-Z 깊이를 Blackhole Dest `kSlotZ`로 직접 프리로드하고 불필요한 깊이 PCIe 리드백(-33%) 및 빈 하늘 타일 재클리어 제거.

@@ -8,7 +8,7 @@
 #   DATA        : KITScenes Multimodal val scenes (default: ba826f49 d96782f8)
 #
 # Usage:
-#   ces-demo/scripts/run_ces_demo.sh [options]
+#   ces-demo/demo-1/scripts/run_ces_demo.sh [options]
 #
 # Options:
 #   --booth                 12-hour exhibition booth mode (= --x11 --loop --watchdog + idle/sleep inhibit)
@@ -133,7 +133,7 @@ check_server_health() {
   local label="$1" url="$2" expected="$3" body
   body="$(curl -fsS -m 5 "${url}/health" 2>/dev/null || true)"
   grep -q '"status" *: *"ok"' <<<"$body" && grep -q "$expected" <<<"$body" \
-    || die "$label server not healthy at ${url}/health (got: ${body:-unreachable}); start via: ces-demo/scripts/ces_serve.sh start all --wait" 3
+    || die "$label server not healthy at ${url}/health (got: ${body:-unreachable}); start via: ces-demo/demo-1/scripts/ces_serve.sh start all --wait" 3
   printf '%s\n' "$body"
 }
 mkdir -p "$RUN_DIR/ros_log"
