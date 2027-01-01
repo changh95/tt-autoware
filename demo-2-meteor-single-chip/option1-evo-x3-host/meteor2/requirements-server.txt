@@ -1,0 +1,11 @@
+# Python server dependencies installed into tt-metal-e2/python_env
+# (ttnn and torch+cpu are installed by tt-metal-e2's own build/install scripts)
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.9.0
+numpy>=1.26.0,<2.0
+opencv-python-headless>=4.10.0
+pillow>=10.0.0
+onnx>=1.16.0
+huggingface_hub>=0.26.0
+threadpoolctl>=3.5.0

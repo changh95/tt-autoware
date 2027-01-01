@@ -1,0 +1,13 @@
+diff --git a/Makefile b/Makefile
+index f79df03..46b8c67 100644
+--- a/Makefile
++++ b/Makefile
+@@ -11,7 +11,7 @@ KMAKE := $(MAKE) -C $(KDIR) M=$(CURDIR)
+ VERSION := $(shell tools/current-version)
+ 
+ # for blackholeplus
+-EXTRA_CFLAGS += -DBLACKHOLEPLUS
++ccflags-y += -DBLACKHOLEPLUS
+ 
+ .PHONY: all modules modules_install clean help qemu-build archive akms dkms dkms-remove akms-remove show-version
+ 

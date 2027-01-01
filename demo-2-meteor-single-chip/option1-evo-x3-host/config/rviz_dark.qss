@@ -1,0 +1,11 @@
+QMainWindow, QWidget { background-color: #0b0f17; color: #cbd5e1; }
+QMainWindow::separator { background: #243044; width: 3px; height: 3px; }
+QDockWidget { color: #e2e8f0; font-weight: 600; titlebar-close-icon: none; titlebar-normal-icon: none; }
+QDockWidget::title { background-color: #111722; padding: 4px 10px; border-bottom: 1px solid #243044; text-align: left; }
+QMenuBar { background-color: #0d121c; color: #94a3b8; border-bottom: 1px solid #1e293b; }
+QMenuBar::item:selected { background-color: #1e293b; color: #f8fafc; }
+QToolBar { background-color: #0d121c; border-bottom: 1px solid #1e293b; spacing: 4px; }
+QToolButton { background-color: #151c29; color: #cbd5e1; border: 1px solid #243044; border-radius: 3px; padding: 2px 6px; }
+QToolButton:checked, QToolButton:hover { background-color: #1e293b; color: #f8fafc; }
+QStatusBar { background-color: #0d121c; color: #94a3b8; border-top: 1px solid #1e293b; }
+QPushButton { background-color: #151c29; color: #cbd5e1; border: 1px solid #243044; border-radius: 3px; padding: 2px 8px; }

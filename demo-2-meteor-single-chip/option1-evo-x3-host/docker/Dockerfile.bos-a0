@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# BOS Eagle-N A0 (BlackholePlus) Ubuntu 22.04 runtime & development container image
+# for GMKtec EVO-X3 (AMD Ryzen AI Max+ 395 / Strix Halo) host.
+#
+# Build from demo-2-meteor-single-chip/option1-evo-x3-host/docker/:
+#   docker build -f Dockerfile.bos-a0 -t bos-a0-dev:ubuntu22.04 .
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=Etc/UTC
+
+# Stage official tt-metal-e2 Ubuntu 22.04 dependency installer & SFPI metadata
+COPY deps/ /opt/bos-deps/
+
+# Install tt-metal-e2 toolchain (clang-20, Kitware cmake, ninja, g++-12, sfpi, openmpi-ulfm)
+RUN chmod +x /opt/bos-deps/install_dependencies.sh /opt/bos-deps/tt_metal/sfpi-info.sh && \
+    /opt/bos-deps/install_dependencies.sh --docker
+
+# Extra tools & native runtime libraries (libdeflate0 for fast SIMD PNG decode in _fast_native.py)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ccache \
+    lld-20 \
+    mold \
+    libc++-17-dev \
+    libc++abi-17-dev \
+    libdeflate0 \
+    git-lfs \
+    pciutils \
+    libgl1 \
+    graphviz \
+    vim \
+    jq \
+    iproute2 \
+    less \
+    sudo && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN git config --global --add safe.directory '*' && \
+    ln -sf /usr/bin/ld.lld-20 /usr/bin/ld.lld
+
+ENV CCACHE_DIR=/root/.ccache
+ENV HF_HOME=/root/.cache/huggingface
+
+WORKDIR /workspace/tt-metal-e2

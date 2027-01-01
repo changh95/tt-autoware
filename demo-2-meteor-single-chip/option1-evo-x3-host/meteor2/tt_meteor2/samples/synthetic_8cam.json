@@ -1,0 +1,18 @@
+{
+ "images": {
+  "CAM_FRONT_WIDE": "synthetic_8cam/CAM_FRONT_WIDE.png",
+  "CAM_FRONT_LEFT": "synthetic_8cam/CAM_FRONT_LEFT.png",
+  "CAM_FRONT_RIGHT": "synthetic_8cam/CAM_FRONT_RIGHT.png",
+  "CAM_BACK_WIDE": "synthetic_8cam/CAM_BACK_WIDE.png",
+  "CAM_BACK_LEFT": "synthetic_8cam/CAM_BACK_LEFT.png",
+  "CAM_BACK_RIGHT": "synthetic_8cam/CAM_BACK_RIGHT.png",
+  "CAM_FRONT_NARROW": "synthetic_8cam/CAM_FRONT_NARROW.png",
+  "CAM_BACK_NARROW": "synthetic_8cam/CAM_BACK_NARROW.png"
+ },
+ "calibration": {
+  "preset": "synthetic_8cam"
+ },
+ "ego_speed": 8.0,
+ "_source": "synthetic street scene of changh95/meteor-p150 (made by that repository's code/scripts/make_synthetic_sample.py, Apache-2.0), reused unchanged; calibration preset calib/synthetic_8cam.json",
+ "acc": 0.0
+}
