@@ -19,6 +19,7 @@
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
 #   --traffic N                   Number of CARLA Traffic Manager NPC vehicles per server (default: 24)
 #   --postprocess                 Enable UE5 camera postprocess effects (photorealistic sky + AutoExposure)
+#   --photoreal                   Use Official 13GB CARLA 1.0 Deferred (real CSM shadows + SkyLight + Nanite + full foliage/props)
 #   --unload-foliage              Unload Foliage/Particles/Decals/Props layers for max FPS (20+ FPS closed-loop)
 #   --cam-preset PRESET           Camera resolution preset: crisp (default, 512px ~20 FPS) | fast (384px 20+ FPS) | sharp (640px) | full (1024px)
 #   --quality-level TIER          CARLA quality tier: Low (default, max FPS) | Medium (+ 512px CSM sun shadows)
@@ -68,7 +69,7 @@ MESA_ICD="${MESA_ICD:-$EXPERIMENTS_DIR/mesa-install-llvm/share/vulkan/icd.d/lvp_
 TT_METAL_HOME="${TT_METAL_HOME:-$EXPERIMENTS_DIR/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-$EXPERIMENTS_DIR/tt-raster/build/core/libttraster.so}"
 
-X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0
+X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; PHOTOREAL=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0; CARLA_DIR_SET=0
 DUAL_CARLA="auto"
 DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="24"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="crisp"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
@@ -89,6 +90,7 @@ while [ $# -gt 0 ]; do
     --no-reload)      NO_RELOAD=1; shift ;;
     --traffic)        TRAFFIC="${2:?}"; shift 2 ;;
     --postprocess)    POSTPROCESS=1; shift ;;
+    --photoreal)      PHOTOREAL=1; POSTPROCESS=1; UNLOAD_FOLIAGE=0; shift ;;
     --unload-foliage) UNLOAD_FOLIAGE=1; shift ;;
     --cam-preset)     CAM_PRESET="${2:?}"; shift 2 ;;
     --quality-level)  QUALITY_LEVEL="${2:?}"; shift 2 ;;
@@ -104,7 +106,7 @@ while [ $# -gt 0 ]; do
     --carla-port)     CARLA_PORT="${2:?}"; shift 2 ;;
     --ae-carla-port)  CARLA_AE_PORT="${2:?}"; AE_PORT_SET=1; shift 2 ;;
     --ae-tm-port)     CARLA_AE_TM_PORT="${2:?}"; shift 2 ;;
-    --carla-dir)      CARLA_DIR="${2:?}"; shift 2 ;;
+    --carla-dir)      CARLA_DIR="${2:?}"; CARLA_DIR_SET=1; shift 2 ;;
     --mesa-icd)       MESA_ICD="${2:?}"; shift 2 ;;
     --vp-url)         VP_URL="${2:?}"; shift 2 ;;
     --ae-url)         AE_URL="${2:?}"; shift 2 ;;
@@ -118,6 +120,10 @@ while [ $# -gt 0 ]; do
     *)                usage >&2; die "unknown option: $1" ;;
   esac
 done
+
+if [ "$PHOTOREAL" = 1 ] && [ "$CARLA_DIR_SET" = 0 ] && [ -x "$EXPERIMENTS_DIR/carla-1.0/server/CarlaUnreal.sh" ]; then
+  CARLA_DIR="$EXPERIMENTS_DIR/carla-1.0/server"
+fi
 
 # Load Phase 1/2 shared hardware & model pins from ces_demo.ini
 eval "$(python3 -B "$CONFIG_PY" host --config "$CONFIG_FILE" --shell)"
@@ -327,6 +333,54 @@ write_carla_engine_ini() {
   # Symlink ~/.cache so tt-metal hits 100% of its persistent JIT kernel cache inside isolated HOME
   if [ -d "$HOME/.cache" ] && [ ! -e "${home_root}/.cache" ]; then
     ln -sfn "$HOME/.cache" "${home_root}/.cache"
+  fi
+  if [ "$PHOTOREAL" = 1 ]; then
+    cat >"$ini_dir/Engine.ini" <<'UEINI_PR'
+[SystemSettings]
+r.Shadow.Virtual.Enable=0
+r.ShadowQuality=2
+r.Shadow.CSM.MaxCascades=1
+r.Shadow.MaxResolution=512
+r.Shadow.MaxCSMResolution=512
+r.Shadow.DistanceScale=0.35
+r.Shadow.MinRadius=0.05
+r.SkyLight.RealTimeReflectionCapture=1
+r.SkyLight.RealTimeReflectionCapture.TimeSlice=1
+r.VolumetricCloud=0
+r.VolumetricFog=0
+r.CARLA.EnableSegmentationRendering=0
+r.DefaultFeature.MotionBlur=0
+r.MotionBlurQuality=0
+r.AntiAliasingMethod=1
+r.HZBOcclusion=2
+r.StaticMeshLODDistanceScale=1.8
+r.SkeletalMeshLODBias=1
+r.ViewDistanceScale=0.7
+r.Nanite.MaxPixelsPerEdge=2.5
+
+[ConsoleVariables]
+r.Shadow.Virtual.Enable=0
+r.ShadowQuality=2
+r.Shadow.CSM.MaxCascades=1
+r.Shadow.MaxResolution=512
+r.Shadow.MaxCSMResolution=512
+r.Shadow.DistanceScale=0.35
+r.Shadow.MinRadius=0.05
+r.SkyLight.RealTimeReflectionCapture=1
+r.SkyLight.RealTimeReflectionCapture.TimeSlice=1
+r.VolumetricCloud=0
+r.VolumetricFog=0
+r.CARLA.EnableSegmentationRendering=0
+r.DefaultFeature.MotionBlur=0
+r.MotionBlurQuality=0
+r.AntiAliasingMethod=1
+r.HZBOcclusion=2
+r.StaticMeshLODDistanceScale=1.8
+r.SkeletalMeshLODBias=1
+r.ViewDistanceScale=0.7
+r.Nanite.MaxPixelsPerEdge=2.5
+UEINI_PR
+    return
   fi
   cat >"$ini_dir/Engine.ini" <<'UEINI'
 [ConsoleVariables]
