@@ -182,4 +182,17 @@
 | Round 3 (`crisp`, `512×256`) | Dual-CARLA (Chip 2+3) + UE5/CARLA 스핀제거 + 인터리빙 + 1-Frame 파이프라인 | 50.73 ms | 19.71 FPS | **20.58 FPS** | VP 8.4 ms (0 drop) / AE 495 ms (0 drop) |
 | **Round 3 최종 (`fast`, `384×192`, 기본)** | **Dual-CARLA 3+3+2 전용코어 (`LP=3, VS=3`) + 풀 `--postprocess` + 48 NPC** | **49.91 ms** | **20.04 FPS** | **20.49 FPS** (min 36.0 ms / **27.8 FPS**) | **VP 8.5 ms (`0.068 m` err, 0 drop) / AE 492.5 ms (`0.080 m` err, 0 drop)** |
 
+### 5.5 Round 4 — 풀 Blackhole GPU 파이프라인 Steps 1→5 (`tt-raster` `de46cac`, 2027-01-01)
+
+`lavapipe`/`llvmpipe` CPU 병목을 단계적으로 완전히 대체할 수 있는 **5단계 풀 Blackhole GPU 파이프라인**을 구축하고 실제 Blackhole Chip 2 실리콘(110 Tensix 코어)에서 전 단계 비트 정확성 및 실측 성능을 검증 완료:
+
+| 단계 | 핵심 구현 (`tt-raster` `de46cac`) | Blackhole Chip 2 실측 결과 |
+| :---: | --- | --- |
+| **Step 1** | **110-코어 범용 Compute Shader 엔진 (`ttr_compute_dispatch`)** + UE 5.8 HDR `R11G11B10F` 텍스처 / RGB-only `color_mask` / `UADD·UMUL·UMAD` 오프로드 (`cs_reader/compute/writer.cpp`, 512 KiB/코어 L0 캐시, 128B NOC 버스트, `lp_state_cs.c` `TTR_CS=1` 훅) | `ttr_compute_bench` **4/4 PASS**: 131K SAXPY **`0.519 ms`** (`err=0`), 2D HZB Min **`0.519 ms`** (`err=0`), 512p HDR Bloom **`2.269 ms`** (`diff_px=0`), GDDR6 2-Pass Chaining **`0.246 ms`** (`up=0.00, rd=0.00`); `ttr_tex_bench` **14/14 PASS** (`172.8 FPS / 10.52 Gpix/s`) |
+| **Step 2** | **Zero-PCIe GDDR6 상주 프레임버퍼 & 멀티패스 체이닝 (`ttr_surface_*`)** + 110-코어 온칩 BRISC `surf_resolve.cpp` (RGBA8 / SRGB8 / RGBA16F→R11G11B10F / Depth→Shadow U16 직접 Morton 타일링, `TTR_RESIDENT_FBO=1` 지연 동기화) | `ttr_fbo_chain_test` **PASS**: 3-Pass (512² Shadow → 512×256 HDR Lit → Tonemap) 전체 **`1.89 ms` (`~529 FPS`)**, **`read_pcie = 0.00 ms`**, **`max_err = 0/255`** (131,072픽셀 100% 비트 일치) |
+| **Step 3** | **110-코어 Blackhole Vertex Shader + 상주 GDDR6 VBO 파이프라인 (`ttr_buffer_*`, `ttr_frame_draw_vbo`)** + 자동 VEC4 로드/SOA 128B 버스트 스토어 + Sutherland-Hodgman Near-Plane 클리핑 (`lp_draw_arrays.c` `TTR_VS=1` 훅) | `ttr_vs_bench` **3/3 PASS**: 65K 정점/130K 삼각형 **`0.99 ms` VS (`66.2 Mverts/s`)**, 전체 **`14.6 ms` vs CPU `431.2 ms` (`29.6×` 가속)**, 262K 정점 **`3.78 ms` (`69.4 Mverts/s`, `up=0.00 ms`)**, Near-Plane 클리핑 포함 전 항목 **`max_err = 0/255`** |
+| **Step 4** | **Deferred Shading Multi-Render-Target (`MRT`, 1..4 GBuffer)** (`ttr_frame_shader_mrt`, `ttr_frame_end_to_surfaces`) + 단일 지오메트리 셋업/비닝 공유 + RT별 Backward-Liveness DCE (명령 75% 제거) + 혼합 SDR/HDR RT | `ttr_mrt_test` **5/5 PASS**: 4-RT GBuffer (Albedo + Normal + MRAO + HDR `R11G11B10F` Emissive + Depth, `dce 20/80 instrs`, `read_pcie=0.00 ms`) → Deferred PBR Lighting **`0.83 ms`**, 최종 출력 **`max_err = 1/255`, `diff>2 = 0`** |
+| **Step 5** | **네이티브 Blackhole Vulkan 1.3 ICD (`tt-vk`, `libvulkan_ttr.so` + `ttr_icd.x86_64.json`)** + 자체 SPIR-V→TTR 컴파일러(`spirv_to_ttr.cpp`, Linear-Scan 레지스터 할당기, Vertex/Fragment MRT/Compute 풀 지원, Mesa/`lavapipe`/Gallium 완전 우회) | `vulkaninfo --summary` **`Tenstorrent Blackhole (tt-vk Native ICD)` (`0x1e52:0xb140`, `DISCRETE_GPU`, Vulkan `1.3.275`)**; `ttr_vk_test` 실 GLSL 450→SPIR-V Compute **`1.10 ms` (`err=0`)** & 2-Pass 4-RT Deferred PBR vs `lavapipe` **`mean_err = 0.048/255`** (육안/픽셀 동일) |
+
+
 
