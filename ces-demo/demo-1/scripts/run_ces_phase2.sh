@@ -15,14 +15,18 @@
 #   --record                      Record offscreen RViz via Xvfb + ffmpeg to <run_dir>/ces_phase2.mp4
 #   --driver MODE                 Closed-loop mode: dual-ego (default, 2 independent cars!) | auto-toggle | visionpilot | autoe2e | autopilot
 #   --toggle-sec SEC              Seconds per driver phase in auto-toggle mode (default: 30)
-#   --map NAME                    CARLA 1.0 map name (default: Town04_Opt)
+#   --map NAME                    CARLA 1.0 map name (default: Town05_Opt)
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
-#   --traffic N                   Number of CARLA Traffic Manager NPC vehicles per server (default: 24)
-#   --postprocess                 Enable UE5 camera postprocess effects (photorealistic sky + AutoExposure)
-#   --photoreal                   Use Official 13GB CARLA 1.0 Deferred (real CSM shadows + SkyLight + Nanite + full foliage/props)
-#   --unload-foliage              Unload Foliage/Particles/Decals/Props layers for max FPS (20+ FPS closed-loop)
+#   --traffic N                   Number of CARLA Traffic Manager NPC vehicles per server (default: 12)
+#   --postprocess                 Enable UE5 camera postprocess effects (default: ON; photorealistic sky + AutoExposure + FXAA)
+#   --no-postprocess              Disable UE5 camera postprocess effects
+#   --photoreal                   Use Official 13GB CARLA 1.0 Deferred (real CSM shadows + 0ms SkyLight + Nanite)
+#   --unload-clutter              Unload Props/StreetLights/ParkedVehicles/Decals/Particles while keeping Foliage/Buildings/Ground/Walls (default: ON)
+#   --keep-clutter                Keep all clutter layers (Props/StreetLights/ParkedVehicles/Decals/Particles)
+#   --unload-foliage              Also unload Foliage layer for max FPS (20+ FPS closed-loop)
+#   --no-shadows                  Disable CSM sun shadows (r.ShadowQuality=0, 30+ FPS ultra-fast Forward-Shading mode)
 #   --cam-preset PRESET           Camera resolution preset: crisp (default, 512px ~20 FPS) | fast (384px 20+ FPS) | sharp (640px) | full (1024px)
-#   --quality-level TIER          CARLA quality tier: Low (default, max FPS) | Medium (+ 512px CSM sun shadows)
+#   --quality-level TIER          CARLA quality tier: Custom (default, 100% Engine.ini authority) | Low | Medium | High | Epic
 #   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.033333 = 30 Hz, exact 10 Hz AE history)
 #   --target-speed MPS            Cruise target speed in m/s (default: 12.5)
 #   --dual-carla                  Force 2 parallel CARLA servers: Chip 2 (Ego#1 VP) + Chip 3 (Ego#2 AE) [default for dual-ego]
@@ -69,9 +73,9 @@ MESA_ICD="${MESA_ICD:-$EXPERIMENTS_DIR/mesa-install-llvm/share/vulkan/icd.d/lvp_
 TT_METAL_HOME="${TT_METAL_HOME:-$EXPERIMENTS_DIR/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-$EXPERIMENTS_DIR/tt-raster/build/core/libttraster.so}"
 
-X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=0; PHOTOREAL=0; UNLOAD_FOLIAGE=0; CARLA_EXT=0; NO_RELOAD=0; CARLA_DIR_SET=0
+X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=1; PHOTOREAL=0; UNLOAD_CLUTTER=1; UNLOAD_FOLIAGE=0; SHADOWS=1; CARLA_EXT=0; NO_RELOAD=0; CARLA_DIR_SET=0
 DUAL_CARLA="auto"
-DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="24"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Low"; CAM_PRESET="crisp"
+DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="12"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Custom"; CAM_PRESET="crisp"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"; CARLA_AE_PORT="2010"; CARLA_AE_TM_PORT="8010"; AE_PORT_SET=0
 
@@ -90,8 +94,12 @@ while [ $# -gt 0 ]; do
     --no-reload)      NO_RELOAD=1; shift ;;
     --traffic)        TRAFFIC="${2:?}"; shift 2 ;;
     --postprocess)    POSTPROCESS=1; shift ;;
+    --no-postprocess) POSTPROCESS=0; shift ;;
     --photoreal)      PHOTOREAL=1; POSTPROCESS=1; UNLOAD_FOLIAGE=0; shift ;;
+    --unload-clutter) UNLOAD_CLUTTER=1; shift ;;
+    --keep-clutter)   UNLOAD_CLUTTER=0; shift ;;
     --unload-foliage) UNLOAD_FOLIAGE=1; shift ;;
+    --no-shadows)     SHADOWS=0; shift ;;
     --cam-preset)     CAM_PRESET="${2:?}"; shift 2 ;;
     --quality-level)  QUALITY_LEVEL="${2:?}"; shift 2 ;;
     --delta)          DELTA="${2:?}"; shift 2 ;;
@@ -153,7 +161,7 @@ W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
 [[ "$CARLA_AE_TM_PORT" =~ ^[0-9]+$ ]] || die "--ae-tm-port must be an integer"
 [[ "$MAX_DUR" =~ ^[0-9]+$ ]] || die "--max-duration must be an integer >= 0"
 case "$GL_MODE" in auto|dri|software) ;; *) die "--gl must be auto, dri, or software" ;; esac
-case "$QUALITY_LEVEL" in Low|Medium|High|Epic) ;; *) die "--quality-level must be Low, Medium, High, or Epic" ;; esac
+case "$QUALITY_LEVEL" in Custom|Low|Medium|High|Epic) ;; *) die "--quality-level must be Custom, Low, Medium, High, or Epic" ;; esac
 case "$CAM_PRESET" in fast|crisp|sharp|full) ;; *) die "--cam-preset must be fast, crisp, sharp, or full" ;; esac
 [ "$X11" = 1 ] && [ "$RECORD" = 1 ] && die "--x11 and --record are mutually exclusive"
 
@@ -178,16 +186,17 @@ RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
 
 P150_MGD="${TT_MESH_GRAPH_DESC_PATH:-$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto}"
 if [ "$DUAL_CARLA" = 1 ]; then
-  CARLA_LP_THREADS="${CARLA_LP_THREADS:-3}"
+  CARLA_LP_THREADS="${CARLA_LP_THREADS:-4}"
   CARLA_VS_THREADS="${CARLA_VS_THREADS:-3}"
 else
   CARLA_LP_THREADS="${CARLA_LP_THREADS:-8}"
   CARLA_VS_THREADS="${CARLA_VS_THREADS:-4}"
 fi
 CARLA_FAST_MIP="${CARLA_FAST_MIP:-1}"
-CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
-CARLA_VP_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TT_MESH_GRAPH_DESC_PATH=${P150_MGD} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=1 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
-CARLA_AE_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TT_MESH_GRAPH_DESC_PATH=${P150_MGD} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=1 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_RESIDENT_FBO="${CARLA_RESIDENT_FBO:-0}"
+CARLA_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2,3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=2 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_RESIDENT_FBO=${CARLA_RESIDENT_FBO} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_VP_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TT_MESH_GRAPH_DESC_PATH=${P150_MGD} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=2 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=1 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_RESIDENT_FBO=${CARLA_RESIDENT_FBO} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
+CARLA_AE_ENV_STR="TT_METAL_HOME=${TT_METAL_HOME} TT_METAL_RUNTIME_ROOT=${TT_METAL_HOME} TT_MESH_GRAPH_DESC_PATH=${P150_MGD} TTRASTER_LIB=${TTRASTER_LIB} TT_VISIBLE_DEVICES=3 TTR_DISPATCH_CORE=worker TTR_VK_DEVICE_TYPE=discrete TTR_LP=tensix TTR_LP_CHIPS=1 TTR_ALLOW_ZPREPASS=0 TTR_IGNORE_WRITEONLY_STENCIL=1 TTR_FAST_MIP=${CARLA_FAST_MIP} TTR_RESIDENT_FBO=${CARLA_RESIDENT_FBO} TTR_VS_THREADS=${CARLA_VS_THREADS} LP_NUM_THREADS=${CARLA_LP_THREADS} VK_ICD_FILENAMES=${MESA_ICD}"
 CARLA_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_PORT}"
 CARLA_AE_FLAGS="-RenderOffScreen -vulkan -nosound -AllowCPUDevices -quality-level=${QUALITY_LEVEL} -ansimalloc -ResX=64 -ResY=64 -windowed -carla-rpc-port=${CARLA_AE_PORT}"
 
@@ -197,8 +206,8 @@ if [ "$DRY" = 1 ]; then
   echo "  run_dir:        $RUN_DIR"
   echo "  container:      $NAME  (network=$DOCKER_NET, --add-host=host.docker.internal:host-gateway, gl=$GL_MODE)"
   echo "  display:        ${W}x${H} @ ${FPS} fps  (Single Native RViz2: $RUN_DIR/ces_unified.rviz)"
-  echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  dual_carla=$DUAL_CARLA  max_duration=${MAX_DUR}s"
-  echo "  closed-loop:    driver=$DRIVER  toggle_sec=${TOGGLE_SEC}s  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_foliage=$UNLOAD_FOLIAGE  cam_preset=$CAM_PRESET  quality=$QUALITY_LEVEL"
+  echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  dual_carla=$DUAL_CARLA  photoreal=$PHOTOREAL  max_duration=${MAX_DUR}s"
+  echo "  closed-loop:    driver=$DRIVER  toggle_sec=${TOGGLE_SEC}s  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_clutter=$UNLOAD_CLUTTER  unload_foliage=$UNLOAD_FOLIAGE  shadows=$SHADOWS  cam_preset=$CAM_PRESET  quality=$QUALITY_LEVEL"
   echo "  CHIP 0 (VP):    $VP_URL  (host health: $VP_HOST_URL/health, chip=$VP_CHIP)"
   echo "  CHIP 1 (AE):    $AE_URL  (host health: $AE_HOST_URL/health, chip=$AE_CHIP)"
   if [ "$CARLA_EXT" = 1 ]; then
@@ -329,23 +338,32 @@ trap 'exit 130' INT TERM
 write_carla_engine_ini() {
   local home_root="$1"
   local ini_dir="${home_root}/.config/Epic/CarlaUnreal/Saved/Config/Linux"
+  local shadow_q=2
+  [ "$SHADOWS" = 0 ] && shadow_q=0
   mkdir -p "$ini_dir"
   # Symlink ~/.cache so tt-metal hits 100% of its persistent JIT kernel cache inside isolated HOME
   if [ -d "$HOME/.cache" ] && [ ! -e "${home_root}/.cache" ]; then
     ln -sfn "$HOME/.cache" "${home_root}/.cache"
   fi
+  local cvars=""
   if [ "$PHOTOREAL" = 1 ]; then
-    cat >"$ini_dir/Engine.ini" <<'UEINI_PR'
-[SystemSettings]
+    cvars="$(cat <<UEINI_PR
+r.DynamicGlobalIlluminationMethod=0
+r.ReflectionMethod=0
+r.MegaLights.Allowed=0
+r.CustomDepth=0
+r.SceneColorFormat=3
 r.Shadow.Virtual.Enable=0
-r.ShadowQuality=2
+r.ShadowQuality=${shadow_q}
 r.Shadow.CSM.MaxCascades=1
 r.Shadow.MaxResolution=512
 r.Shadow.MaxCSMResolution=512
 r.Shadow.DistanceScale=0.35
-r.Shadow.MinRadius=0.05
-r.SkyLight.RealTimeReflectionCapture=1
-r.SkyLight.RealTimeReflectionCapture.TimeSlice=1
+r.Shadow.CSM.TransitionScale=0.0
+r.Shadow.RadiusThreshold=0.05
+r.Shadow.PerObject=0
+r.SkyLight.RealTimeReflectionCapture=0
+r.SkylightIntensityMultiplier=1.2
 r.VolumetricCloud=0
 r.VolumetricFog=0
 r.CARLA.EnableSegmentationRendering=0
@@ -354,65 +372,87 @@ r.MotionBlurQuality=0
 r.AntiAliasingMethod=1
 r.HZBOcclusion=2
 r.StaticMeshLODDistanceScale=1.8
-r.SkeletalMeshLODBias=1
-r.ViewDistanceScale=0.7
-r.Nanite.MaxPixelsPerEdge=2.5
-
-[ConsoleVariables]
-r.Shadow.Virtual.Enable=0
-r.ShadowQuality=2
-r.Shadow.CSM.MaxCascades=1
-r.Shadow.MaxResolution=512
-r.Shadow.MaxCSMResolution=512
-r.Shadow.DistanceScale=0.35
-r.Shadow.MinRadius=0.05
-r.SkyLight.RealTimeReflectionCapture=1
-r.SkyLight.RealTimeReflectionCapture.TimeSlice=1
-r.VolumetricCloud=0
-r.VolumetricFog=0
-r.CARLA.EnableSegmentationRendering=0
-r.DefaultFeature.MotionBlur=0
-r.MotionBlurQuality=0
-r.AntiAliasingMethod=1
-r.HZBOcclusion=2
-r.StaticMeshLODDistanceScale=1.8
+foliage.LODDistanceScale=0.5
 r.SkeletalMeshLODBias=1
 r.ViewDistanceScale=0.7
 r.Nanite.MaxPixelsPerEdge=2.5
 UEINI_PR
-    return
-  fi
-  cat >"$ini_dir/Engine.ini" <<'UEINI'
-[ConsoleVariables]
+)"
+  else
+    cvars="$(cat <<UEINI_FWD
 r.DisableMainViewportRendering=1
 r.EarlyZPass=0
 r.HZBOcclusion=2
-r.Fog=0
-r.VolumetricFog=0
 r.VolumetricCloud=0
-r.ShadowQuality=0
+r.VolumetricFog=0
+r.Fog=0
+r.CARLA.EnableSegmentationRendering=0
+r.Shadow.Virtual.Enable=0
+r.ShadowQuality=${shadow_q}
+r.Shadow.CSM.MaxCascades=1
+r.Shadow.MaxResolution=256
+r.Shadow.MaxCSMResolution=256
+r.Shadow.DistanceScale=0.20
+r.Shadow.CSM.TransitionScale=0.0
+r.Shadow.RadiusThreshold=0.10
+r.Shadow.PerObject=0
 r.LightFunctionQuality=0
+r.DistanceFieldShadowing=0
 r.DistanceFieldAO=0
-r.AmbientOcclusionLevels=0
-r.DefaultFeature.AntiAliasing=0
-r.DefaultFeature.MotionBlur=0
-r.BloomQuality=0
+r.SkyLight.RealTimeReflectionCapture=0
+r.SkylightIntensityMultiplier=1.0
+r.DetailMode=0
+r.AntiAliasingMethod=0
+r.Tonemapper.Quality=0
 r.EyeAdaptationQuality=0
+r.DefaultFeature.MotionBlur=0
+r.MotionBlurQuality=0
+r.BloomQuality=0
+r.DepthOfFieldQuality=0
+r.AmbientOcclusionLevels=0
 r.LightShaftQuality=0
 r.SSR.Quality=0
-r.Tonemapper.Quality=2
 r.TranslucencyLightingVolume.Blur=0
-r.MaterialQualityLevel=1
+r.MaterialQualityLevel=0
 r.Streaming.MipBias=0
-r.MaxAnisotropy=4
-r.SkyAtmosphere.FastSkyLUT.Width=64
-r.SkyAtmosphere.FastSkyLUT.Height=32
-r.SkyAtmosphere.AerialPerspectiveLUT.Width=16
-r.SkyAtmosphere.SampleCountMax=8
-r.StaticMeshLODDistanceScale=1.0
-r.SkeletalMeshLODBias=0
-r.ViewDistanceScale=1.0
-UEINI
+r.MaxAnisotropy=1
+r.SkyAtmosphere.FastSkyLUT.Width=32
+r.SkyAtmosphere.FastSkyLUT.Height=16
+r.SkyAtmosphere.AerialPerspectiveLUT.Width=8
+r.SkyAtmosphere.SampleCountMax=4
+r.StaticMeshLODDistanceScale=3.5
+r.LandscapeLOD0DistributionScale=0.35
+r.LandscapeLODDistributionScale=0.35
+r.ForceLOD=1
+r.Foliage.LODDistanceScale=0.45
+foliage.LODDistanceScale=0.45
+foliage.DensityScale=0.5
+r.SkeletalMeshLODBias=2
+r.ViewDistanceScale=0.45
+UEINI_FWD
+)"
+  fi
+  printf '[SystemSettings]\n%s\n\n[ConsoleVariables]\n%s\n' "$cvars" "$cvars" >"$ini_dir/Engine.ini"
+  cat >"$ini_dir/GameUserSettings.ini" <<SCALINI
+[/Script/Engine.GameUserSettings]
+bUseVSync=False
+bUseDynamicResolution=False
+FrameRateLimit=0.000000
+
+[ScalabilityGroups]
+sg.ResolutionQuality=100.000000
+sg.ViewDistanceQuality=0
+sg.AntiAliasingQuality=0
+sg.ShadowQuality=${shadow_q}
+sg.GlobalIlluminationQuality=0
+sg.ReflectionQuality=0
+sg.PostProcessQuality=0
+sg.TextureQuality=1
+sg.EffectsQuality=0
+sg.FoliageQuality=0
+sg.ShadingQuality=0
+sg.LandscapeQuality=0
+SCALINI
 }
 
 wait_carla_port() {
@@ -446,7 +486,7 @@ if [ "$CARLA_EXT" = 0 ]; then
       # Exclusive 3+3+2 physical-core partition on 8C/16T QuietBox2:
       #   Chip 2 CARLA#1 -> cores 0-2 (threads 0-2,8-10), LP=3 VS=3
       #   Chip 3 CARLA#2 -> cores 3-5 (threads 3-5,11-13), LP=3 VS=3
-      #   RViz2 + ROS2 container -> cores 6-7 (threads 6-7,14-15); Chip 0/1 servers float freely (0 drops!)
+      #   RViz2 + ROS2 container + Chip 0/1 model servers -> cores 6-7 (threads 6-7,14-15) (zero CARLA core stealing!)
       CARLA_VP_PIN=(taskset -c 0-2,8-10)
       CARLA_AE_PIN=(taskset -c 3-5,11-13)
     fi
@@ -466,6 +506,7 @@ if [ "$CARLA_EXT" = 0 ]; then
       TTR_ALLOW_ZPREPASS=0
       TTR_IGNORE_WRITEONLY_STENCIL=1
       "TTR_FAST_MIP=${CARLA_FAST_MIP}"
+      "TTR_RESIDENT_FBO=${CARLA_RESIDENT_FBO}"
       "TTR_VS_THREADS=${CARLA_VS_THREADS}"
       "LP_NUM_THREADS=${CARLA_LP_THREADS}"
       "VK_ICD_FILENAMES=${MESA_ICD}"
@@ -490,6 +531,7 @@ if [ "$CARLA_EXT" = 0 ]; then
       TTR_ALLOW_ZPREPASS=0
       TTR_IGNORE_WRITEONLY_STENCIL=1
       "TTR_FAST_MIP=${CARLA_FAST_MIP}"
+      "TTR_RESIDENT_FBO=${CARLA_RESIDENT_FBO}"
       "TTR_VS_THREADS=${CARLA_VS_THREADS}"
       "LP_NUM_THREADS=${CARLA_LP_THREADS}"
       "VK_ICD_FILENAMES=${MESA_ICD}"
@@ -534,6 +576,7 @@ if [ "$CARLA_EXT" = 0 ]; then
       TTR_ALLOW_ZPREPASS=0
       TTR_IGNORE_WRITEONLY_STENCIL=1
       "TTR_FAST_MIP=${CARLA_FAST_MIP}"
+      "TTR_RESIDENT_FBO=${CARLA_RESIDENT_FBO}"
       "TTR_VS_THREADS=${CARLA_VS_THREADS}"
       "LP_NUM_THREADS=${CARLA_LP_THREADS}"
       "VK_ICD_FILENAMES=${MESA_ICD}"
@@ -592,7 +635,7 @@ RUN_ARGS=(
   -v "$RUN_DIR:/ces_out"
 )
 if [ "$DUAL_CARLA" = 1 ] && [ "$(nproc)" -ge 16 ]; then
-  RUN_ARGS+=(--cpuset-cpus=6-7,14-15)
+  RUN_ARGS+=(--cpuset-cpus=2,5-7,10,13-15)
 fi
 if [ -d "$CARLA_MAPS_DIR" ]; then
   RUN_ARGS+=(-v "$CARLA_MAPS_DIR:/ces_carla_maps:ro")
@@ -720,6 +763,7 @@ if [ "$DUAL_CARLA" = 1 ] || [ "$AE_PORT_SET" = 1 ]; then
 fi
 [ "$NO_RELOAD" = 1 ] && PLAYER_ARGS+=(--no-reload)
 [ "$POSTPROCESS" = 1 ] && PLAYER_ARGS+=(--postprocess)
+[ "$UNLOAD_CLUTTER" = 1 ] && PLAYER_ARGS+=(--unload-clutter)
 [ "$UNLOAD_FOLIAGE" = 1 ] && PLAYER_ARGS+=(--unload-foliage)
 PLAYER_ARGS+=(--cam-preset "$CAM_PRESET")
 [ -n "$EGO_ARGS" ] && PLAYER_ARGS+=($EGO_ARGS)

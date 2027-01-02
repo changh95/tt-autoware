@@ -29,6 +29,7 @@ import math
 import os
 import queue
 import signal
+import struct
 import sys
 import threading
 import time
@@ -70,8 +71,8 @@ VP_FRONT_CAM_SPEC: Dict[str, Any] = {
 # on Town05_Opt Skyscraper Ring Highway). Preserves exact 2:1 VP, 1.882:1 AE front & 1.548:1 AE surround ratios.
 VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 384, "height": 192}
 
-# Crisp 25+ FPS Dual-Chip Blackhole preset (512x256 VP + 512x272 AE front + 5x 256x168 AE surround = 1.8x pixels
-# vs fast; runs 25-28 FPS live across Blackhole Chip 2 & Chip 3 in Dual-CARLA mode!).
+# Crisp 25+ FPS Dual-Chip Blackhole preset (512x256 VP + 512x272 AE front + 5x 192x124 AE surround:
+# sharp 512px front displays + fast 192x124 surround thumbnails cutting surround pixels by 45% on Chip 3!).
 VP_FRONT_CAM_SPEC_CRISP: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 512, "height": 256}
 
 # Sharp Blackhole-offloaded preset (640x320 VP + 640x340 AE front + 5x 320x208 AE surround = 2.8x pixels
@@ -101,7 +102,7 @@ AE_SURROUND_RIG_FAST: Dict[str, Dict[str, Any]] = {
 }
 
 AE_SURROUND_RIG_CRISP: Dict[str, Dict[str, Any]] = {
-    k: ({**v, "width": 512, "height": 272} if k == "front" else {**v, "width": 256, "height": 168})
+    k: ({**v, "width": 512, "height": 272} if k == "front" else {**v, "width": 192, "height": 124})
     for k, v in AE_SURROUND_RIG.items()
 }
 
@@ -111,8 +112,8 @@ AE_SURROUND_RIG_SHARP: Dict[str, Dict[str, Any]] = {
 }
 
 # Verified ultra-fast low-poly UE4 CARLA vehicles on Town05_Opt (2-cam 384px in-frustum benchmark):
-#   ford.mustang (+1.2 ms/car), audi.tt (+2.3 ms/car), chevrolet.impala (+3.7 ms/car)
-#   vs ford.crown (+23.7 ms/car — 20x slower!) & mercedes.ccc (+6.5 ms/car) — excluded for 10+ FPS real-time!
+#   ford.mustang (+1.2 ms/car), audi.tt (+2.3 ms/car) -> NPC fleet excludes chevrolet.impala (+3.7 ms/car),
+#   ford.crown (+23.7 ms/car — 20x slower!) & mercedes.ccc (+6.5 ms/car); vivid paint colors keep rich variety!
 FAST_UE4_EGO_IDS: Tuple[str, ...] = (
     "vehicle.ue4.ford.mustang",
     "vehicle.ue4.audi.tt",
@@ -121,7 +122,6 @@ FAST_UE4_EGO_IDS: Tuple[str, ...] = (
 FAST_UE4_NPC_IDS: Tuple[str, ...] = (
     "vehicle.ue4.ford.mustang",
     "vehicle.ue4.audi.tt",
-    "vehicle.ue4.chevrolet.impala",
 )
 
 # Diverse realistic daylight automotive paint colors (R,G,B) so NPC traffic stands out vividly
@@ -1269,6 +1269,171 @@ def _find_lead_vehicle_dist_m(
     return best
 
 
+def build_daylight_skylight_panorama(
+    w: int = 64,
+    h: int = 32,
+    sun_azimuth_deg: float = 205.0,
+    sun_altitude_deg: float = 45.0,
+) -> List[float]:
+    """Synthesize a flat `w * h * 3` float32 equirectangular HDR daylight panorama in CARLA linear RGB.
+
+    CARLA panorama convention (`SkyLightMap.cpp` / `skymap.py`):
+      - row `v = 0` is zenith (`+Z`, `el -> +pi/2`), row `v = h - 1` is nadir (`-Z`, `el -> -pi/2`)
+      - col `u` is azimuth `phi = 2*pi * (u + 0.5) / w`, measured from `+X` toward `+Y` (CARLA yaw sense)
+      - Upper hemisphere (`el >= 0`): crisp European daylight gradient zenith `(0.18, 0.44, 1.00)` ->
+        horizon `(0.74, 0.84, 0.96)` plus subtle directional Mie sun glow around `(sun_azimuth_deg, sun_altitude_deg)`.
+      - Lower hemisphere (`el < 0`): warm asphalt/earth bounce `(0.22, 0.20, 0.18)` fading gently to
+        `(0.14, 0.13, 0.12)` at nadir so shaded undersides/overhangs get natural ground-bounce fill.
+    """
+    wi, hi = int(w), int(h)
+    if wi < 2 or hi < 2:
+        raise ValueError(f"panorama dimensions must be >= 2x2, got {wi}x{hi}")
+    sun_az = math.radians(float(sun_azimuth_deg))
+    sun_el = math.radians(float(sun_altitude_deg))
+    sin_sun, cos_sun = math.sin(sun_el), math.cos(sun_el)
+    two_pi = 2.0 * math.pi
+    half_pi = 0.5 * math.pi
+
+    cos_dphi = [math.cos(two_pi * (u + 0.5) / wi - sun_az) for u in range(wi)]
+    out: List[float] = [0.0] * (wi * hi * 3)
+    idx = 0
+    for v in range(hi):
+        el = half_pi - math.pi * (v + 0.5) / hi
+        sin_el = math.sin(el)
+        if el >= 0.0:
+            cos_el = math.cos(el)
+            t = (sin_el ** 0.65) if sin_el > 0.0 else 0.0
+            base_r = 0.74 * (1.0 - t) + 0.18 * t
+            base_g = 0.84 * (1.0 - t) + 0.44 * t
+            base_b = 0.96 * (1.0 - t) + 1.00 * t
+            s_term = sin_el * sin_sun
+            c_term = cos_el * cos_sun
+            for u in range(wi):
+                cos_a = s_term + c_term * cos_dphi[u]
+                if cos_a > 0.0:
+                    if cos_a > 1.0:
+                        cos_a = 1.0
+                    c2 = cos_a * cos_a
+                    c4 = c2 * c2
+                    c8 = c4 * c4
+                    c64 = (c8 * c8) ** 4
+                    mie = 0.35 * c8 + 1.60 * c64
+                    out[idx] = base_r + mie * 1.00
+                    out[idx + 1] = base_g + mie * 0.96
+                    out[idx + 2] = base_b + mie * 0.88
+                else:
+                    out[idx] = base_r
+                    out[idx + 1] = base_g
+                    out[idx + 2] = base_b
+                idx += 3
+        else:
+            t_g = ((-sin_el) ** 0.75) if sin_el < 0.0 else 0.0
+            gr = 0.22 * (1.0 - t_g) + 0.14 * t_g
+            gg = 0.20 * (1.0 - t_g) + 0.13 * t_g
+            gb = 0.18 * (1.0 - t_g) + 0.12 * t_g
+            for _ in range(wi):
+                out[idx] = gr
+                out[idx + 1] = gg
+                out[idx + 2] = gb
+                idx += 3
+    return out
+
+
+def _apply_photoreal_skylight(
+    w_obj: Any,
+    logger: Any = None,
+    intensity: float = 11000.0,
+    face_size: int = 64,
+    *,
+    sun_azimuth_deg: float = 25.0,
+    sun_altitude_deg: float = 45.0,
+) -> bool:
+    """Install a zero-GPU-cost static HDR SkyLight cubemap via `world.set_sky_light_map`.
+
+    Under Forward Shading with `r.SkyLight.RealTimeReflectionCapture=0`, `BP_Carla_Sky` has
+    `Cubemap=nullptr` (0 ambient diffuse + 0 specular IBL -> pitch-black shaded buildings/cars).
+    `world.set_sky_light_map(width, height, pixels_f32_bytes, intensity, face_size)` populates
+    `USkyLightComponent` once at startup (`SLS_SpecifiedCubemap`) for 0 ms/frame runtime cost.
+    """
+    if float(intensity) <= 0.0:
+        return False
+    if not hasattr(w_obj, "set_sky_light_map"):
+        if logger is not None:
+            logger.warn("CARLA world lacks set_sky_light_map(); skipping HDR SkyLight cubemap")
+        return False
+    pano_w, pano_h = 64, 32
+    pano_floats = build_daylight_skylight_panorama(
+        w=pano_w,
+        h=pano_h,
+        sun_azimuth_deg=sun_azimuth_deg,
+        sun_altitude_deg=sun_altitude_deg,
+    )
+    # CARLA World.cpp::SetSkyLightMap requires a contiguous PyBUF_CONTIG_RO float32 RGB(A) buffer
+    pano_bytes = array.array("f", pano_floats).tobytes()
+    try:
+        w_obj.set_sky_light_map(int(pano_w), int(pano_h), pano_bytes, float(intensity), int(face_size))
+        if logger is not None:
+            logger.info(
+                f"Applied photoreal HDR SkyLight cubemap ({pano_w}x{pano_h} -> {int(face_size)}px/face, "
+                f"intensity={float(intensity):.0f}, sun_bearing={float(sun_azimuth_deg):.0f}deg/{float(sun_altitude_deg):.0f}deg)"
+            )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        if logger is not None:
+            logger.warn(f"world.set_sky_light_map() failed ({exc}); continuing with default SkyLight")
+        return False
+
+
+def layers_to_unload(*, unload_foliage: bool = False, unload_clutter: bool = False) -> Tuple[str, ...]:
+    """Return `carla.MapLayer` attribute names to unload for selective draw-call/shader culling.
+
+    - `unload_foliage=True`: unloads `Foliage` + all 5 clutter layers (exact backward-compatible behavior).
+    - `unload_clutter=True`: unloads ONLY clutter (`Particles`, `Decals`, `ParkedVehicles`, `StreetLights`,
+      `Props`) while KEEPING `Foliage` (pine trees/hedges), `Buildings`, `Ground`, and `Walls` ON!
+    """
+    clutter = ("Particles", "Decals", "ParkedVehicles", "StreetLights", "Props")
+    if unload_foliage:
+        return ("Foliage",) + clutter
+    if unload_clutter:
+        return clutter
+    return ()
+
+
+def _f32(val: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", float(val)))[0]
+
+
+def compute_aligned_sensor_tick(n_ticks: int, delta: float) -> float:
+    """Compute a float32-aligned UE5 `sensor_tick` for exact `n_ticks` cadence without rapid phase drift.
+
+    UE5 `TickTaskManager.cpp` fires an interval tick when `Cooldown < DeltaSeconds` (skipping when
+    `Cooldown >= DeltaSeconds`), then preserves remainder (`NewCooldown = TickInterval - (DeltaSeconds - Cooldown)`).
+    Using `- 1e-4` drifted by 1 full tick every ~1,000 ticks (flipping EVEN/ODD parity and causing 2-cam
+    collisions); subtracting `1e-6` (formatted with `.6f`, verified in float32 to satisfy `Cooldown < DeltaSeconds`
+    on tick `n_ticks`) stays phase-locked for 30,000–100,000+ ticks (30–80+ minutes)!
+    """
+    if int(n_ticks) <= 1:
+        return 0.0
+    n_i = int(n_ticks)
+    dt_f32 = _f32(delta)
+    target = float(n_i) * float(delta)
+    for eps in (1e-6, 2e-6, 3e-6):
+        cand = max(0.0, target - eps)
+        cand_s = f"{cand:.6f}"
+        iv = _f32(float(cand_s))
+        cd = iv
+        ok = True
+        for _ in range(1, n_i):
+            if cd >= dt_f32:
+                cd = _f32(cd - dt_f32)
+            else:
+                ok = False
+                break
+        if ok and cd < dt_f32:
+            return float(cand_s)
+    return max(0.0, float(f"{max(0.0, target - 2e-6):.6f}"))
+
+
 class _SkyDomeCompositor:
     """Zero-GPU-cost seamless 360-deg sunlit cumulus & cirrus sky dome compositor for Forward-Shading CARLA 1.0.
 
@@ -1709,15 +1874,24 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 wetness=0.0,
                 scattering_intensity=0.9,
             ))
-            if getattr(args, "unload_foliage", False):
-                for layer in (
-                    carla.MapLayer.Foliage,
-                    carla.MapLayer.Particles,
-                    carla.MapLayer.Decals,
-                    carla.MapLayer.ParkedVehicles,
-                    carla.MapLayer.StreetLights,
-                    carla.MapLayer.Props,
-                ):
+            # Zero-cost photorealistic HDR SkyLight cubemap (CARLA sun bearing = sun_azimuth_angle + 180 deg)
+            _apply_photoreal_skylight(
+                w_obj,
+                node.get_logger(),
+                intensity=float(getattr(args, "skylight_intensity", 11000.0)),
+                face_size=64,
+                sun_azimuth_deg=(205.0 + 180.0) % 360.0,
+                sun_altitude_deg=45.0,
+            )
+            unload_names = layers_to_unload(
+                unload_foliage=bool(getattr(args, "unload_foliage", False)),
+                unload_clutter=bool(getattr(args, "unload_clutter", False)),
+            )
+            if unload_names:
+                for lname in unload_names:
+                    layer = getattr(carla.MapLayer, lname, None)
+                    if layer is None:
+                        continue
                     try:
                         w_obj.unload_map_layer(layer)
                     except Exception:  # noqa: BLE001
@@ -1725,9 +1899,20 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 w_obj.tick()
             return orig_s
 
+        tm_sync_mode = (not is_dual_server) or bool(getattr(args, "sync_tm", False))
+
         def _init_tm(t_client: Any, t_port: int) -> Any:
             tm_obj = t_client.get_trafficmanager(t_port)
-            tm_obj.set_synchronous_mode(True)
+            # In Dual-CARLA mode, async TM + hybrid physics breaks CARLA C++'s static global
+            # `TrafficManager::_mutex` cross-server lockstep barrier (eliminates 4x blocking ApplyBatchSync!).
+            tm_obj.set_synchronous_mode(tm_sync_mode)
+            if not tm_sync_mode:
+                try:
+                    tm_obj.set_hybrid_physics_mode(True)
+                    if hasattr(tm_obj, "set_hybrid_physics_radius"):
+                        tm_obj.set_hybrid_physics_radius(70.0)
+                except Exception:  # noqa: BLE001
+                    pass
             tm_obj.set_global_distance_to_leading_vehicle(4.5)
             return tm_obj
 
@@ -1876,7 +2061,8 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             if ae_bp is None:
                 ae_bp = bp_lib_ae.filter("vehicle.*")[0]
             if ae_bp.has_attribute("role_name"):
-                ae_bp.set_attribute("role_name", "hero_autoe2e")
+                # Must be "hero" so CARLA TrafficManager ALSM tracks Ego #2 in hybrid physics mode!
+                ae_bp.set_attribute("role_name", "hero")
             if ae_bp.has_attribute("color"):
                 ae_bp.set_attribute("color", "240,245,255")
             ae_sp0 = _adjacent_lane_transform(hw_spawns[spawn_cursor], forward_m=6.0)
@@ -1900,13 +2086,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         # Spawn dense bidirectional AI traffic on primary world (and independently on world_ae in Dual-CARLA mode!)
         def _build_npc_bps(blib: Any) -> List[Any]:
             out_bps = []
-            for cand_id in (
-                "vehicle.ue4.ford.mustang",
-                "vehicle.ue4.audi.tt",
-                "vehicle.ue4.ford.mustang",
-                "vehicle.ue4.audi.tt",
-                "vehicle.ue4.chevrolet.impala",
-            ):
+            for cand_id in FAST_UE4_NPC_IDS:
                 m = blib.filter(cand_id)
                 if m:
                     out_bps.append(m[0])
@@ -2110,29 +2290,44 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             cmap_obj: Any, ref_egos: Sequence[Any], n_list: List[Any],
             stuck_map: Dict[int, int], seq_box: List[int],
             t_port: int, pending_list: List[Tuple[Any, float]],
+            w_snap: Any = None,
+            max_recycles: int = 2,
         ) -> None:
             if not n_list:
                 return
-            ref_tfs = [e.get_transform() for e in ref_egos]
+            ref_tfs = []
+            for e in ref_egos:
+                st_e = w_snap.find(e.id) if w_snap is not None else None
+                ref_tfs.append(st_e.get_transform() if st_e is not None else e.get_transform())
             ref_locs = [t.location for t in ref_tfs]
             ref_fwds = [t.get_forward_vector() for t in ref_tfs]
+            # Read all NPC transforms & velocities from the local WorldSnapshot (0 blocking RPCs!)
+            npc_states: List[Tuple[Any, Any, Any]] = []
             all_locs = []
             for a in n_list:
                 try:
-                    all_locs.append(a.get_location())
+                    st_a = w_snap.find(a.id) if w_snap is not None else None
+                    if st_a is not None:
+                        atf = st_a.get_transform()
+                        avel = st_a.get_velocity()
+                    else:
+                        atf = a.get_transform()
+                        avel = a.get_velocity()
+                    npc_states.append((a, atf, avel))
+                    all_locs.append(atf.location)
                 except Exception:  # noqa: BLE001
                     pass
             all_locs.extend(ref_locs)
+            if not npc_states:
+                return
+            n_states = len(npc_states)
+            scan_start = seq_box[0] % n_states
             recycled = 0
-            for npc in n_list:
-                if recycled >= 10:
+            for offset_i in range(n_states):
+                if recycled >= max_recycles:
                     break
-                try:
-                    ntf = npc.get_transform()
-                    nloc = ntf.location
-                    nvel = npc.get_velocity()
-                except Exception:  # noqa: BLE001
-                    continue
+                npc, ntf, nvel = npc_states[(scan_start + offset_i) % n_states]
+                nloc = ntf.location
                 nv = math.hypot(float(nvel.x), float(nvel.y))
                 stuck_map[npc.id] = (stuck_map.get(npc.id, 0) + 1) if nv < 0.4 else 0
                 d_min = min(math.hypot(float(nloc.x) - float(rl.x), float(nloc.y) - float(rl.y)) for rl in ref_locs)
@@ -2149,7 +2344,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     dyaw_e = abs(XODR.wrap_pi(math.radians(float(ntf.rotation.yaw) - float(wp_chk.transform.rotation.yaw))))
                     if lat_e > 2.2 or dyaw_e > 0.65:
                         off_lane = True
-                if not off_lane and d_min < 165.0 and not far_behind_all and stuck_map.get(npc.id, 0) < 2:
+                if not off_lane and d_min < 165.0 and not far_behind_all and stuck_map.get(npc.id, 0) < 3:
                     continue
                 seq = seq_box[0]
                 seq_box[0] = seq + 1
@@ -2211,27 +2406,49 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 except Exception:  # noqa: BLE001
                     pass
 
-        def _recycle_distant_npcs() -> None:
+        def _recycle_distant_npcs(
+            w_snap: Any = None,
+            w_snap_ae: Any = None,
+            *,
+            which: str = "both",
+            max_recycles: int = 2,
+        ) -> None:
             if is_dual_server:
-                _recycle_world_npcs(carla_map, [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp, int(args.tm_port), pending_reengage_vp)
-                _recycle_world_npcs(carla_map_ae, [ego_ae], npc_actors_ae, npc_stuck_ticks_ae, _recycle_seq_ae, ae_tm_port, pending_reengage_ae)
+                if which in ("both", "vp"):
+                    _recycle_world_npcs(
+                        carla_map, [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp,
+                        int(args.tm_port), pending_reengage_vp, w_snap=w_snap, max_recycles=max_recycles,
+                    )
+                if which in ("both", "ae"):
+                    _recycle_world_npcs(
+                        carla_map_ae, [ego_ae], npc_actors_ae, npc_stuck_ticks_ae, _recycle_seq_ae,
+                        ae_tm_port, pending_reengage_ae, w_snap=w_snap_ae, max_recycles=max_recycles,
+                    )
             else:
-                _recycle_world_npcs(carla_map, [ego, ego_ae] if is_dual_ego else [ego], npc_actors, npc_stuck_ticks, _recycle_seq_vp, int(args.tm_port), pending_reengage_vp)
+                _recycle_world_npcs(
+                    carla_map, [ego, ego_ae] if is_dual_ego else [ego], npc_actors, npc_stuck_ticks,
+                    _recycle_seq_vp, int(args.tm_port), pending_reengage_vp,
+                    w_snap=w_snap, max_recycles=max_recycles,
+                )
 
         # Attach cameras & collision sensor
         ae_stride = max(1, int(round(1.0 / max(1e-3, float(args.delta) * float(args.ae_hz)))))
         hist_stride = max(1, int(round(0.1 / max(1e-3, float(args.delta)))))
+        disp_npz_stride = max(3, int(round(0.25 / max(1e-3, float(args.delta)))))
         stagger_surround = is_dual_ego and ae_stride >= 5 and not getattr(args, "no_stagger_surround", False)
         # In Dual-CARLA high-FPS mode (ae_stride >= 10), interleave AE front on EVEN ticks (~12+ FPS)
         # and the 5 staggered surround cameras on ODD ticks (1,3,5,7,9) -> Chip 3 NEVER renders 2 cams/tick!
         interleave_ae_front = is_dual_server and stagger_surround and ae_stride >= 10
         if interleave_ae_front and (ae_stride % 2 != 0):
             ae_stride += 1
-        # Tiny epsilon keeps CARLA's remainder-preserving float32 sensor_tick aligned to ae_stride ticks
-        # while the loop below detects AE frames dynamically so phase drift can never time out.
-        ae_tick_s = max(0.0, ae_stride * float(args.delta) - 1e-4) if ae_stride > 1 else 0.0
-        ae_front_tick_s = max(0.0, 2.0 * float(args.delta) - 1e-4) if interleave_ae_front else (0.0 if is_dual_ego else ae_tick_s)
-        pp_val = "True" if args.postprocess else "False"
+        # Float32-verified microsecond epsilon (-1e-6 with .6f) keeps UE5 TickTaskManager phase-locked
+        # for 30,000-100,000+ ticks (eliminates the 1,000-tick EVEN/ODD parity flip 2-cam collision!).
+        ae_tick_s = compute_aligned_sensor_tick(ae_stride, float(args.delta)) if ae_stride > 1 else 0.0
+        ae_front_tick_s = (
+            compute_aligned_sensor_tick(2, float(args.delta))
+            if interleave_ae_front
+            else (0.0 if is_dual_ego else ae_tick_s)
+        )
 
         def _spawn_rgb(
             spec: Mapping[str, Any], sensor_tick: float, parent_actor: Any,
@@ -2241,9 +2458,21 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
             bp.set_attribute("image_size_x", str(int(spec["width"])))
             bp.set_attribute("image_size_y", str(int(spec["height"])))
             bp.set_attribute("fov", str(float(spec["fov_deg"])))
-            bp.set_attribute("sensor_tick", f"{sensor_tick:.4f}")
+            bp.set_attribute("sensor_tick", f"{sensor_tick:.6f}")
+            pp_enabled = bool(pp_override) if pp_override is not None else bool(args.postprocess)
             if bp.has_attribute("enable_postprocess_effects"):
-                bp.set_attribute("enable_postprocess_effects", ("True" if pp_override else "False") if pp_override is not None else pp_val)
+                bp.set_attribute("enable_postprocess_effects", "True" if pp_enabled else "False")
+            if pp_enabled:
+                # Crisp daylight ACES filmic tonemapping with lifted shadows (toe=0.38) & zero heavy blur/bloom passes
+                for attr_k, attr_v in (
+                    ("bloom_intensity", "0.0"),
+                    ("lens_flare_intensity", "0.0"),
+                    ("motion_blur_intensity", "0.0"),
+                    ("blur_radius", "0.0"),
+                    ("toe", "0.38"),
+                ):
+                    if bp.has_attribute(attr_k):
+                        bp.set_attribute(attr_k, attr_v)
             tf = carla.Transform(
                 carla.Location(x=float(spec["x"]), y=float(spec["y"]), z=float(spec["z"])),
                 carla.Rotation(pitch=float(spec["pitch"]), yaw=float(spec["yaw"]), roll=float(spec["roll"])),
@@ -2445,7 +2674,9 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
         prev_wall_t: Optional[float] = None
 
         node.get_logger().info(
-            f"Entering synchronous closed-loop tick loop (delta={args.delta}s, ae_stride={ae_stride}, driver={args.driver}, pipeline={pipe_enabled}, toggle_sec={toggle_sec:.0f}s)"
+            f"Entering synchronous closed-loop tick loop (delta={args.delta}s, ae_stride={ae_stride}, "
+            f"disp_npz_stride={disp_npz_stride}, driver={args.driver}, tm_sync={tm_sync_mode}, "
+            f"pipeline={pipe_enabled}, toggle_sec={toggle_sec:.0f}s)"
         )
 
         if pipe_enabled and tick_pool is not None:
@@ -2731,8 +2962,14 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     ae_ep_tick += 1
 
             _flush_pending_reengage()
-            if total_tick > 0 and (total_tick % 45 == 0):
-                _recycle_distant_npcs()
+            if total_tick > 0:
+                if is_dual_server and (total_tick % 10 == 0):
+                    # Amortize recycling across ticks & alternate worlds (<=2 teleports on 1 world per call, 0 read RPCs!)
+                    _recycle_distant_npcs(
+                        snap, snap_ae, which=("vp" if ((total_tick // 10) % 2 == 0) else "ae"), max_recycles=2,
+                    )
+                elif (not is_dual_server) and (total_tick % 15 == 0):
+                    _recycle_distant_npcs(snap, None, max_recycles=2)
 
             # 1-Frame Async Pipeline: kick frame N+1 GameThread+RenderThread NOW so they overlap frame N's
             # RHIThread + Blackhole Tensix + Readback + TCP delivery on both CARLA servers!
@@ -2883,7 +3120,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     latest_surround_paths[cname] = str(sp_file)
 
                 nonlocal last_disp_npz_path
-                if p_is_ae or last_disp_npz_path is None or (p_tot % 3 == 0):
+                if p_is_ae or last_disp_npz_path is None or (p_tot % disp_npz_stride == 0):
                     mc_live, rm_live = rasterizer.rasterize(p_ax, p_ay, p_arigyaw, route_world_xy=p_aroute, ego_z=p_az)
                     disp_npz_path = ram_dir / f"ae_disp_nav_{p_slot:03d}.npz"
                     _atomic_save_npz(disp_npz_path, mc_live, rm_live)
@@ -3107,7 +3344,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--traffic", type=int, default=32, help="Number of CARLA Traffic Manager NPC vehicles (default: 32)")
     ap.add_argument("--spawn-index", type=int, default=-1, help="Explicit highway spawn index (-1 = auto)")
     ap.add_argument("--postprocess", action="store_true", help="Enable UE5 camera postprocess effects")
-    ap.add_argument("--unload-foliage", action="store_true", help="Unload Foliage/Particles/Decals layers for max FPS (keeps buildings/walls/streetlights)")
+    ap.add_argument("--skylight-intensity", type=float, default=11000.0,
+                    help="HDR SkyLight cubemap intensity via world.set_sky_light_map (default: 11000.0; 0 disables)")
+    ap.add_argument("--unload-foliage", action="store_true",
+                    help="Unload Foliage + clutter layers (Particles/Decals/ParkedVehicles/StreetLights/Props) for max FPS")
+    ap.add_argument("--unload-clutter", action="store_true",
+                    help="Unload clutter layers (Props/StreetLights/ParkedVehicles/Decals/Particles) while keeping Foliage/Trees, Buildings, Ground & Walls ON")
+    ap.add_argument("--sync-tm", action="store_true",
+                    help="Force synchronous Traffic Manager in Dual-CARLA mode (default: async+hybrid to avoid TrafficManager::_mutex lockstep)")
     ap.add_argument("--no-sky-dome", action="store_true", help="Disable 360-deg sunlit cloud sky dome compositing")
     ap.add_argument("--substepping", action="store_true", help="Enable UE5 Chaos physics substepping (off by default for 20+ FPS)")
     ap.add_argument("--no-stagger-surround", action="store_true", help="Render all 5 AutoE2E surround cameras in one tick instead of staggering 1 per tick")
@@ -3172,6 +3416,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             "target_speed_mps": args.target_speed,
             "traffic": args.traffic,
             "postprocess": args.postprocess,
+            "skylight_intensity": args.skylight_intensity,
+            "unload_foliage": args.unload_foliage,
+            "unload_clutter": args.unload_clutter,
+            "unload_layers": list(layers_to_unload(
+                unload_foliage=args.unload_foliage,
+                unload_clutter=args.unload_clutter,
+            )),
+            "sync_tm": args.sync_tm,
+            "cam_preset": args.cam_preset,
             "ram_dir": args.ram_dir,
             "vp_camera": {"width": vp_calib["width"], "height": vp_calib["height"], "hfov_deg": vp_calib["hfov_deg"]},
             "ae_cameras": list(ae_calib["cameras"].keys()),

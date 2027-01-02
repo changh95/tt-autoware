@@ -492,7 +492,11 @@ class TestClosedLoopController(unittest.TestCase):
         vp_c, ae_c = CLP.camera_specs_for_preset("crisp")
         self.assertEqual((vp_c["width"], vp_c["height"]), (512, 256))
         self.assertEqual((ae_c["front"]["width"], ae_c["front"]["height"]), (512, 272))
-        self.assertEqual((ae_c["front_left"]["width"], ae_c["front_left"]["height"]), (256, 168))
+        self.assertEqual((ae_c["front_left"]["width"], ae_c["front_left"]["height"]), (192, 124))
+        # Fast NPC fleet excludes heavy chevrolet.impala (+3.7 ms/car) while keeping fast Mustang & Audi TT
+        self.assertIn("vehicle.ue4.ford.mustang", CLP.FAST_UE4_NPC_IDS)
+        self.assertIn("vehicle.ue4.audi.tt", CLP.FAST_UE4_NPC_IDS)
+        self.assertNotIn("vehicle.ue4.chevrolet.impala", CLP.FAST_UE4_NPC_IDS)
         vp_s, ae_s = CLP.camera_specs_for_preset("sharp")
         self.assertEqual((vp_s["width"], vp_s["height"]), (640, 320))
         self.assertEqual((ae_s["front"]["width"], ae_s["front"]["height"]), (640, 340))
@@ -734,6 +738,149 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
             self.assertEqual(info["xodr"]["roads"], 276)
             self.assertEqual(info["xodr"]["map_context_shape"], [14, 450, 300])
             self.assertEqual(info["xodr"]["route_mask_shape"], [2, 450, 300])
+
+    def test_photoreal_skylight_panorama_and_apply(self) -> None:
+        w, h = 64, 32
+        sun_az, sun_alt = 205.0, 45.0
+        pano = CLP.build_daylight_skylight_panorama(w=w, h=h, sun_azimuth_deg=sun_az, sun_altitude_deg=sun_alt)
+        self.assertIsInstance(pano, list)
+        self.assertEqual(len(pano), w * h * 3)
+        self.assertTrue(all(math.isfinite(x) and x > 0.0 for x in pano))
+
+        def _px(u: int, v: int):
+            i = (v * w + (u % w)) * 3
+            return pano[i], pano[i + 1], pano[i + 2]
+
+        # Row 0 (zenith +Z): crisp European blue sky (B > G > R, near (0.18, 0.44, 1.00) away from sun)
+        zr, zg, zb = _px(0, 0)
+        self.assertGreater(zb, zg)
+        self.assertGreater(zg, zr)
+        self.assertTrue(0.15 <= zr <= 0.35 and 0.40 <= zg <= 0.60 and 0.90 <= zb <= 1.15)
+
+        # Just above horizon (row h//2 - 1) is brighter & softer blue-white than zenith R/G
+        hr, hg, hb = _px(0, h // 2 - 1)
+        self.assertGreater(hr, zr)
+        self.assertGreater(hg, zg)
+        self.assertGreater(hb, 0.85)
+
+        # Row h-1 (nadir -Z): warm asphalt/earth ground bounce (R > G > B, non-zero fill >= 0.12, darker than sky)
+        nr, ng, nb = _px(0, h - 1)
+        self.assertGreater(nr, ng)
+        self.assertGreater(ng, nb)
+        self.assertTrue(0.12 <= nb <= 0.22 and 0.13 <= nr <= 0.24)
+        self.assertLess(nr + ng + nb, hr + hg + hb)
+
+        # Mie sun glow peak sits at (sun_az, sun_alt) and is strictly brighter than anti-solar pixel at same elevation
+        u_sun = int(round((sun_az / 360.0) * w - 0.5)) % w
+        v_sun = int(round((0.5 - sun_alt / 180.0) * h - 0.5))
+        u_anti = (u_sun + w // 2) % w
+        sr, sg, sb = _px(u_sun, v_sun)
+        ar, ag, ab = _px(u_anti, v_sun)
+        self.assertGreater(sr + sg + sb, (ar + ag + ab) + 1.0)
+
+        # Verify _apply_photoreal_skylight invokes exact CARLA 5-arg signature with contiguous float32 bytes
+        calls = []
+
+        class _MockWorld:
+            def set_sky_light_map(self, pw, ph, pixels, intensity, face_size):
+                calls.append((pw, ph, pixels, intensity, face_size))
+
+        ok = CLP._apply_photoreal_skylight(_MockWorld(), intensity=11000.0, face_size=64)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 1)
+        pw, ph, pix, inten, fsz = calls[0]
+        self.assertEqual((pw, ph, inten, fsz), (64, 32, 11000.0, 64))
+        self.assertIsInstance(pix, (bytes, bytearray))
+        self.assertEqual(len(pix), 64 * 32 * 3 * 4)
+
+        # Disabled when intensity <= 0 and safe no-op when world lacks set_sky_light_map
+        self.assertFalse(CLP._apply_photoreal_skylight(_MockWorld(), intensity=0.0))
+        self.assertFalse(CLP._apply_photoreal_skylight(SimpleNamespace(), intensity=11000.0))
+
+    def test_sensor_tick_float32_drift_free_over_5000_ticks(self) -> None:
+        """Simulate UE5 TickTaskManager.cpp float32 cooldown math over 5,000 ticks: zero EVEN/ODD 2-cam collisions."""
+        def _sim_ue5(interval_s: float, delta_s: float, n_ticks: int, spawn_tick: int) -> list:
+            iv = CLP._f32(float(f"{interval_s:.6f}"))
+            dt = CLP._f32(delta_s)
+            fired = [spawn_tick]
+            cd = iv
+            for k in range(spawn_tick + 1, n_ticks):
+                if cd >= dt:
+                    cd = CLP._f32(cd - dt)
+                else:
+                    fired.append(k)
+                    cd = CLP._f32(iv - CLP._f32(dt - cd))
+            return fired
+
+        # Confirm the old -1e-4 epsilon DOES drift and collide before tick 1,000 on delta=0.05
+        old_front = set(_sim_ue5(2.0 * 0.05 - 1e-4, 0.05, 1500, spawn_tick=0))
+        old_sur = [_sim_ue5(10 * 0.05 - 1e-4, 0.05, 1500, spawn_tick=1 + 2 * i) for i in range(5)]
+        old_cols = sum(1 for sc in old_sur for t in sc if t in old_front)
+        self.assertGreater(old_cols, 50, "expected legacy -1e-4 epsilon to drift onto ODD ticks")
+
+        # Verify compute_aligned_sensor_tick has ZERO collisions and exact cadence over 5,000 ticks across deltas
+        for delta_s, stride in ((0.05, 10), (0.04, 12), (0.03125, 16), (0.033333, 16)):
+            ft = CLP.compute_aligned_sensor_tick(2, delta_s)
+            st = CLP.compute_aligned_sensor_tick(stride, delta_s)
+            ff = _sim_ue5(ft, delta_s, 5000, spawn_tick=0)
+            self.assertEqual(set(ff[i + 1] - ff[i] for i in range(len(ff) - 1)), {2}, f"front drift at delta={delta_s}")
+            self.assertEqual(set(t % 2 for t in ff), {0}, f"front left EVEN parity at delta={delta_s}")
+            fset = set(ff)
+            for c_idx in range(5):
+                sf = _sim_ue5(st, delta_s, 5000, spawn_tick=1 + 2 * c_idx)
+                self.assertEqual(
+                    set(sf[i + 1] - sf[i] for i in range(len(sf) - 1)),
+                    {stride},
+                    f"surround#{c_idx} drift at delta={delta_s}",
+                )
+                self.assertEqual(set(t % 2 for t in sf), {1}, f"surround#{c_idx} left ODD parity at delta={delta_s}")
+                self.assertEqual(sum(1 for t in sf if t in fset), 0, f"2-cam collision at delta={delta_s}")
+
+    def test_unload_clutter_and_cli_flags(self) -> None:
+        # Default CLI values
+        a_def = CLP.parse_args([])
+        self.assertFalse(a_def.unload_clutter)
+        self.assertFalse(a_def.unload_foliage)
+        self.assertFalse(a_def.sync_tm)
+        self.assertAlmostEqual(a_def.skylight_intensity, 11000.0, places=3)
+        self.assertEqual(CLP.layers_to_unload(), ())
+
+        # --unload-clutter unloads ONLY clutter layers while keeping Foliage/Trees, Buildings, Ground & Walls ON
+        a_cl = CLP.parse_args(["--unload-clutter", "--skylight-intensity", "12500"])
+        self.assertTrue(a_cl.unload_clutter)
+        self.assertFalse(a_cl.unload_foliage)
+        self.assertAlmostEqual(a_cl.skylight_intensity, 12500.0, places=3)
+        cl_layers = CLP.layers_to_unload(unload_foliage=a_cl.unload_foliage, unload_clutter=a_cl.unload_clutter)
+        self.assertEqual(set(cl_layers), {"Props", "StreetLights", "ParkedVehicles", "Decals", "Particles"})
+        self.assertNotIn("Foliage", cl_layers)
+        self.assertNotIn("Buildings", cl_layers)
+        self.assertNotIn("Ground", cl_layers)
+        self.assertNotIn("Walls", cl_layers)
+
+        # --unload-foliage preserves exact backward compatibility (Foliage + all 5 clutter layers)
+        a_fol = CLP.parse_args(["--unload-foliage", "--sync-tm", "--skylight-intensity", "0"])
+        self.assertTrue(a_fol.unload_foliage)
+        self.assertTrue(a_fol.sync_tm)
+        self.assertEqual(a_fol.skylight_intensity, 0.0)
+        fol_layers = CLP.layers_to_unload(unload_foliage=a_fol.unload_foliage, unload_clutter=a_fol.unload_clutter)
+        self.assertEqual(set(fol_layers), {"Foliage", "Props", "StreetLights", "ParkedVehicles", "Decals", "Particles"})
+
+        # End-to-end --dry-run CLI subprocess check with --unload-clutter
+        r = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPTS_DIR / "carla_closed_loop_player.py"),
+                "--dry-run", "--unload-clutter", "--skylight-intensity", "12500", "--cam-preset", "crisp",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(r.stdout)
+        self.assertTrue(info["unload_clutter"])
+        self.assertFalse(info["unload_foliage"])
+        self.assertNotIn("Foliage", info["unload_layers"])
+        self.assertEqual(set(info["unload_layers"]), {"Props", "StreetLights", "ParkedVehicles", "Decals", "Particles"})
+        self.assertAlmostEqual(info["skylight_intensity"], 12500.0, places=3)
+        self.assertEqual(info["cam_preset"], "crisp")
 
     def test_setup_qb2_patches_and_streaming_scripts(self) -> None:
         setup_sh = SCRIPTS_DIR / "setup_qb2.sh"

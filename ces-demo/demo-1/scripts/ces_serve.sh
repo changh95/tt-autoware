@@ -273,6 +273,22 @@ build_docker_run_cmd() {
     --env "MKL_NUM_THREADS=2"
     --env "OPENBLAS_NUM_THREADS=2"
   )
+  # Pin Chip 0/1 model containers off Dual-CARLA's exclusive cores (Chip 2: 0-2,8-10; Chip 3: 3-5,11-13):
+  #   - vision-pilot (Chip 0, latency-sensitive 20+ Hz): core 6 (6,14), isolated from AutoE2E 500ms bursts
+  #   - auto-e2e (Chip 1, 100%-core 487ms bursts @ 2 Hz): dedicated core 7 (7,15)
+  # Configurable via CES_MODEL_CPUS (set "" to disable).
+  local model_cpus=""
+  if [ "${CES_MODEL_CPUS+x}" = "x" ]; then
+    model_cpus="$CES_MODEL_CPUS"
+  elif [ "$(nproc 2>/dev/null || echo 0)" -ge 16 ]; then
+    case "$M_CONTAINER" in
+      *auto-e2e*) model_cpus="7,15" ;;
+      *)          model_cpus="6,14" ;;
+    esac
+  fi
+  if [ -n "$model_cpus" ]; then
+    DOCKER_CMD+=(--cpuset-cpus="${model_cpus}")
+  fi
   if [ -n "$M_VP_NETWORK" ]; then
     DOCKER_CMD+=(--env "VP_NETWORK=${M_VP_NETWORK}")
   fi
