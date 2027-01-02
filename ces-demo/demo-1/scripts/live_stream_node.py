@@ -3,7 +3,8 @@
 
 Subscribes to the live Unified RViz2 UI topics (`/ces/ui/vp_top`, `/ces/ui/ae_right`,
 `/ces/ui/compare`, `/ces/ui/vp_stats`) inside the `ttaw-ces-viz` container and composites a
-1600x900 JPEG atomically to `/ces_out/live_stream.jpg` without restarting RViz2.
+native 2544x1302 HD JPEG (Q90, exact 1:1 pixel passthrough with zero downscale blur) atomically
+to `/ces_out/live_stream.jpg` without restarting RViz2.
 
 Usage (inside `ttaw-ces-viz` container):
   source /opt/ros/humble/setup.bash
@@ -32,6 +33,18 @@ TOP_H, RADAR_H, BOT_H = 624, 546, 132
 PANEL_H = TOP_H + RADAR_H  # 1170 (exact 1:1 match for /ces/ui/ae_right!)
 OUT_W = LEFT_W + DIV_W + RIGHT_W  # 2544 (exact 1:1 native 1440p-class width, zero downscale blur!)
 OUT_H = PANEL_H + BOT_H           # 1302
+JPEG_QUALITY = 90
+
+
+def _fit_panel(im, target_w: int, target_h: int, fill: int = 20):
+    """Exact 1:1 passthrough when dimensions match; crisp INTER_AREA (downscale) / INTER_CUBIC (upscale) otherwise."""
+    if im is None:
+        return np.full((target_h, target_w, 3), fill, dtype=np.uint8)
+    h, w = int(im.shape[0]), int(im.shape[1])
+    if w == target_w and h == target_h:
+        return im
+    interp = cv2.INTER_AREA if (w > target_w or h > target_h) else cv2.INTER_CUBIC
+    return cv2.resize(im, (target_w, target_h), interpolation=interp)
 
 
 def _decode_img(msg: Image):
@@ -121,7 +134,7 @@ class LiveStreamNode(Node):
         self.create_subscription(Image, "/ces/ui/ae_right", self._on_ae_right, qos_rel)
         self.create_subscription(Image, "/ces/ui/compare", self._on_comp, qos_rel)
         self.create_subscription(String, "/ces/ui/vp_stats", self._on_vp_stats, qos_ui)
-        self.create_timer(0.10, self._emit)
+        self.create_timer(0.05, self._emit)
 
     def _on_vp_top(self, msg: Image) -> None:
         im = _decode_img(msg)
@@ -160,23 +173,14 @@ class LiveStreamNode(Node):
             vt, ar, cp, vs = self.vp_top, self.ae_right, self.comp, dict(self.vp_stats)
         if vt is None and ar is None:
             return
-        left_top = (
-            vt if (vt is not None and vt.shape[1] == LEFT_W and vt.shape[0] == TOP_H)
-            else (cv2.resize(vt, (LEFT_W, TOP_H), interpolation=cv2.INTER_AREA) if vt is not None else np.full((TOP_H, LEFT_W, 3), 20, np.uint8))
-        )
+        left_top = _fit_panel(vt, LEFT_W, TOP_H, fill=20)
         left_bot = _render_vp_radar(vs, LEFT_W, RADAR_H)
         left = np.vstack([left_top, left_bot])
-        right = (
-            ar if (ar is not None and ar.shape[1] == RIGHT_W and ar.shape[0] == PANEL_H)
-            else (cv2.resize(ar, (RIGHT_W, PANEL_H), interpolation=cv2.INTER_AREA) if ar is not None else np.full((PANEL_H, RIGHT_W, 3), 20, np.uint8))
-        )
+        right = _fit_panel(ar, RIGHT_W, PANEL_H, fill=20)
         top = np.hstack([left, np.full((PANEL_H, DIV_W, 3), (38, 46, 60), np.uint8), right])
-        bot = (
-            cp if (cp is not None and cp.shape[1] == OUT_W and cp.shape[0] == BOT_H)
-            else (cv2.resize(cp, (OUT_W, BOT_H), interpolation=cv2.INTER_AREA) if cp is not None else np.full((BOT_H, OUT_W, 3), 16, np.uint8))
-        )
+        bot = _fit_panel(cp, OUT_W, BOT_H, fill=16)
         out = np.vstack([top, bot])
-        ok, enc = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        ok, enc = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
         if ok:
             tmp = OUT_PATH.with_suffix(".tmp.jpg")
             tmp.write_bytes(enc.tobytes())

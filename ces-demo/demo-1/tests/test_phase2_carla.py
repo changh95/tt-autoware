@@ -21,6 +21,7 @@ import json
 import math
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -498,11 +499,17 @@ class TestClosedLoopController(unittest.TestCase):
         self.assertIn("vehicle.ue4.audi.tt", CLP.FAST_UE4_NPC_IDS)
         self.assertNotIn("vehicle.ue4.chevrolet.impala", CLP.FAST_UE4_NPC_IDS)
         vp_s, ae_s = CLP.camera_specs_for_preset("sharp")
-        self.assertEqual((vp_s["width"], vp_s["height"]), (640, 320))
-        self.assertEqual((ae_s["front"]["width"], ae_s["front"]["height"]), (640, 340))
+        self.assertEqual((vp_s["width"], vp_s["height"]), (768, 384))
+        self.assertEqual((ae_s["front"]["width"], ae_s["front"]["height"]), (800, 424))
         self.assertEqual((ae_s["front_left"]["width"], ae_s["front_left"]["height"]), (320, 208))
+        vp_hd, ae_hd = CLP.camera_specs_for_preset("full")
+        self.assertEqual((vp_hd["width"], vp_hd["height"]), (1024, 512))
+        self.assertEqual((ae_hd["front"]["width"], ae_hd["front"]["height"]), (1024, 544))
+        self.assertEqual((ae_hd["front_left"]["width"], ae_hd["front_left"]["height"]), (512, 332))
         self.assertAlmostEqual(ae_f["front"]["width"] / ae_f["front"]["height"], 1.882, places=2)
         self.assertAlmostEqual(ae_f["front_left"]["width"] / ae_f["front_left"]["height"], 1.548, places=2)
+        self.assertAlmostEqual(ae_s["front"]["width"] / ae_s["front"]["height"], 1.887, places=2)
+        self.assertAlmostEqual(ae_hd["front"]["width"] / ae_hd["front"]["height"], 1.882, places=2)
         cal_rig = CLP.build_carla_autoe2e_calibration(ae_f, rig_yaw_offset_rad=CLP.KITSCENES_RIG_YAW_OFFSET_RAD)
         T_fc = cal_rig["cameras"]["front"]["T_ref_from_camera"]
         self.assertAlmostEqual(T_fc[1][2], math.sin(-CLP.KITSCENES_RIG_YAW_OFFSET_RAD), places=4)
@@ -647,6 +654,262 @@ class TestClosedLoopController(unittest.TestCase):
         self.assertLess(m5["fde_m"], 0.8, f"Refined closed-loop FDE too large: {m5}")
 
 
+class TestHdVisualizationAndDownscaledNetworkPipeline(unittest.TestCase):
+    def test_hd_display_vs_downscaled_network_intrinsics_invariance(self) -> None:
+        """Verify 3D projection through scaled K_infer rescaled by (orig_w/infer_w, orig_h/infer_h)
+        matches K_orig to < 1e-6 px across full (1024px) & sharp (768/800px) presets and all 6 AE cameras."""
+        # 1) VisionPilot: full (1024x512 -> 640x320) and sharp (768x384 -> 640x320)
+        for preset, max_w, exp_disp, exp_inf in (
+            ("full", 640, (1024, 512), (640, 320)),
+            ("full", 512, (1024, 512), (512, 256)),
+            ("sharp", 640, (768, 384), (640, 320)),
+            ("crisp", 640, (512, 256), (512, 256)),
+            ("full", 0, (1024, 512), (1024, 512)),
+        ):
+            vp_sp, _ = CLP.camera_specs_for_preset(preset)
+            vp_disp = CLP.build_vp_camera_calibration(vp_sp)
+            vp_inf = CLP.build_vp_infer_calibration(vp_disp, max_width=max_w)
+            self.assertEqual((vp_disp["width"], vp_disp["height"]), exp_disp)
+            self.assertEqual((vp_inf["width"], vp_inf["height"]), exp_inf)
+            self.assertEqual(vp_inf["downscaled"], exp_disp != exp_inf)
+
+            ux = vp_disp["width"] / float(vp_inf["width"])
+            uy = vp_disp["height"] / float(vp_inf["height"])
+            pts_3d = [(12.0, 0.0, 0.0), (25.0, 3.2, 0.0), (42.0, -4.1, 0.5), (18.0, -1.5, 1.2)]
+            uv_disp, ok_d = RL.project_points_pinhole(vp_disp["K"], vp_disp["T_base_cam"], pts_3d)
+            uv_inf, ok_i = RL.project_points_pinhole(vp_inf["K"], vp_inf["T_base_cam"], pts_3d)
+            self.assertTrue(all(ok_d) and all(ok_i))
+            for (ud, vd), (ui, vi), pt in zip(uv_disp, uv_inf, pts_3d):
+                self.assertLess(abs(ui * ux - ud), 1e-6)
+                self.assertLess(abs(vi * uy - vd), 1e-6)
+                if pt[2] == 0.0:
+                    g_d = RL.pixel_to_ground(ud, vd, vp_disp["K"], vp_disp["T_base_cam"])
+                    g_i = RL.pixel_to_ground(ui, vi, vp_inf["K"], vp_inf["T_base_cam"])
+                    self.assertIsNotNone(g_d)
+                    self.assertIsNotNone(g_i)
+                    self.assertLess(abs(g_d[0] - g_i[0]), 1e-6)
+                    self.assertLess(abs(g_d[1] - g_i[1]), 1e-6)
+
+        # 2) AutoE2E 6-camera rig: full (1024x544 -> 512x272 front, 512x332 surround)
+        #    and sharp (800x424 -> 512x272 front where sx != sy slightly!) and max_width=384
+        for preset, max_w, exp_front_inf, exp_sur_inf in (
+            ("full", 512, (512, 272), (512, 332)),
+            ("sharp", 512, (512, 272), (320, 208)),
+            ("full", 384, (384, 204), (384, 248)),
+            ("crisp", 512, (512, 272), (192, 124)),
+        ):
+            _, ae_rig = CLP.camera_specs_for_preset(preset)
+            ae_disp = CLP.build_carla_autoe2e_calibration(ae_rig, rig_yaw_offset_rad=CLP.KITSCENES_RIG_YAW_OFFSET_RAD)
+            inf_rig, ae_inf = CLP.build_autoe2e_infer_calibration(
+                ae_rig, max_width=max_w, rig_yaw_offset_rad=CLP.KITSCENES_RIG_YAW_OFFSET_RAD,
+            )
+            self.assertEqual((inf_rig["front"]["width"], inf_rig["front"]["height"]), exp_front_inf)
+            self.assertEqual((inf_rig["front_left"]["width"], inf_rig["front_left"]["height"]), exp_sur_inf)
+
+            # Test exact projection invariance across ALL 6 surround cameras
+            for cname in RL.AE_CAMERAS:
+                ow, oh = int(ae_rig[cname]["width"]), int(ae_rig[cname]["height"])
+                iw, ih = int(inf_rig[cname]["width"]), int(inf_rig[cname]["height"])
+                ux, uy = ow / float(iw), oh / float(ih)
+                K_d = ae_disp["cameras"][cname]["intrinsics"]
+                K_i = ae_inf["cameras"][cname]["intrinsics"]
+                T_rc = ae_disp["cameras"][cname]["T_ref_from_camera"]
+                self.assertEqual(T_rc, ae_inf["cameras"][cname]["T_ref_from_camera"])
+                # Sample 3D points along this camera's optical axis (+left/+right/+down offsets)
+                pts_ref = [
+                    RL.transform_point(T_rc, (xc, yc, zc))
+                    for xc, yc, zc in ((0.0, 0.0, 15.0), (2.5, 1.2, 20.0), (-3.0, 1.8, 30.0))
+                ]
+                uv_d, ok_d = RL.project_points_pinhole(K_d, T_rc, pts_ref)
+                uv_i, ok_i = RL.project_points_pinhole(K_i, T_rc, pts_ref)
+                self.assertTrue(all(ok_d) and all(ok_i), f"{preset}/{cname} visibility")
+                for (ud, vd), (ui, vi) in zip(uv_d, uv_i):
+                    self.assertLess(abs(ui * ux - ud), 1e-6, f"{preset}/{cname} u mismatch")
+                    self.assertLess(abs(vi * uy - vd), 1e-6, f"{preset}/{cname} v mismatch")
+
+    def test_visionpilot_downscaled_response_remapping_to_hd_display(self) -> None:
+        """Verify VisionPilot waypoints, RANSAC path, and CIPO boxes inferred on 640x320 remap
+        pixel-perfectly onto the full 1024x512 HD display frame with identical 3D road projections."""
+        vp_sp, _ = CLP.camera_specs_for_preset("full")
+        vp_disp = CLP.build_vp_camera_calibration(vp_sp)
+        vp_inf = CLP.build_vp_infer_calibration(vp_disp, max_width=640)
+        K_disp, K_inf, T_bc = vp_disp["K"], vp_inf["K"], vp_disp["T_base_cam"]
+        inf_w, inf_h = vp_inf["width"], vp_inf["height"]
+        disp_w, disp_h = vp_disp["width"], vp_disp["height"]
+        self.assertEqual((disp_w, disp_h), (1024, 512))
+        self.assertEqual((inf_w, inf_h), (640, 320))
+
+        # Build ground-truth road curve y = 0.004*x^2 + 0.01*x - 0.15 and convert to AutoSteer 64-pt xp/h_vector
+        xp = [0.5] * RL.VP_N_WAYPOINTS
+        hv = [-2.0] * RL.VP_N_WAYPOINTS
+        for i in range(34, 62):
+            v_net = float(i) * (RL.VP_NET_H - 1.0) / 63.0
+            # Find road x corresponding to v_net on HD 1024x512 image, then place true lateral y(x)
+            g0 = RL.pixel_to_ground(disp_w * 0.5, v_net, K_disp, T_bc, ground_z=0.0)
+            if g0 is None or not (4.0 <= g0[0] <= 60.0):
+                continue
+            gx = g0[0]
+            gy = 0.004 * gx * gx + 0.01 * gx - 0.15
+            uv, ok = RL.project_points_pinhole(K_disp, T_bc, [(gx, gy, 0.0)])
+            if ok[0]:
+                xp[i] = uv[0][0] / float(RL.VP_NET_W)
+                hv[i] = 3.5
+
+        # Build L1 CIPO at (26.0, 0.0) and L2 cut-in at (14.0, 1.6) in 640x320 infer pixels
+        uv_l1_i, _ = RL.project_points_pinhole(K_inf, T_bc, [(26.0, 0.0, 0.0)])
+        uv_l2_i, _ = RL.project_points_pinhole(K_inf, T_bc, [(14.0, 1.6, 0.0)])
+        uv_l1_d, _ = RL.project_points_pinhole(K_disp, T_bc, [(26.0, 0.0, 0.0)])
+        uv_l2_d, _ = RL.project_points_pinhole(K_disp, T_bc, [(14.0, 1.6, 0.0)])
+
+        raw_infer_resp = {
+            "model": "vision_pilot-p150",
+            "frame_id": "front",
+            "meta": {
+                "mode": "stream",
+                "geometry": {"input_hw": [inf_h, inf_w], "crop_top": 0.0, "scale_x": inf_w / 1024.0, "scale_y": inf_h / 512.0},
+            },
+            "timing_ms": {"device": 6.1, "total": 8.4},
+            "autosteer": {"xp": xp, "h_vector": hv},
+            "autospeed": {
+                "num_detections": 2,
+                "detections": [
+                    {
+                        "class_id": 1, "score": 0.88,
+                        "box_xyxy": [uv_l1_d[0][0] - 40.0, uv_l1_d[0][1] - 64.0, uv_l1_d[0][0] + 40.0, uv_l1_d[0][1]],
+                        "box_xyxy_input": [uv_l1_i[0][0] - 25.0, uv_l1_i[0][1] - 40.0, uv_l1_i[0][0] + 25.0, uv_l1_i[0][1]],
+                        "class_prob": [0.0, 0.88, 0.05, 0.02],
+                    },
+                    {
+                        "class_id": 2, "score": 0.79,
+                        "box_xyxy": [uv_l2_d[0][0] - 48.0, uv_l2_d[0][1] - 72.0, uv_l2_d[0][0] + 48.0, uv_l2_d[0][1]],
+                        "box_xyxy_input": [uv_l2_i[0][0] - 30.0, uv_l2_i[0][1] - 45.0, uv_l2_i[0][0] + 30.0, uv_l2_i[0][1]],
+                        "class_prob": [0.0, 0.08, 0.79, 0.05],
+                    },
+                ],
+            },
+            "autodrive": {
+                "ready": True, "dist_normalized": 0.9, "distance_m": 14.5,
+                "curvature_raw": 0.03, "curvature_per_m": 0.008, "flag_logit": 2.4, "flag_prob": 0.92,
+            },
+        }
+        parsed = RL.parse_visionpilot_response(raw_infer_resp)
+        # Reference projection in infer space (K_inf)
+        img_wps_inf, road_wps_inf = RL.autosteer_waypoints_to_road(
+            parsed["autosteer"]["xp"], parsed["autosteer"]["h_vector"], K_inf, T_bc, geometry=parsed["geometry"],
+        )
+        cipo_inf = RL.select_cipo(parsed["autospeed"]["detections"], K_inf, T_bc, geometry=parsed["geometry"])
+
+        # Remap to HD display (both explicit infer_wh and auto-detected from geometry.input_hw!)
+        for explicit_arg in ((inf_w, inf_h), None):
+            remapped = RL.remap_visionpilot_response_to_display(parsed, (disp_w, disp_h), infer_wh=explicit_arg)
+            self.assertEqual(parsed["geometry"]["input_hw"], [inf_h, inf_w])  # original untouched!
+            self.assertEqual(remapped["geometry"]["input_hw"], [disp_h, disp_w])
+            self.assertAlmostEqual(remapped["geometry"]["scale_x"], 1.0, places=6)
+            self.assertAlmostEqual(remapped["geometry"]["scale_y"], 1.0, places=6)
+
+            img_wps_hd, road_wps_hd = RL.autosteer_waypoints_to_road(
+                remapped["autosteer"]["xp"], remapped["autosteer"]["h_vector"], K_disp, T_bc, geometry=remapped["geometry"],
+            )
+            self.assertEqual(len(img_wps_hd), len(img_wps_inf))
+            self.assertGreaterEqual(len(road_wps_hd), 15)
+            for (ui, vi), (ud, vd) in zip(img_wps_inf, img_wps_hd):
+                self.assertLess(abs(ui * (disp_w / float(inf_w)) - ud), 1e-6)
+                self.assertLess(abs(vi * (disp_h / float(inf_h)) - vd), 1e-6)
+            for (xi, yi), (xd, yd) in zip(road_wps_inf, road_wps_hd):
+                self.assertLess(abs(xi - xd), 1e-6)
+                self.assertLess(abs(yi - yd), 1e-6)
+
+            cipo_hd = RL.select_cipo(remapped["autospeed"]["detections"], K_disp, T_bc, geometry=remapped["geometry"])
+            self.assertTrue(cipo_hd["cut_in"])
+            self.assertAlmostEqual(cipo_hd["best_l1"]["distance_m"], 26.0, places=4)
+            self.assertAlmostEqual(cipo_hd["best_l2"]["distance_m"], math.hypot(14.0, 1.6), places=4)
+            self.assertLess(abs(cipo_hd["best_l1"]["distance_m"] - cipo_inf["best_l1"]["distance_m"]), 1e-6)
+            self.assertLess(abs(cipo_hd["best_l2"]["distance_m"] - cipo_inf["best_l2"]["distance_m"]), 1e-6)
+            # Box coordinates mapped exactly to HD 1024x512 display space!
+            b_l1 = cipo_hd["best_l1"]["box_xyxy_input"]
+            self.assertLess(abs(0.5 * (b_l1[0] + b_l1[2]) - uv_l1_d[0][0]), 1e-6)
+            self.assertLess(abs(b_l1[3] - uv_l1_d[0][1]), 1e-6)
+
+        # Also test non-2:1 cropped 16:9 case (1920x1080 display <- 640x360 infer)
+        resp_169 = {
+            "geometry": {"input_hw": [360, 640], "crop_top": 40.0, "scale_x": 0.625, "scale_y": 0.625},
+            "autospeed": {"detections": [{"class_id": 1, "score": 0.9, "box_xyxy": [400, 200, 500, 300],
+                                          "box_xyxy_input": [250.0, 165.0, 312.5, 227.5]}]},
+        }
+        rem_169 = RL.remap_visionpilot_response_to_display(resp_169, (1920, 1080))
+        self.assertAlmostEqual(rem_169["geometry"]["crop_top"], 120.0, places=6)
+        self.assertAlmostEqual(rem_169["geometry"]["scale_x"], 1.875, places=6)
+        self.assertAlmostEqual(rem_169["geometry"]["scale_y"], 1.875, places=6)
+        self.assertAlmostEqual(rem_169["autospeed"]["detections"][0]["box_xyxy_input"][0], 750.0, places=6)
+        self.assertAlmostEqual(rem_169["autospeed"]["detections"][0]["box_xyxy_input"][1], 495.0, places=6)
+
+        # Optional OpenCV end-to-end JPEG encode/downscale + HD HUD render verification
+        if np is not None:
+            try:
+                import cv2  # noqa: PLC0415
+            except ImportError:
+                cv2 = None
+            if cv2 is not None:
+                rng = np.random.default_rng(123)
+                vp_hd_bgr = rng.integers(30, 220, size=(512, 1024, 3), dtype=np.uint8)
+                vp_disp_jpg, vp_inf_jpg = CLP._encode_bgr_hd_and_infer(
+                    vp_hd_bgr, disp_quality=92, infer_wh=(640, 320), infer_quality=85,
+                )
+                self.assertIsNotNone(vp_inf_jpg)
+                self.assertLess(len(vp_inf_jpg), len(vp_disp_jpg))
+                dec_hd = cv2.imdecode(np.frombuffer(vp_disp_jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                dec_inf = cv2.imdecode(np.frombuffer(vp_inf_jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                self.assertEqual(dec_hd.shape[:2], (512, 1024))
+                self.assertEqual(dec_inf.shape[:2], (320, 640))
+
+                # Standalone downscale_jpeg_bytes fallback
+                ds_jpg, o_wh, i_wh = RN.downscale_jpeg_bytes(vp_disp_jpg, 640, quality=85)
+                self.assertEqual(o_wh, (1024, 512))
+                self.assertEqual(i_wh, (640, 320))
+                self.assertLess(len(ds_jpg), len(vp_disp_jpg))
+
+                # Render full HD VisionPilot (1270x624), AutoE2E (1272x1170), and Comparison (2544x132) HUDs
+                rem = RL.remap_visionpilot_response_to_display(parsed, (1024, 512))
+                iwps, rwps = RL.autosteer_waypoints_to_road(
+                    rem["autosteer"]["xp"], rem["autosteer"]["h_vector"], K_disp, T_bc, geometry=rem["geometry"],
+                )
+                pfit = RL.fit_ransac_quadratic(rwps)
+                cipo = RL.select_cipo(rem["autospeed"]["detections"], K_disp, T_bc, geometry=rem["geometry"])
+                fused = RL.VisionPilotSmoother().update(pfit, cipo, rem["autodrive"])
+                vp_panel = RL.render_vp_hf_panel(
+                    dec_hd, K_disp, T_bc, rem, pfit, cipo, fused, iwps,
+                    out_wh=(1270, 624), closed_loop=True,
+                )
+                self.assertEqual(vp_panel.shape, (624, 1270, 3))
+
+                ae_hd_bgr = rng.integers(30, 220, size=(544, 1024, 3), dtype=np.uint8)
+                ae_disp_jpg, ae_inf_jpg = CLP._encode_bgr_hd_and_infer(
+                    ae_hd_bgr, disp_quality=92, infer_wh=(512, 272), infer_quality=85,
+                )
+                self.assertIsNotNone(ae_inf_jpg)
+                self.assertLess(len(ae_inf_jpg), len(ae_disp_jpg))
+                dec_ae_hd = cv2.imdecode(np.frombuffer(ae_disp_jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                dec_ae_inf = cv2.imdecode(np.frombuffer(ae_inf_jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                self.assertEqual(dec_ae_hd.shape[:2], (544, 1024))
+                self.assertEqual(dec_ae_inf.shape[:2], (272, 512))
+                _, ae_rig = CLP.camera_specs_for_preset("full")
+                K_ae_disp = XODR.carla_pinhole_intrinsics(1024, 544, float(ae_rig["front"]["fov_deg"]))
+                T_ae_bc = XODR.carla_cam_extrinsics_to_ref(0.42, 0.0, 1.67, 0.0, 0.0, 0.0, ref_height_m=0.0)
+                ae_resp = {
+                    "trajectory": [[1.2 * k, 0.002 * (1.2 * k) ** 2, 0.0, 12.0, 0.0, 0.004] for k in range(1, 65)],
+                    "timing_ms": {"device": 465.0},
+                    "meta": {"map_valid": True, "route_valid": True, "history_steps": 7},
+                }
+                ae_panel = RL.render_ae_hf_panel(
+                    dec_ae_hd, K_ae_disp, T_ae_bc, {"front": dec_ae_hd}, None, None, ae_resp,
+                    logged_xy=[(1.2 * k, 0.0) for k in range(1, 51)],
+                    out_wh=(1272, 1170), closed_loop=True,
+                )
+                self.assertEqual(ae_panel.shape, (1170, 1272, 3))
+                cmp_panel = RL.render_comparison_banner({}, {}, {})
+                self.assertEqual(cmp_panel.shape, (132, 2544, 3))
+
+
 class TestPhase2ScriptsAndDryRun(unittest.TestCase):
     def test_bash_syntax_phase2(self) -> None:
         sh = SCRIPTS_DIR / "run_ces_phase2.sh"
@@ -693,6 +956,24 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
         self.assertIn("unload_foliage=1", r2.stdout)
         self.assertIn("quality=Medium", r2.stdout)
 
+        r_def = subprocess.run(
+            ["bash", sh, "--booth", "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r_def.returncode, 0, r_def.stderr)
+        for token in (
+            "dual_carla=1",
+            "cam_preset=full",
+            "unload_foliage=0",
+            "unload_clutter=0",
+            "shadows=1",
+            "postprocess=1",
+            "vp_infer_w=640",
+            "ae_infer_w=512",
+            "quality=Custom",
+        ):
+            self.assertIn(token, r_def.stdout, f"missing default full-graphics token {token!r} in dry-run")
+
         r3 = subprocess.run(
             ["bash", sh, "--booth", "--driver", "dual-ego", "--cam-preset", "crisp", "--dry-run"],
             capture_output=True, text=True, check=False,
@@ -733,11 +1014,79 @@ class TestPhase2ScriptsAndDryRun(unittest.TestCase):
         self.assertEqual(info["driver"], "visionpilot")
         self.assertEqual(info["map"], "Town04_Opt")
         self.assertEqual(info["ae_stride"], 5)
+        self.assertEqual(info["cam_preset"], "full")
+        self.assertEqual((info["vp_camera"]["width"], info["vp_camera"]["height"]), (1024, 512))
+        self.assertEqual((info["vp_infer_camera"]["width"], info["vp_infer_camera"]["height"]), (640, 320))
+        self.assertTrue(info["vp_infer_camera"]["downscaled"])
+        self.assertEqual((info["ae_front_camera"]["width"], info["ae_front_camera"]["height"]), (1024, 544))
+        self.assertEqual((info["ae_infer_cameras"]["front"]["width"], info["ae_infer_cameras"]["front"]["height"]), (512, 272))
+        self.assertTrue(info["ae_infer_cameras"]["front"]["downscaled"])
+        self.assertEqual((info["ae_infer_cameras"]["front_left"]["width"], info["ae_infer_cameras"]["front_left"]["height"]), (512, 332))
         self.assertEqual(len(info["ae_cameras"]), 6)
         if TOWN04_XODR.is_file() and np is not None:
             self.assertEqual(info["xodr"]["roads"], 276)
             self.assertEqual(info["xodr"]["map_context_shape"], [14, 450, 300])
             self.assertEqual(info["xodr"]["route_mask_shape"], [2, 450, 300])
+
+    def test_full_graphics_engine_ini_and_game_user_settings(self) -> None:
+        """Verify write_carla_engine_ini() generates full photorealistic CVars & ScalabilityGroups (no nerfed LOD/AA/Detail)."""
+        sh_txt = (SCRIPTS_DIR / "run_ces_phase2.sh").read_text(encoding="utf-8")
+        start = sh_txt.index("write_carla_engine_ini() {")
+        end = sh_txt.index("\nwait_carla_port() {", start)
+        fn_src = sh_txt[start:end]
+
+        for photoreal_val in ("0", "1"):
+            with tempfile.TemporaryDirectory() as td:
+                cmd = f"SHADOWS=1; PHOTOREAL={photoreal_val}\n{fn_src}\nwrite_carla_engine_ini {td!r}\n"
+                r = subprocess.run(["bash", "-euo", "pipefail", "-c", cmd], capture_output=True, text=True, check=False)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                ini_dir = Path(td) / ".config/Epic/CarlaUnreal/Saved/Config/Linux"
+                eng = (ini_dir / "Engine.ini").read_text(encoding="utf-8")
+                gus = (ini_dir / "GameUserSettings.ini").read_text(encoding="utf-8")
+
+                # Must NEVER strip graphics with ForceLOD or ultra-low LOD/ViewDistance/AA/Detail!
+                self.assertNotIn("r.ForceLOD", eng)
+                self.assertNotIn("r.DetailMode=0", eng)
+                self.assertNotIn("r.AntiAliasingMethod=0", eng)
+                self.assertNotIn("r.StaticMeshLODDistanceScale=3.5", eng)
+                self.assertNotIn("r.ViewDistanceScale=0.45", eng)
+
+                for required_cvar in (
+                    "r.DisableMainViewportRendering=1",
+                    "r.StaticMeshLODDistanceScale=1.0",
+                    "r.SkeletalMeshLODBias=0",
+                    "r.ViewDistanceScale=1.0",
+                    "r.DetailMode=1",
+                    "r.MaterialQualityLevel=1",
+                    "r.MaxAnisotropy=4",
+                    "r.ShadowQuality=2",
+                    "r.Shadow.CSM.MaxCascades=1",
+                    "r.Shadow.MaxResolution=512",
+                    "r.Shadow.MaxCSMResolution=512",
+                    "r.Shadow.DistanceScale=0.50",
+                    "r.Shadow.RadiusThreshold=0.04",
+                    "r.AntiAliasingMethod=1",
+                    "r.FXAA.Quality=2",
+                    "r.Tonemapper.Quality=2",
+                    "r.SkyLight.RealTimeReflectionCapture=0",
+                    "r.EyeAdaptationQuality=0",
+                ):
+                    self.assertIn(required_cvar, eng, f"PHOTOREAL={photoreal_val} missing {required_cvar}")
+                if photoreal_val == "0":
+                    self.assertIn("r.EarlyZPass=0", eng)
+                    self.assertIn("r.SkylightIntensityMultiplier=1.0", eng)
+
+                for required_sg in (
+                    "sg.ViewDistanceQuality=2",
+                    "sg.AntiAliasingQuality=2",
+                    "sg.ShadowQuality=2",
+                    "sg.PostProcessQuality=1",
+                    "sg.TextureQuality=2",
+                    "sg.EffectsQuality=1",
+                    "sg.FoliageQuality=3",
+                    "sg.ShadingQuality=2",
+                ):
+                    self.assertIn(required_sg, gus, f"PHOTOREAL={photoreal_val} missing {required_sg}")
 
     def test_photoreal_skylight_panorama_and_apply(self) -> None:
         w, h = 64, 32

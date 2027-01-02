@@ -171,6 +171,40 @@ def transform_point(T: Sequence[Sequence[float]], pt: Sequence[float]) -> Tuple[
     )
 
 
+def scale_intrinsics(
+    K: Sequence[Sequence[float]],
+    sx: float,
+    sy: Optional[float] = None,
+) -> List[List[float]]:
+    """Scale a 3x3 pinhole intrinsics matrix K when an image is resized by `(sx, sy)` (`new_w/orig_w, new_h/orig_h`).
+
+    Guarantees exact projection invariance: `project(K_scaled, p) == (sx * u, sy * v)` and
+    `pixel_to_ground(sx * u, sy * v, K_scaled, T) == pixel_to_ground(u, v, K, T)` to machine precision.
+    """
+    fx_s = float(sx)
+    fy_s = fx_s if sy is None else float(sy)
+    if fx_s <= 0.0 or fy_s <= 0.0:
+        raise ValueError(f"intrinsics scale factors must be positive, got sx={fx_s}, sy={fy_s}")
+    return [
+        [float(K[0][0]) * fx_s, float(K[0][1]) * fx_s, float(K[0][2]) * fx_s],
+        [float(K[1][0]) * fy_s, float(K[1][1]) * fy_s, float(K[1][2]) * fy_s],
+        [float(K[2][0]),        float(K[2][1]),        float(K[2][2])],
+    ]
+
+
+def compute_downscaled_wh(width: int, height: int, max_width: int) -> Tuple[int, int]:
+    """Compute aspect-ratio-preserving even `(infer_w, infer_h)` capped at `max_width` (no upscaling; <=0 disables)."""
+    w, h = int(width), int(height)
+    if w <= 0 or h <= 0:
+        raise ValueError(f"invalid image size: {w}x{h}")
+    mw = int(max_width)
+    if mw <= 0 or w <= mw:
+        return (w, h)
+    iw = max(2, mw & ~1)
+    ih = max(2, int(round(h * (iw / float(w)) / 2.0)) * 2)
+    return (iw, ih)
+
+
 def project_points_pinhole(
     K: Sequence[Sequence[float]],
     T_base_from_cam: Sequence[Sequence[float]],
@@ -513,6 +547,83 @@ def _net_px_to_input_px(u_net: float, v_net: float, geometry: Optional[Mapping[s
     sy = float(geometry.get("scale_y", 1.0))
     crop_top = float(geometry.get("crop_top", 0.0))
     return u_net * sx, v_net * sy + crop_top
+
+
+def remap_visionpilot_response_to_display(
+    resp: Mapping[str, Any],
+    disp_wh: Tuple[int, int],
+    *,
+    infer_wh: Optional[Tuple[int, int]] = None,
+) -> Dict[str, Any]:
+    """Map a parsed VisionPilot response inferred on a downscaled `(infer_w, infer_h)` copy
+    back onto the full-resolution `(disp_w, disp_h)` HD display image coordinate frame.
+
+    Scales `geometry` (`input_hw`, `scale_x`, `scale_y`, `crop_top`) and every AutoSpeed detection's
+    `box_xyxy_input` by exact `(disp_w / infer_w, disp_h / infer_h)` without mutating `resp`, so
+    `autosteer_waypoints_to_road`, `select_cipo`, and `render_vp_hf_panel` align to the exact pixel
+    on the HD display image while yielding identical 3D road projections via `K_disp`.
+    """
+    disp_w, disp_h = int(disp_wh[0]), int(disp_wh[1])
+    if disp_w <= 0 or disp_h <= 0:
+        return dict(resp)
+    geom = dict(resp.get("geometry") or {})
+    if infer_wh is not None:
+        inf_w, inf_h = int(infer_wh[0]), int(infer_wh[1])
+    elif isinstance(geom.get("input_hw"), (list, tuple)) and len(geom["input_hw"]) >= 2:
+        inf_h, inf_w = int(geom["input_hw"][0]), int(geom["input_hw"][1])
+    else:
+        return dict(resp)
+    if inf_w <= 0 or inf_h <= 0 or (inf_w == disp_w and inf_h == disp_h):
+        return dict(resp)
+
+    ux = disp_w / float(inf_w)
+    uy = disp_h / float(inf_h)
+    has_geom = bool(geom)
+    if has_geom:
+        new_geom = dict(geom)
+        new_geom["input_hw"] = [disp_h, disp_w]
+        new_geom["scale_x"] = float(geom.get("scale_x", 1.0)) * ux
+        new_geom["scale_y"] = float(geom.get("scale_y", 1.0)) * uy
+        new_geom["crop_top"] = float(geom.get("crop_top", 0.0)) * uy
+    else:
+        new_geom = {
+            "input_hw": [disp_h, disp_w],
+            "scale_x": disp_w / float(VP_NET_W),
+            "scale_y": disp_h / float(VP_NET_H),
+            "crop_top": 0.0,
+        }
+
+    speed = resp.get("autospeed") or {}
+    new_dets: List[Dict[str, Any]] = []
+    for d in speed.get("detections") or []:
+        nd = dict(d)
+        box_in = d.get("box_xyxy_input")
+        if box_in is not None and len(box_in) >= 4:
+            if has_geom or box_in != d.get("box_xyxy"):
+                bx_sx, bx_sy = ux, uy
+            else:
+                bx_sx, bx_sy = disp_w / float(VP_NET_W), disp_h / float(VP_NET_H)
+            nd["box_xyxy_input"] = [
+                float(box_in[0]) * bx_sx,
+                float(box_in[1]) * bx_sy,
+                float(box_in[2]) * bx_sx,
+                float(box_in[3]) * bx_sy,
+            ]
+        new_dets.append(nd)
+
+    out = dict(resp)
+    out["geometry"] = new_geom
+    out["autospeed"] = {
+        **speed,
+        "detections": new_dets,
+    }
+    meta = dict(resp.get("meta") or {})
+    if meta:
+        meta["geometry"] = dict(new_geom)
+        meta["infer_wh"] = [inf_w, inf_h]
+        meta["disp_wh"] = [disp_w, disp_h]
+        out["meta"] = meta
+    return out
 
 
 def autosteer_waypoints_to_road(
@@ -1839,12 +1950,8 @@ def annotate_vp_front(
     h0, w0 = img_bgr.shape[:2]
     out_w, out_h = out_wh
     sx, sy = out_w / float(w0), out_h / float(h0)
-    out = cv2.resize(img_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA if w0 > out_w else cv2.INTER_LINEAR)
-    K_s = [
-        [float(K[0][0]) * sx, float(K[0][1]) * sx, float(K[0][2]) * sx],
-        [float(K[1][0]) * sy, float(K[1][1]) * sy, float(K[1][2]) * sy],
-        [0.0, 0.0, 1.0],
-    ]
+    out = cv2.resize(img_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA if w0 > out_w else cv2.INTER_CUBIC)
+    K_s = scale_intrinsics(K, sx, sy)
 
     # 1) 2 m green RANSAC path corridor on road
     if path_fit.get("valid") and len(path_fit.get("centerline_xy") or []) >= 2:
@@ -1942,12 +2049,8 @@ def annotate_ae_front(
     h0, w0 = img_bgr.shape[:2]
     out_w, out_h = out_wh
     sx, sy = out_w / float(w0), out_h / float(h0)
-    out = cv2.resize(img_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA if w0 > out_w else cv2.INTER_LINEAR)
-    K_s = [
-        [float(K[0][0]) * sx, float(K[0][1]) * sx, float(K[0][2]) * sx],
-        [float(K[1][0]) * sy, float(K[1][1]) * sy, float(K[1][2]) * sy],
-        [0.0, 0.0, 1.0],
-    ]
+    out = cv2.resize(img_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA if w0 > out_w else cv2.INTER_CUBIC)
+    K_s = scale_intrinsics(K, sx, sy)
     solid_xy, faint_xy = split_autoe2e_trajectory(resp["trajectory"])
     cam_x = float(T_base_from_cam[0][3])
 
@@ -2130,12 +2233,8 @@ def render_vp_hf_panel(
     h0, w0 = img_bgr.shape[:2]
     out_w, out_h = out_wh
     sx, sy = out_w / float(w0), out_h / float(h0)
-    out = cv2.resize(img_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA if w0 > out_w else cv2.INTER_LINEAR)
-    K_s = [
-        [float(K[0][0]) * sx, float(K[0][1]) * sx, float(K[0][2]) * sx],
-        [float(K[1][0]) * sy, float(K[1][1]) * sy, float(K[1][2]) * sy],
-        [0.0, 0.0, 1.0],
-    ]
+    out = cv2.resize(img_bgr, (out_w, out_h), interpolation=cv2.INTER_AREA if w0 > out_w else cv2.INTER_CUBIC)
+    K_s = scale_intrinsics(K, sx, sy)
     cam_x = float(T_base_from_cam[0][3])
 
     # 1) Vibrant translucent green 2m RANSAC corridor + raw AutoSteer dots
@@ -2373,13 +2472,9 @@ def render_ae_hf_panel(
     fh = int(round(fw * 9.0 / 16.0))  # ~455 px (exact 16:9)
     if front_bgr is not None:
         h0, w0 = front_bgr.shape[:2]
-        fimg = cv2.resize(front_bgr, (fw, fh), interpolation=cv2.INTER_AREA if w0 > fw else cv2.INTER_LINEAR)
+        fimg = cv2.resize(front_bgr, (fw, fh), interpolation=cv2.INTER_AREA if w0 > fw else cv2.INTER_CUBIC)
         sx, sy = fw / float(w0), fh / float(h0)
-        K_s = [
-            [float(K_front[0][0]) * sx, float(K_front[0][1]) * sx, float(K_front[0][2]) * sx],
-            [float(K_front[1][0]) * sy, float(K_front[1][1]) * sy, float(K_front[1][2]) * sy],
-            [0.0, 0.0, 1.0],
-        ]
+        K_s = scale_intrinsics(K_front, sx, sy)
         cam_x = float(T_base_from_cam[0][3])
         if resp and resp.get("trajectory"):
             solid_xy, faint_xy = split_autoe2e_trajectory(resp["trajectory"])
@@ -2457,7 +2552,10 @@ def render_ae_hf_panel(
             ty = grid_y0 + pad + r_i * (th + pad)
             im_c = surround_bgr.get(ckey)
             if im_c is not None and tw > 10 and th > 10:
-                tile = cv2.resize(im_c, (tw, th), interpolation=cv2.INTER_AREA)
+                tile = cv2.resize(
+                    im_c, (tw, th),
+                    interpolation=cv2.INTER_AREA if im_c.shape[1] > tw else cv2.INTER_CUBIC,
+                )
                 canvas[ty:ty + th, tx:tx + tw] = tile
             else:
                 cv2.rectangle(canvas, (tx, ty), (tx + tw, ty + th), (28, 34, 44), -1)
@@ -2702,7 +2800,7 @@ def render_comparison_banner(
     ae: Optional[Mapping[str, Any]],
     comp: Mapping[str, Any],
     *,
-    out_wh: Tuple[int, int] = (2540, 132),
+    out_wh: Tuple[int, int] = (2544, 132),
     closed_loop: Optional[bool] = None,
 ) -> Any:
     """Render full-width dark CES comparison scorecard comparing VisionPilot (Chip 0) vs AutoE2E (Chip 1)."""

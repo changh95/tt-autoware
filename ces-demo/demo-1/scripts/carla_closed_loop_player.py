@@ -75,9 +75,14 @@ VP_FRONT_CAM_SPEC_FAST: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 384, "he
 # sharp 512px front displays + fast 192x124 surround thumbnails cutting surround pixels by 45% on Chip 3!).
 VP_FRONT_CAM_SPEC_CRISP: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 512, "height": 256}
 
-# Sharp Blackhole-offloaded preset (640x320 VP + 640x340 AE front + 5x 320x208 AE surround = 2.8x pixels
-# for only +5.9 ms on Blackhole Chip 2 & 3 -> ~20 FPS live in Dual-CARLA mode!).
-VP_FRONT_CAM_SPEC_SHARP: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 640, "height": 320}
+# Sharp HD-mid Blackhole preset (768x384 VP + 800x424 AE front + 5x 320x208 AE surround:
+# near-1:1 804x452 AutoE2E display + crisp 768px VisionPilot display with downscaled network inputs!).
+VP_FRONT_CAM_SPEC_SHARP: Dict[str, Any] = {**VP_FRONT_CAM_SPEC, "width": 768, "height": 384}
+
+# Default decoupled network inference widths (HD original goes to RViz2 & Tailscale /live;
+# cleanly downscaled INTER_AREA copy with exact scaled K_infer goes over HTTP to Chip 0 / Chip 1).
+VP_INFER_DEFAULT_MAX_W: int = 640   # 1024x512 HD display -> 640x320 Chip 0 inference (2.56x fewer px)
+AE_INFER_DEFAULT_MAX_W: int = 512   # 1024x544 HD display -> 512x272 Chip 1 front inference (4.0x fewer px)
 
 # Physical roof sensor-rig yaw offset of the KITScenes training vehicle (`T_world_ego` X-axis is
 # yawed slightly CW relative to straight-ahead vehicle motion in ba826f49 & d96782f8). Calibrated
@@ -107,7 +112,7 @@ AE_SURROUND_RIG_CRISP: Dict[str, Dict[str, Any]] = {
 }
 
 AE_SURROUND_RIG_SHARP: Dict[str, Dict[str, Any]] = {
-    k: ({**v, "width": 640, "height": 340} if k == "front" else {**v, "width": 320, "height": 208})
+    k: ({**v, "width": 800, "height": 424} if k == "front" else {**v, "width": 320, "height": 208})
     for k, v in AE_SURROUND_RIG.items()
 }
 
@@ -143,8 +148,8 @@ VIVID_NPC_COLORS: Tuple[str, ...] = (
 )
 
 
-def camera_specs_for_preset(preset: str = "fast") -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
-    """Return `(vp_spec, ae_rig)` for `'fast'` (384px), `'crisp'` (512px 25+ FPS), `'sharp'` (640px), or `'full'` (1024px)."""
+def camera_specs_for_preset(preset: str = "full") -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    """Return `(vp_spec, ae_rig)` for `'full'` (1024px HD), `'sharp'` (768/800px), `'crisp'` (512px), or `'fast'` (384px)."""
     if preset == "full":
         return dict(VP_FRONT_CAM_SPEC), {k: dict(v) for k, v in AE_SURROUND_RIG.items()}
     if preset == "sharp":
@@ -168,6 +173,28 @@ def build_vp_camera_calibration(spec: Mapping[str, Any] = VP_FRONT_CAM_SPEC) -> 
         "hfov_deg": float(spec["fov_deg"]),
         "K": K,
         "T_base_cam": T_bc,
+    }
+
+
+def build_vp_infer_calibration(
+    vp_calib: Mapping[str, Any],
+    max_width: int = VP_INFER_DEFAULT_MAX_W,
+) -> Dict[str, Any]:
+    """Compute exact downscaled VisionPilot inference dimensions & scaled intrinsics `K_infer`."""
+    orig_w, orig_h = int(vp_calib["width"]), int(vp_calib["height"])
+    inf_w, inf_h = RL.compute_downscaled_wh(orig_w, orig_h, max_width)
+    sx, sy = inf_w / float(orig_w), inf_h / float(orig_h)
+    return {
+        "width": inf_w,
+        "height": inf_h,
+        "orig_width": orig_w,
+        "orig_height": orig_h,
+        "hfov_deg": float(vp_calib["hfov_deg"]),
+        "K": RL.scale_intrinsics(vp_calib["K"], sx, sy),
+        "T_base_cam": vp_calib["T_base_cam"],
+        "scale_x": sx,
+        "scale_y": sy,
+        "downscaled": (inf_w != orig_w or inf_h != orig_h),
     }
 
 
@@ -206,6 +233,46 @@ def build_carla_autoe2e_calibration(
             "T_ref_from_camera": T_rc,
         }
     return {"cameras": cams}
+
+
+def build_autoe2e_infer_calibration(
+    rig: Mapping[str, Mapping[str, Any]] = AE_SURROUND_RIG,
+    *,
+    max_width: int = AE_INFER_DEFAULT_MAX_W,
+    ref_height_m: float = RL.AE_EGO_HEIGHT_M,
+    rig_yaw_offset_rad: float = 0.0,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """Build downscaled AutoE2E 6-camera inference specs & exact scaled `K_infer` calibration.
+
+    Cameras wider than `max_width` (e.g. `1024x544` HD front -> `512x272`) get exact scaled intrinsics
+    `K_infer = scale_intrinsics(K_orig, infer_w/orig_w, infer_h/orig_h)` while keeping `T_ref_from_camera`
+    identical, preserving pixel-exact 3D BEV projection invariance with 4x smaller HTTP payloads.
+    """
+    disp_calib = build_carla_autoe2e_calibration(
+        rig, ref_height_m=ref_height_m, rig_yaw_offset_rad=rig_yaw_offset_rad,
+    )
+    infer_rig: Dict[str, Dict[str, Any]] = {}
+    infer_cams: Dict[str, Any] = {}
+    for cname in RL.AE_CAMERAS:
+        sp = rig[cname]
+        orig_w, orig_h = int(sp["width"]), int(sp["height"])
+        inf_w, inf_h = RL.compute_downscaled_wh(orig_w, orig_h, max_width)
+        sx, sy = inf_w / float(orig_w), inf_h / float(orig_h)
+        infer_rig[cname] = {
+            **sp,
+            "width": inf_w,
+            "height": inf_h,
+            "orig_width": orig_w,
+            "orig_height": orig_h,
+            "scale_x": sx,
+            "scale_y": sy,
+            "downscaled": (inf_w != orig_w or inf_h != orig_h),
+        }
+        infer_cams[cname] = {
+            "intrinsics": RL.scale_intrinsics(disp_calib["cameras"][cname]["intrinsics"], sx, sy),
+            "T_ref_from_camera": disp_calib["cameras"][cname]["T_ref_from_camera"],
+        }
+    return infer_rig, {"cameras": infer_cams}
 
 
 # --------------------------------------------------------------------------- History & Geometry Helpers (pure Python)
@@ -1576,42 +1643,75 @@ class _SkyDomeCompositor:
         return out
 
 
+def _carla_bgra_to_bgr(
+    image: Any,
+    *,
+    sky_comp: Optional[_SkyDomeCompositor] = None,
+    cam_name: str = "",
+    ego_yaw_flu: float = 0.0,
+) -> Any:
+    """Convert raw CARLA BGRA `carla.Image` buffer -> BGR ndarray (with optional 360-deg sky dome)."""
+    arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
+    bgr = arr[:, :, :3]
+    if sky_comp is not None and cam_name:
+        bgr = sky_comp.composite_bgr(cam_name, bgr, ego_yaw_flu)
+    return bgr
+
+
+def _encode_bgr_hd_and_infer(
+    bgr: Any,
+    *,
+    disp_quality: int = 92,
+    infer_wh: Optional[Tuple[int, int]] = None,
+    infer_quality: int = 85,
+) -> Tuple[bytes, Optional[bytes]]:
+    """Encode full-resolution HD display JPEG and (when `infer_wh` is smaller) a downscaled `INTER_AREA`
+    network-inference JPEG from one in-memory BGR buffer (zero redundant decode/sky-compositing)."""
+    import cv2  # noqa: PLC0415
+
+    ok, enc_disp = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(disp_quality)])
+    if not ok:
+        raise RuntimeError("cv2.imencode(.jpg) failed on HD display image")
+    disp_bytes = enc_disp.tobytes()
+
+    if infer_wh is None:
+        return disp_bytes, None
+    inf_w, inf_h = int(infer_wh[0]), int(infer_wh[1])
+    h0, w0 = int(bgr.shape[0]), int(bgr.shape[1])
+    if inf_w <= 0 or inf_h <= 0 or (inf_w == w0 and inf_h == h0):
+        return disp_bytes, None
+    interp = cv2.INTER_AREA if (inf_w < w0 or inf_h < h0) else cv2.INTER_CUBIC
+    small = cv2.resize(bgr, (inf_w, inf_h), interpolation=interp)
+    ok_i, enc_inf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, int(infer_quality)])
+    if not ok_i:
+        raise RuntimeError("cv2.imencode(.jpg) failed on downscaled inference image")
+    return disp_bytes, enc_inf.tobytes()
+
+
 def _carla_bgra_to_jpeg(
     image: Any,
-    quality: int = 88,
+    quality: int = 92,
     *,
     sky_comp: Optional[_SkyDomeCompositor] = None,
     cam_name: str = "",
     ego_yaw_flu: float = 0.0,
 ) -> bytes:
     """Encode CARLA raw BGRA `carla.Image` buffer -> JPEG bytes via OpenCV (with optional 360-deg sky dome)."""
-    import cv2  # noqa: PLC0415
-
-    arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
-    bgr = arr[:, :, :3]
-    if sky_comp is not None and cam_name:
-        bgr = sky_comp.composite_bgr(cam_name, bgr, ego_yaw_flu)
-    ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
-    if not ok:
-        raise RuntimeError("cv2.imencode(.jpg) failed on CARLA image")
-    return enc.tobytes()
+    bgr = _carla_bgra_to_bgr(image, sky_comp=sky_comp, cam_name=cam_name, ego_yaw_flu=ego_yaw_flu)
+    disp_bytes, _ = _encode_bgr_hd_and_infer(bgr, disp_quality=quality)
+    return disp_bytes
 
 
 def _carla_bgra_center_crop_2to1_jpeg(
     image: Any,
-    quality: int = 88,
+    quality: int = 92,
     *,
     sky_comp: Optional[_SkyDomeCompositor] = None,
     cam_name: str = "",
     ego_yaw_flu: float = 0.0,
 ) -> bytes:
     """Center-crop a square CARLA image to undistorted 2:1 JPEG for HUD display (no-op if already widescreen >= 1.75:1)."""
-    import cv2  # noqa: PLC0415
-
-    arr = np.frombuffer(image.raw_data, dtype=np.uint8).reshape((image.height, image.width, 4))
-    bgr_full = arr[:, :, :3]
-    if sky_comp is not None and cam_name:
-        bgr_full = sky_comp.composite_bgr(cam_name, bgr_full, ego_yaw_flu)
+    bgr_full = _carla_bgra_to_bgr(image, sky_comp=sky_comp, cam_name=cam_name, ego_yaw_flu=ego_yaw_flu)
     h, w = image.height, image.width
     if w >= int(round(1.75 * h)):
         bgr = bgr_full
@@ -1619,10 +1719,8 @@ def _carla_bgra_center_crop_2to1_jpeg(
         crop_h = max(2, min(h, w // 2))
         y0 = (h - crop_h) // 2
         bgr = bgr_full[y0 : y0 + crop_h, :, :]
-    ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
-    if not ok:
-        raise RuntimeError("cv2.imencode(.jpg) failed on cropped CARLA image")
-    return enc.tobytes()
+    disp_bytes, _ = _encode_bgr_hd_and_infer(bgr, disp_quality=quality)
+    return disp_bytes
 
 
 def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires CARLA 1.0 + ROS 2 Humble
@@ -1814,12 +1912,28 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
     ram_dir.mkdir(parents=True, exist_ok=True)
     log_f = open(Path(args.log_dir) / "carla_closed_loop.jsonl", "a", buffering=1) if args.log_dir else None
 
-    vp_spec, ae_rig = camera_specs_for_preset(getattr(args, "cam_preset", "fast"))
+    vp_spec, ae_rig = camera_specs_for_preset(getattr(args, "cam_preset", "full"))
     vp_calib = build_vp_camera_calibration(vp_spec)
-    # Apply physical KITScenes roof sensor-rig yaw offset (-1.30 deg) so AutoE2E's trained straight-ahead
+    vp_infer_calib = build_vp_infer_calibration(
+        vp_calib, max_width=int(getattr(args, "vp_infer_width", VP_INFER_DEFAULT_MAX_W)),
+    )
+    # Apply physical KITScenes roof sensor-rig yaw offset (-0.85 deg) so AutoE2E's trained straight-ahead
     # frame aligns to 0.00 deg in CARLA world/base_link (eliminates constant leftward drift!)
     ae_rig_yaw_off = KITSCENES_RIG_YAW_OFFSET_RAD
-    ae_calib = build_carla_autoe2e_calibration(ae_rig, rig_yaw_offset_rad=ae_rig_yaw_off)
+    ae_calib_disp = build_carla_autoe2e_calibration(ae_rig, rig_yaw_offset_rad=ae_rig_yaw_off)
+    ae_infer_rig, ae_calib_infer = build_autoe2e_infer_calibration(
+        ae_rig,
+        max_width=int(getattr(args, "ae_infer_width", AE_INFER_DEFAULT_MAX_W)),
+        rig_yaw_offset_rad=ae_rig_yaw_off,
+    )
+    node.get_logger().info(
+        f"Decoupled HD Viz / Scaled Net pipeline (preset={getattr(args, 'cam_preset', 'full')}): "
+        f"VP disp={vp_calib['width']}x{vp_calib['height']} -> infer={vp_infer_calib['width']}x{vp_infer_calib['height']}; "
+        f"AE front disp={ae_rig['front']['width']}x{ae_rig['front']['height']} -> "
+        f"infer={ae_infer_rig['front']['width']}x{ae_infer_rig['front']['height']}, "
+        f"AE surround disp={ae_rig['front_left']['width']}x{ae_rig['front_left']['height']} -> "
+        f"infer={ae_infer_rig['front_left']['width']}x{ae_infer_rig['front_left']['height']}"
+    )
     node.publish_static(vp_calib["T_base_cam"])
     node.publish_ego_mesh()
 
@@ -2636,6 +2750,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                 ae_hist_ring.append((ae_init_roll_mps, 0.0, 0.0, 0.0))
 
         latest_surround_paths: Dict[str, str] = {}
+        latest_ae_infer_paths: Dict[str, str] = {}
         lane_tracker_vp = _AssignedLaneTracker(carla_map)
         lane_tracker_vp.reset(hw_spawns[spawn_cursor].location)
         lane_tracker_ae = _AssignedLaneTracker(carla_map_ae)
@@ -3083,41 +3198,74 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     p_ax, p_ay, p_az, p_ayaw, p_arigyaw, p_aspd, p_acurv, p_ahist, p_apast, p_alog, p_aroute, p_azprof,
                     p_lbl, p_albl, p_sid, p_asid,
                 ) = pa
-                vp_jpg = _carla_bgra_to_jpeg(p_vp_img, quality=88, sky_comp=sky_comp, cam_name="vp_front", ego_yaw_flu=p_yaw)
+                vp_bgr = _carla_bgra_to_bgr(
+                    p_vp_img, sky_comp=sky_comp, cam_name="vp_front", ego_yaw_flu=p_yaw,
+                )
+                vp_inf_wh = (vp_infer_calib["width"], vp_infer_calib["height"]) if vp_infer_calib["downscaled"] else None
+                vp_jpg, vp_infer_jpg = _encode_bgr_hd_and_infer(
+                    vp_bgr, disp_quality=92, infer_wh=vp_inf_wh, infer_quality=85,
+                )
                 vp_path = ram_dir / f"vp_front_{p_slot:03d}.jpg"
                 _atomic_write_bytes(vp_path, vp_jpg)
+                if vp_infer_jpg is not None:
+                    vp_infer_path = ram_dir / f"vp_infer_{p_slot:03d}.jpg"
+                    _atomic_write_bytes(vp_infer_path, vp_infer_jpg)
+                else:
+                    vp_infer_path = vp_path
 
                 nonlocal last_ae_disp_front_path
                 ae_disp_front_path = last_ae_disp_front_path if (is_dual_ego and last_ae_disp_front_path is not None) else vp_path
                 if is_dual_ego and p_ae_fimg is not None:
+                    ae_f_bgr = _carla_bgra_to_bgr(
+                        p_ae_fimg, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=p_ayaw,
+                    )
+                    ae_f_inf_sp = ae_infer_rig["front"]
+                    ae_f_inf_wh = (ae_f_inf_sp["width"], ae_f_inf_sp["height"]) if ae_f_inf_sp["downscaled"] else None
                     if ae_front_is_wide:
-                        ae_raw_front_jpg = _carla_bgra_to_jpeg(
-                            p_ae_fimg, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=p_ayaw,
+                        ae_raw_front_jpg, ae_inf_front_jpg = _encode_bgr_hd_and_infer(
+                            ae_f_bgr, disp_quality=92, infer_wh=ae_f_inf_wh, infer_quality=85,
                         )
                         ae_raw_front_path = ram_dir / f"ae_front_{p_slot:03d}.jpg"
                         _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
                         ae_disp_front_path = ae_raw_front_path
                     else:
-                        ae_disp_jpg = _carla_bgra_center_crop_2to1_jpeg(
-                            p_ae_fimg, quality=86, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=p_ayaw,
-                        )
+                        ae_disp_bgr = ae_f_bgr[ae_crop_y0 : ae_crop_y0 + ae_crop_h, :, :]
+                        ae_disp_jpg, _ = _encode_bgr_hd_and_infer(ae_disp_bgr, disp_quality=92)
                         ae_disp_front_path = ram_dir / f"ae_disp_{p_slot:03d}.jpg"
                         _atomic_write_bytes(ae_disp_front_path, ae_disp_jpg)
-                        ae_raw_front_jpg = _carla_bgra_to_jpeg(
-                            p_ae_fimg, quality=85, sky_comp=sky_comp, cam_name="ae_front", ego_yaw_flu=p_ayaw,
+                        ae_raw_front_jpg, ae_inf_front_jpg = _encode_bgr_hd_and_infer(
+                            ae_f_bgr, disp_quality=92, infer_wh=ae_f_inf_wh, infer_quality=85,
                         )
                         ae_raw_front_path = ram_dir / f"ae_front_{p_slot:03d}.jpg"
                         _atomic_write_bytes(ae_raw_front_path, ae_raw_front_jpg)
+                    if ae_inf_front_jpg is not None:
+                        ae_inf_front_path = ram_dir / f"ae_infer_front_{p_slot:03d}.jpg"
+                        _atomic_write_bytes(ae_inf_front_path, ae_inf_front_jpg)
+                        latest_ae_infer_paths["front"] = str(ae_inf_front_path)
+                    else:
+                        latest_ae_infer_paths["front"] = str(ae_raw_front_path)
                     last_ae_disp_front_path = ae_disp_front_path
                     latest_surround_paths["front"] = str(ae_raw_front_path)
 
                 for cname, s_img in p_sur_imgs.items():
-                    s_jpg = _carla_bgra_to_jpeg(
-                        s_img, quality=85, sky_comp=sky_comp, cam_name=f"ae_{cname}", ego_yaw_flu=p_ayaw,
+                    s_bgr = _carla_bgra_to_bgr(
+                        s_img, sky_comp=sky_comp, cam_name=f"ae_{cname}", ego_yaw_flu=p_ayaw,
+                    )
+                    s_inf_sp = ae_infer_rig[cname]
+                    s_inf_wh = (s_inf_sp["width"], s_inf_sp["height"]) if s_inf_sp["downscaled"] else None
+                    s_disp_q = 92 if cname == "front" else 90
+                    s_jpg, s_inf_jpg = _encode_bgr_hd_and_infer(
+                        s_bgr, disp_quality=s_disp_q, infer_wh=s_inf_wh, infer_quality=85,
                     )
                     sp_file = ram_dir / f"ae_{cname}_{p_slot:03d}.jpg"
                     _atomic_write_bytes(sp_file, s_jpg)
                     latest_surround_paths[cname] = str(sp_file)
+                    if s_inf_jpg is not None:
+                        sp_inf_file = ram_dir / f"ae_infer_{cname}_{p_slot:03d}.jpg"
+                        _atomic_write_bytes(sp_inf_file, s_inf_jpg)
+                        latest_ae_infer_paths[cname] = str(sp_inf_file)
+                    else:
+                        latest_ae_infer_paths[cname] = str(sp_file)
 
                 nonlocal last_disp_npz_path
                 if p_is_ae or last_disp_npz_path is None or (p_tot % disp_npz_stride == 0):
@@ -3158,6 +3306,10 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     "egomotion_history": p_hist,
                     "past_xy": [[round(px, 3), round(py, 3)] for px, py in p_past],
                     "front_path": str(vp_path),
+                    "disp_wh": [vp_calib["width"], vp_calib["height"]],
+                    "infer_front_path": str(vp_infer_path),
+                    "infer_wh": [vp_infer_calib["width"], vp_infer_calib["height"]],
+                    "infer_K": vp_infer_calib["K"],
                     "surround_paths": dict(latest_surround_paths),
                     "disp_npz_path": str(disp_npz_path),
                     "road_z_profile": p_zprof,
@@ -3182,6 +3334,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         "egomotion_history": p_ahist,
                         "past_xy": [[round(px, 3), round(py, 3)] for px, py in p_apast],
                         "front_path": str(ae_disp_front_path),
+                        "disp_wh": [ae_f_w, ae_crop_h],
                         "surround_paths": dict(latest_surround_paths),
                         "disp_npz_path": str(disp_npz_path),
                         "road_z_profile": p_azprof,
@@ -3191,7 +3344,7 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                     }
                 node.pub_vp_meta.publish(String(data=json.dumps(vp_meta_payload)))
 
-                if p_is_ae and len(latest_surround_paths) >= len(RL.AE_CAMERAS):
+                if p_is_ae and len(latest_ae_infer_paths) >= len(RL.AE_CAMERAS):
                     node.pub_ae_step.publish(String(data=json.dumps({
                         "scene": scene_name,
                         "label": p_albl,
@@ -3210,12 +3363,15 @@ def _run_carla_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requi
                         "T_world_ego": T_we_ae,
                         "K_front": K_ae_disp if is_dual_ego else vp_calib["K"],
                         "T_base_cam_front": T_bc_ae_front if is_dual_ego else vp_calib["T_base_cam"],
-                        "calibration": ae_calib,
+                        "calibration": ae_calib_infer,
+                        "infer_calibration": ae_calib_infer,
+                        "disp_calibration": ae_calib_disp,
                         "egomotion_history": p_ahist,
                         "past_xy": [[round(px, 3), round(py, 3)] for px, py in p_apast],
                         "step_npz_path": str(disp_npz_path),
                         "front_path": str(ae_disp_front_path),
                         "surround_paths": dict(latest_surround_paths),
+                        "infer_surround_paths": dict(latest_ae_infer_paths),
                         "vp_front_b64": "",
                         "images_b64": {},
                         "logged_xy": [[round(px, 3), round(py, 3)] for px, py in p_alog],
@@ -3355,9 +3511,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--no-sky-dome", action="store_true", help="Disable 360-deg sunlit cloud sky dome compositing")
     ap.add_argument("--substepping", action="store_true", help="Enable UE5 Chaos physics substepping (off by default for 20+ FPS)")
     ap.add_argument("--no-stagger-surround", action="store_true", help="Render all 5 AutoE2E surround cameras in one tick instead of staggering 1 per tick")
-    ap.add_argument("--cam-preset", choices=("fast", "crisp", "sharp", "full"), default="sharp",
-                    help="Camera resolution preset: fast (384px), crisp (512px 25+ FPS), sharp (640px), or full (1024px)")
-    ap.add_argument("--ram-dir", default="/tmp/ces_carla_ram", help="Ring-buffer directory for live JPEGs/NPZ")
+    ap.add_argument("--cam-preset", choices=("fast", "crisp", "sharp", "full"), default="full",
+                    help="Camera resolution preset: full (default, 1024px HD), sharp (768/800px), crisp (512px), or fast (384px)")
+    ap.add_argument("--vp-infer-width", type=int, default=VP_INFER_DEFAULT_MAX_W,
+                    help="Downscaled width for VisionPilot Chip 0 HTTP inference (default: 640 -> 640x320; 0 = native HD)")
+    ap.add_argument("--ae-infer-width", type=int, default=AE_INFER_DEFAULT_MAX_W,
+                    help="Max downscaled width for AutoE2E Chip 1 HTTP inference (default: 512 -> 512x272 front; 0 = native HD)")
+    ap.add_argument("--ram-dir", default="/dev/shm/ces_carla_ram", help="Ring-buffer tmpfs directory for live JPEGs/NPZ")
     ap.add_argument("--ego-mesh", default=RN.DEFAULT_EGO_MESH, help="Ego vehicle mesh resource for RViz2")
     ap.add_argument("--log-dir", default="", help="Directory for carla_closed_loop.jsonl telemetry")
     ap.add_argument("--max-ticks", type=int, default=0, help="Stop after N ticks (0 = nonstop)")
@@ -3378,8 +3538,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         raise ValueError(f"--traffic must be >= 0, got {args.traffic}")
 
     if args.dry_run:
-        vp_calib = build_vp_camera_calibration()
-        ae_calib = build_carla_autoe2e_calibration()
+        vp_spec, ae_rig = camera_specs_for_preset(args.cam_preset)
+        vp_calib = build_vp_camera_calibration(vp_spec)
+        vp_infer_calib = build_vp_infer_calibration(vp_calib, max_width=int(args.vp_infer_width))
+        ae_infer_rig, ae_calib_infer = build_autoe2e_infer_calibration(
+            ae_rig, max_width=int(args.ae_infer_width), rig_yaw_offset_rad=KITSCENES_RIG_YAW_OFFSET_RAD,
+        )
         xodr_info: Optional[Dict[str, Any]] = None
         if args.xodr:
             xp = Path(args.xodr)
@@ -3425,9 +3589,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             )),
             "sync_tm": args.sync_tm,
             "cam_preset": args.cam_preset,
+            "vp_infer_width": int(args.vp_infer_width),
+            "ae_infer_width": int(args.ae_infer_width),
             "ram_dir": args.ram_dir,
             "vp_camera": {"width": vp_calib["width"], "height": vp_calib["height"], "hfov_deg": vp_calib["hfov_deg"]},
-            "ae_cameras": list(ae_calib["cameras"].keys()),
+            "vp_infer_camera": {
+                "width": vp_infer_calib["width"],
+                "height": vp_infer_calib["height"],
+                "downscaled": vp_infer_calib["downscaled"],
+            },
+            "ae_front_camera": {
+                "width": int(ae_rig["front"]["width"]),
+                "height": int(ae_rig["front"]["height"]),
+                "hfov_deg": float(ae_rig["front"]["fov_deg"]),
+            },
+            "ae_infer_cameras": {
+                c: {
+                    "width": int(ae_infer_rig[c]["width"]),
+                    "height": int(ae_infer_rig[c]["height"]),
+                    "downscaled": bool(ae_infer_rig[c]["downscaled"]),
+                }
+                for c in RL.AE_CAMERAS
+            },
+            "ae_cameras": list(ae_calib_infer["cameras"].keys()),
             "xodr": xodr_info,
         }
         print(json.dumps(summary, indent=2))

@@ -537,6 +537,33 @@ def make_synthetic_jpeg(width: int = 1280, height: int = 720, frame_idx: int = 0
     return enc.tobytes()
 
 
+def downscale_jpeg_bytes(
+    jpeg_bytes: bytes,
+    max_width: int,
+    quality: int = 85,
+) -> Tuple[bytes, Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """Optionally downscale JPEG bytes to `<= max_width` (even dims, `INTER_AREA`) for compact network input.
+
+    Returns `(out_jpeg_bytes, orig_wh, infer_wh)`. No-op (zero re-encode) when `max_width <= 0` or `orig_w <= max_width`.
+    """
+    if int(max_width) <= 0 or np is None:
+        return jpeg_bytes, None, None
+    import cv2  # noqa: PLC0415
+
+    bgr = cv2.imdecode(np.frombuffer(jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        return jpeg_bytes, None, None
+    orig_h, orig_w = int(bgr.shape[0]), int(bgr.shape[1])
+    inf_w, inf_h = RL.compute_downscaled_wh(orig_w, orig_h, int(max_width))
+    if inf_w == orig_w and inf_h == orig_h:
+        return jpeg_bytes, (orig_w, orig_h), (orig_w, orig_h)
+    small = cv2.resize(bgr, (inf_w, inf_h), interpolation=cv2.INTER_AREA)
+    ok, enc = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    if not ok:
+        return jpeg_bytes, (orig_w, orig_h), (orig_w, orig_h)
+    return enc.tobytes(), (orig_w, orig_h), (inf_w, inf_h)
+
+
 def make_synthetic_nav_rasters(frame_idx: int = 0) -> Tuple[Any, Any]:
     """Build lightweight synthetic `[14, 450, 300]` Lanelet2 map_context and `[2, 450, 300]` route_mask."""
     if np is None:
@@ -889,7 +916,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
             self.curv_hist: List[Tuple[float, float, float]] = []
             self.cond = threading.Condition()
             self.latest_img: Optional[bytes] = None
-            self.pending: Optional[Tuple[bytes, Dict[str, Any]]] = None
+            self.pending: Optional[Tuple[Any, Any, Dict[str, Any]]] = None
             self.stop_flag = False
             self.dropped = 0
             self.frames = 0
@@ -918,14 +945,15 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
             meta = json.loads(msg.data)
             with self.cond:
                 if meta.get("front_path"):
-                    img_ref: Any = meta["front_path"]
+                    disp_ref: Any = meta["front_path"]
                 elif self.latest_img is not None:
-                    img_ref = self.latest_img
+                    disp_ref = self.latest_img
                 else:
                     return
+                infer_ref: Any = meta.get("infer_front_path") or disp_ref
                 if self.pending is not None:
                     self.dropped += 1
-                self.pending = (img_ref, meta)
+                self.pending = (disp_ref, infer_ref, meta)
                 self.cond.notify()
 
         def _work(self) -> None:
@@ -935,16 +963,32 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                         self.cond.wait(0.5)
                     if self.stop_flag:
                         return
-                    img_ref, meta = self.pending
+                    disp_ref, infer_ref, meta = self.pending
                     self.pending = None
                     dropped = self.dropped
                 try:
-                    img_bytes = Path(img_ref).read_bytes() if isinstance(img_ref, str) else img_ref
+                    disp_bytes = Path(disp_ref).read_bytes() if isinstance(disp_ref, str) else disp_ref
+                    if infer_ref == disp_ref:
+                        infer_bytes = disp_bytes
+                    else:
+                        infer_bytes = Path(infer_ref).read_bytes() if isinstance(infer_ref, str) else infer_ref
+                    infer_wh_raw = meta.get("infer_wh")
+                    infer_wh: Optional[Tuple[int, int]] = (
+                        (int(infer_wh_raw[0]), int(infer_wh_raw[1]))
+                        if (isinstance(infer_wh_raw, (list, tuple)) and len(infer_wh_raw) >= 2)
+                        else None
+                    )
+                    if infer_ref == disp_ref and int(getattr(args, "vp_infer_width", 0)) > 0:
+                        infer_bytes, _, ds_wh = downscale_jpeg_bytes(
+                            infer_bytes, int(args.vp_infer_width), quality=85,
+                        )
+                        if ds_wh is not None:
+                            infer_wh = ds_wh
                     if meta.get("reset"):
                         self.smoother.reset()
                         self.curv_hist.clear()
                     req = RL.build_visionpilot_request(
-                        img_bytes,
+                        infer_bytes,
                         stream_id=meta["stream_id"],
                         reset=bool(meta.get("reset")),
                         conf_threshold=args.vp_conf,
@@ -955,7 +999,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                         return
                     resp = RL.parse_visionpilot_response(raw_resp)
                     self.frames += 1
-                    self.out_pool.submit(self._publish, img_bytes, meta, resp, rtt_ms, nbytes, dropped)
+                    self.out_pool.submit(self._publish, disp_bytes, infer_wh, meta, resp, rtt_ms, nbytes, dropped)
                 except Exception as exc:  # noqa: BLE001
                     if self.stop_flag or not rclpy.ok():
                         return
@@ -969,11 +1013,19 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                         return
                     time.sleep(0.5)
 
-        def _publish(self, img_bytes: bytes, meta: Dict[str, Any], resp: Dict[str, Any],
-                     rtt_ms: float, nbytes: int, dropped: int) -> None:
+        def _publish(self, img_bytes: bytes, infer_wh: Optional[Tuple[int, int]], meta: Dict[str, Any],
+                     resp: Dict[str, Any], rtt_ms: float, nbytes: int, dropped: int) -> None:
             stamp = self.get_clock().now().to_msg()
             latest_stamp = TimeMsg()  # sec=0, nanosec=0 -> RViz2 uses latest TF (zero extrapolation drops)
             K, T_bc = meta["K"], meta["T_base_cam"]
+            bgr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            disp_wh: Optional[Tuple[int, int]] = None
+            if bgr is not None:
+                disp_wh = (int(bgr.shape[1]), int(bgr.shape[0]))
+            elif isinstance(meta.get("disp_wh"), (list, tuple)) and len(meta["disp_wh"]) >= 2:
+                disp_wh = (int(meta["disp_wh"][0]), int(meta["disp_wh"][1]))
+            if disp_wh is not None:
+                resp = RL.remap_visionpilot_response_to_display(resp, disp_wh, infer_wh=infer_wh)
             geom = resp.get("geometry") or {}
             img_wps, road_wps = RL.autosteer_waypoints_to_road(
                 resp["autosteer"]["xp"], resp["autosteer"]["h_vector"], K, T_bc, geometry=geom)
@@ -1072,7 +1124,6 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
             if len(self.curv_hist) > 150:
                 del self.curv_hist[:-150]
 
-            bgr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
             is_cl_vp = bool(meta.get("closed_loop") or str(meta.get("stream_id", "")).startswith("carla_"))
             if bgr is not None:
                 if not args.unified:
@@ -1223,6 +1274,9 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                     if sur_paths and len(sur_paths) == len(RL.AE_CAMERAS):
                         for cam in RL.AE_CAMERAS:
                             sp = sur_paths[cam]
+                            if isinstance(fref, str) and sp == fref:
+                                sur_bgr[cam] = front_bgr
+                                continue
                             try:
                                 mt = os.stat(sp).st_mtime_ns
                             except OSError:
@@ -1327,11 +1381,30 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                     self.pending = None
                     dropped = self.dropped
                 try:
-                    sur_paths = step.get("surround_paths") or {}
-                    if sur_paths and len(sur_paths) == len(RL.AE_CAMERAS):
-                        imgs_bytes = {c: Path(sur_paths[c]).read_bytes() for c in RL.AE_CAMERAS}
+                    infer_paths = step.get("infer_surround_paths") or step.get("surround_paths") or {}
+                    if infer_paths and len(infer_paths) == len(RL.AE_CAMERAS):
+                        imgs_bytes = {c: Path(infer_paths[c]).read_bytes() for c in RL.AE_CAMERAS}
                     else:
                         imgs_bytes = {c: base64.b64decode(step["images_b64"][c]) for c in RL.AE_CAMERAS}
+                    calib_req: Dict[str, Any] = step.get("infer_calibration") or step["calibration"]
+                    if not step.get("infer_surround_paths") and int(getattr(args, "ae_infer_width", 0)) > 0:
+                        ae_max_w = int(args.ae_infer_width)
+                        cams_cal = dict((calib_req.get("cameras") or {}))
+                        new_imgs: Dict[str, bytes] = {}
+                        new_cams_cal: Dict[str, Any] = {}
+                        for c in RL.AE_CAMERAS:
+                            out_b, o_wh, i_wh = downscale_jpeg_bytes(imgs_bytes[c], ae_max_w, quality=85)
+                            new_imgs[c] = out_b
+                            if c in cams_cal:
+                                c_ent = dict(cams_cal[c])
+                                if o_wh is not None and i_wh is not None and i_wh != o_wh:
+                                    c_ent["intrinsics"] = RL.scale_intrinsics(
+                                        c_ent["intrinsics"], i_wh[0] / float(o_wh[0]), i_wh[1] / float(o_wh[1]),
+                                    )
+                                new_cams_cal[c] = c_ent
+                        imgs_bytes = new_imgs
+                        if new_cams_cal:
+                            calib_req = {**calib_req, "cameras": new_cams_cal}
                     mc, rm = None, None
                     if step.get("step_npz_path") and Path(step["step_npz_path"]).is_file():
                         with np.load(step["step_npz_path"], allow_pickle=False) as z:
@@ -1341,7 +1414,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                         mc, rm = make_synthetic_nav_rasters(int(step["frame"]))
                     req = RL.build_autoe2e_request(
                         imgs_bytes,
-                        step["calibration"],
+                        calib_req,
                         stream_id=step["stream_id"],
                         reset=bool(step.get("reset")),
                         T_world_from_ego=step["T_world_ego"],
@@ -1659,7 +1732,7 @@ def _run_ros(args: argparse.Namespace) -> int:  # pragma: no cover - requires RO
                     "vp_steer_err_avg": _push("vp_steer", vp_st_err),
                     "ae_steer_err_avg": _push("ae_steer", ae_st_err),
                 }
-            banner = RL.render_comparison_banner(vp, ae, comp, out_wh=(2540, 132))
+            banner = RL.render_comparison_banner(vp, ae, comp, out_wh=(2544, 132))
             self.pub_cmp.publish(_img_msg(_hdr(self.get_clock().now().to_msg(), "base_link"), banner))
 
     rclpy.init(args=sys.argv)
@@ -1730,6 +1803,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--ae-timeout", type=float, default=5.0)
     ap.add_argument("--vp-conf", type=float, default=0.6)
     ap.add_argument("--vp-iou", type=float, default=0.45)
+    ap.add_argument("--vp-infer-width", type=int, default=0,
+                    help="Optional fallback downscale width inside VisionPilotNode when player does not pass infer_front_path")
+    ap.add_argument("--ae-infer-width", type=int, default=0,
+                    help="Optional fallback downscale width inside AutoE2ENode when player does not pass infer_surround_paths")
     ap.add_argument("--ego-mesh", default=DEFAULT_EGO_MESH)
     ap.add_argument("--unified", action="store_true", help="skip legacy dual-RViz point clouds & extra views for smooth single-RViz mode")
     ap.add_argument("--log-dir", default="")

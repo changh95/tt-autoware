@@ -18,14 +18,16 @@
 #   --map NAME                    CARLA 1.0 map name (default: Town05_Opt)
 #   --no-reload                   Skip load_world if CARLA already has the requested map loaded
 #   --traffic N                   Number of CARLA Traffic Manager NPC vehicles per server (default: 12)
-#   --postprocess                 Enable UE5 camera postprocess effects (default: ON; photorealistic sky + AutoExposure + FXAA)
+#   --postprocess                 Enable UE5 camera postprocess effects (default: ON; photorealistic sky + FXAA + ACES)
 #   --no-postprocess              Disable UE5 camera postprocess effects
 #   --photoreal                   Use Official 13GB CARLA 1.0 Deferred (real CSM shadows + 0ms SkyLight + Nanite)
-#   --unload-clutter              Unload Props/StreetLights/ParkedVehicles/Decals/Particles while keeping Foliage/Buildings/Ground/Walls (default: ON)
-#   --keep-clutter                Keep all clutter layers (Props/StreetLights/ParkedVehicles/Decals/Particles)
-#   --unload-foliage              Also unload Foliage layer for max FPS (20+ FPS closed-loop)
-#   --no-shadows                  Disable CSM sun shadows (r.ShadowQuality=0, 30+ FPS ultra-fast Forward-Shading mode)
-#   --cam-preset PRESET           Camera resolution preset: crisp (default, 512px ~20 FPS) | fast (384px 20+ FPS) | sharp (640px) | full (1024px)
+#   --unload-clutter              Unload Props/StreetLights/ParkedVehicles/Decals/Particles (opt-in; default: OFF)
+#   --keep-clutter                Keep all clutter layers (default: ON)
+#   --unload-foliage              Also unload Foliage layer (opt-in; default: OFF)
+#   --no-shadows                  Disable CSM sun shadows (r.ShadowQuality=0)
+#   --cam-preset PRESET           Camera resolution preset: full (default, 1024px HD display + downscaled net input) | sharp (768/800px) | crisp (512px) | fast (384px)
+#   --vp-infer-width N            Downscaled width for VisionPilot Chip 0 HTTP inference (default: 640 -> 640x320; 0 = native)
+#   --ae-infer-width N            Max downscaled width for AutoE2E Chip 1 HTTP inference (default: 512 -> 512x272 front; 0 = native)
 #   --quality-level TIER          CARLA quality tier: Custom (default, 100% Engine.ini authority) | Low | Medium | High | Epic
 #   --delta SEC                   CARLA synchronous fixed_delta_seconds (default: 0.033333 = 30 Hz, exact 10 Hz AE history)
 #   --target-speed MPS            Cruise target speed in m/s (default: 12.5)
@@ -73,9 +75,10 @@ MESA_ICD="${MESA_ICD:-$EXPERIMENTS_DIR/mesa-install-llvm/share/vulkan/icd.d/lvp_
 TT_METAL_HOME="${TT_METAL_HOME:-$EXPERIMENTS_DIR/tt-metal}"
 TTRASTER_LIB="${TTRASTER_LIB:-$EXPERIMENTS_DIR/tt-raster/build/core/libttraster.so}"
 
-X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=1; PHOTOREAL=0; UNLOAD_CLUTTER=1; UNLOAD_FOLIAGE=0; SHADOWS=1; CARLA_EXT=0; NO_RELOAD=0; CARLA_DIR_SET=0
+X11=0; RECORD=0; WATCHDOG=0; KEEP=0; DRY=0; POSTPROCESS=1; PHOTOREAL=0; UNLOAD_CLUTTER=0; UNLOAD_FOLIAGE=0; SHADOWS=1; CARLA_EXT=0; NO_RELOAD=0; CARLA_DIR_SET=0
 DUAL_CARLA="auto"
-DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="12"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Custom"; CAM_PRESET="crisp"
+DRIVER="dual-ego"; TOGGLE_SEC="30"; MAP_NAME="Town05_Opt"; TRAFFIC="12"; DELTA="0.033333"; TARGET_SPEED="12.5"; QUALITY_LEVEL="Custom"; CAM_PRESET="full"
+VP_INFER_WIDTH="640"; AE_INFER_WIDTH="512"
 SIZE=""; FPS=""; GL_MODE=""; VP_URL=""; AE_URL=""; MAX_DUR="0"; NAME="ttaw-ces-viz"
 CARLA_HOST="host.docker.internal"; CARLA_PORT="2000"; CARLA_AE_PORT="2010"; CARLA_AE_TM_PORT="8010"; AE_PORT_SET=0
 
@@ -95,12 +98,14 @@ while [ $# -gt 0 ]; do
     --traffic)        TRAFFIC="${2:?}"; shift 2 ;;
     --postprocess)    POSTPROCESS=1; shift ;;
     --no-postprocess) POSTPROCESS=0; shift ;;
-    --photoreal)      PHOTOREAL=1; POSTPROCESS=1; UNLOAD_FOLIAGE=0; shift ;;
+    --photoreal)      PHOTOREAL=1; POSTPROCESS=1; UNLOAD_CLUTTER=0; UNLOAD_FOLIAGE=0; shift ;;
     --unload-clutter) UNLOAD_CLUTTER=1; shift ;;
     --keep-clutter)   UNLOAD_CLUTTER=0; shift ;;
     --unload-foliage) UNLOAD_FOLIAGE=1; shift ;;
     --no-shadows)     SHADOWS=0; shift ;;
     --cam-preset)     CAM_PRESET="${2:?}"; shift 2 ;;
+    --vp-infer-width) VP_INFER_WIDTH="${2:?}"; shift 2 ;;
+    --ae-infer-width) AE_INFER_WIDTH="${2:?}"; shift 2 ;;
     --quality-level)  QUALITY_LEVEL="${2:?}"; shift 2 ;;
     --delta)          DELTA="${2:?}"; shift 2 ;;
     --target-speed)   TARGET_SPEED="${2:?}"; shift 2 ;;
@@ -163,6 +168,8 @@ W="${BASH_REMATCH[1]}"; H="${BASH_REMATCH[2]}"
 case "$GL_MODE" in auto|dri|software) ;; *) die "--gl must be auto, dri, or software" ;; esac
 case "$QUALITY_LEVEL" in Custom|Low|Medium|High|Epic) ;; *) die "--quality-level must be Custom, Low, Medium, High, or Epic" ;; esac
 case "$CAM_PRESET" in fast|crisp|sharp|full) ;; *) die "--cam-preset must be fast, crisp, sharp, or full" ;; esac
+[[ "$VP_INFER_WIDTH" =~ ^[0-9]+$ ]] || die "--vp-infer-width must be an integer >= 0"
+[[ "$AE_INFER_WIDTH" =~ ^[0-9]+$ ]] || die "--ae-infer-width must be an integer >= 0"
 [ "$X11" = 1 ] && [ "$RECORD" = 1 ] && die "--x11 and --record are mutually exclusive"
 
 if [ "$DUAL_CARLA" = "auto" ]; then
@@ -186,11 +193,11 @@ RUN_DIR="$CES_HOME/logs/runs/ces_phase2_$(date -u +%Y%m%dT%H%M%SZ)"
 
 P150_MGD="${TT_MESH_GRAPH_DESC_PATH:-$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto}"
 if [ "$DUAL_CARLA" = 1 ]; then
-  CARLA_LP_THREADS="${CARLA_LP_THREADS:-4}"
-  CARLA_VS_THREADS="${CARLA_VS_THREADS:-3}"
+  CARLA_LP_THREADS="${CARLA_LP_THREADS:-5}"
+  CARLA_VS_THREADS="${CARLA_VS_THREADS:-6}"
 else
-  CARLA_LP_THREADS="${CARLA_LP_THREADS:-8}"
-  CARLA_VS_THREADS="${CARLA_VS_THREADS:-4}"
+  CARLA_LP_THREADS="${CARLA_LP_THREADS:-11}"
+  CARLA_VS_THREADS="${CARLA_VS_THREADS:-12}"
 fi
 CARLA_FAST_MIP="${CARLA_FAST_MIP:-1}"
 CARLA_RESIDENT_FBO="${CARLA_RESIDENT_FBO:-0}"
@@ -207,7 +214,7 @@ if [ "$DRY" = 1 ]; then
   echo "  container:      $NAME  (network=$DOCKER_NET, --add-host=host.docker.internal:host-gateway, gl=$GL_MODE)"
   echo "  display:        ${W}x${H} @ ${FPS} fps  (Single Native RViz2: $RUN_DIR/ces_unified.rviz)"
   echo "  mode:           x11=$X11  record=$RECORD  watchdog=$WATCHDOG  dual_carla=$DUAL_CARLA  photoreal=$PHOTOREAL  max_duration=${MAX_DUR}s"
-  echo "  closed-loop:    driver=$DRIVER  toggle_sec=${TOGGLE_SEC}s  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_clutter=$UNLOAD_CLUTTER  unload_foliage=$UNLOAD_FOLIAGE  shadows=$SHADOWS  cam_preset=$CAM_PRESET  quality=$QUALITY_LEVEL"
+  echo "  closed-loop:    driver=$DRIVER  toggle_sec=${TOGGLE_SEC}s  map=$MAP_NAME  no_reload=$NO_RELOAD  delta=${DELTA}s  target_speed=${TARGET_SPEED}m/s  traffic=$TRAFFIC  postprocess=$POSTPROCESS  unload_clutter=$UNLOAD_CLUTTER  unload_foliage=$UNLOAD_FOLIAGE  shadows=$SHADOWS  cam_preset=$CAM_PRESET  vp_infer_w=$VP_INFER_WIDTH  ae_infer_w=$AE_INFER_WIDTH  quality=$QUALITY_LEVEL"
   echo "  CHIP 0 (VP):    $VP_URL  (host health: $VP_HOST_URL/health, chip=$VP_CHIP)"
   echo "  CHIP 1 (AE):    $AE_URL  (host health: $AE_HOST_URL/health, chip=$AE_CHIP)"
   if [ "$CARLA_EXT" = 1 ]; then
@@ -348,6 +355,7 @@ write_carla_engine_ini() {
   local cvars=""
   if [ "$PHOTOREAL" = 1 ]; then
     cvars="$(cat <<UEINI_PR
+r.DisableMainViewportRendering=1
 r.DynamicGlobalIlluminationMethod=0
 r.ReflectionMethod=0
 r.MegaLights.Allowed=0
@@ -358,31 +366,41 @@ r.ShadowQuality=${shadow_q}
 r.Shadow.CSM.MaxCascades=1
 r.Shadow.MaxResolution=512
 r.Shadow.MaxCSMResolution=512
-r.Shadow.DistanceScale=0.35
+r.Shadow.DistanceScale=0.50
 r.Shadow.CSM.TransitionScale=0.0
-r.Shadow.RadiusThreshold=0.05
+r.Shadow.RadiusThreshold=0.04
 r.Shadow.PerObject=0
 r.SkyLight.RealTimeReflectionCapture=0
 r.SkylightIntensityMultiplier=1.2
 r.VolumetricCloud=0
 r.VolumetricFog=0
 r.CARLA.EnableSegmentationRendering=0
+r.DetailMode=1
+r.MaterialQualityLevel=1
+r.Streaming.MipBias=0
+r.MaxAnisotropy=4
 r.DefaultFeature.MotionBlur=0
 r.MotionBlurQuality=0
 r.AntiAliasingMethod=1
+r.FXAA.Quality=2
+r.Tonemapper.Quality=2
+r.EyeAdaptationQuality=0
 r.HZBOcclusion=2
-r.StaticMeshLODDistanceScale=1.8
-foliage.LODDistanceScale=0.5
-r.SkeletalMeshLODBias=1
-r.ViewDistanceScale=0.7
-r.Nanite.MaxPixelsPerEdge=2.5
+r.StaticMeshLODDistanceScale=1.0
+r.Foliage.LODDistanceScale=1.0
+foliage.LODDistanceScale=1.0
+foliage.DensityScale=1.0
+r.SkeletalMeshLODBias=0
+r.ViewDistanceScale=1.0
+r.Nanite.MaxPixelsPerEdge=1.5
 UEINI_PR
 )"
   else
     cvars="$(cat <<UEINI_FWD
 r.DisableMainViewportRendering=1
 r.EarlyZPass=0
-r.HZBOcclusion=2
+r.EarlyZPassOnlyMaterialMasking=0
+r.HZBOcclusion=0
 r.VolumetricCloud=0
 r.VolumetricFog=0
 r.Fog=0
@@ -390,20 +408,21 @@ r.CARLA.EnableSegmentationRendering=0
 r.Shadow.Virtual.Enable=0
 r.ShadowQuality=${shadow_q}
 r.Shadow.CSM.MaxCascades=1
-r.Shadow.MaxResolution=256
-r.Shadow.MaxCSMResolution=256
-r.Shadow.DistanceScale=0.20
+r.Shadow.MaxResolution=512
+r.Shadow.MaxCSMResolution=512
+r.Shadow.DistanceScale=0.50
 r.Shadow.CSM.TransitionScale=0.0
-r.Shadow.RadiusThreshold=0.10
+r.Shadow.RadiusThreshold=0.04
 r.Shadow.PerObject=0
 r.LightFunctionQuality=0
 r.DistanceFieldShadowing=0
 r.DistanceFieldAO=0
 r.SkyLight.RealTimeReflectionCapture=0
 r.SkylightIntensityMultiplier=1.0
-r.DetailMode=0
-r.AntiAliasingMethod=0
-r.Tonemapper.Quality=0
+r.DetailMode=1
+r.AntiAliasingMethod=1
+r.FXAA.Quality=2
+r.Tonemapper.Quality=2
 r.EyeAdaptationQuality=0
 r.DefaultFeature.MotionBlur=0
 r.MotionBlurQuality=0
@@ -413,22 +432,19 @@ r.AmbientOcclusionLevels=0
 r.LightShaftQuality=0
 r.SSR.Quality=0
 r.TranslucencyLightingVolume.Blur=0
-r.MaterialQualityLevel=0
+r.MaterialQualityLevel=1
 r.Streaming.MipBias=0
-r.MaxAnisotropy=1
-r.SkyAtmosphere.FastSkyLUT.Width=32
-r.SkyAtmosphere.FastSkyLUT.Height=16
-r.SkyAtmosphere.AerialPerspectiveLUT.Width=8
-r.SkyAtmosphere.SampleCountMax=4
-r.StaticMeshLODDistanceScale=3.5
-r.LandscapeLOD0DistributionScale=0.35
-r.LandscapeLODDistributionScale=0.35
-r.ForceLOD=1
-r.Foliage.LODDistanceScale=0.45
-foliage.LODDistanceScale=0.45
-foliage.DensityScale=0.5
-r.SkeletalMeshLODBias=2
-r.ViewDistanceScale=0.45
+r.MaxAnisotropy=4
+r.SkyAtmosphere.FastSkyLUT.Width=64
+r.SkyAtmosphere.FastSkyLUT.Height=32
+r.SkyAtmosphere.AerialPerspectiveLUT.Width=16
+r.SkyAtmosphere.SampleCountMax=8
+r.StaticMeshLODDistanceScale=1.0
+r.Foliage.LODDistanceScale=1.0
+foliage.LODDistanceScale=1.0
+foliage.DensityScale=1.0
+r.SkeletalMeshLODBias=0
+r.ViewDistanceScale=1.0
 UEINI_FWD
 )"
   fi
@@ -441,17 +457,17 @@ FrameRateLimit=0.000000
 
 [ScalabilityGroups]
 sg.ResolutionQuality=100.000000
-sg.ViewDistanceQuality=0
-sg.AntiAliasingQuality=0
+sg.ViewDistanceQuality=2
+sg.AntiAliasingQuality=2
 sg.ShadowQuality=${shadow_q}
 sg.GlobalIlluminationQuality=0
 sg.ReflectionQuality=0
-sg.PostProcessQuality=0
-sg.TextureQuality=1
-sg.EffectsQuality=0
-sg.FoliageQuality=0
-sg.ShadingQuality=0
-sg.LandscapeQuality=0
+sg.PostProcessQuality=1
+sg.TextureQuality=2
+sg.EffectsQuality=1
+sg.FoliageQuality=3
+sg.ShadingQuality=2
+sg.LandscapeQuality=2
 SCALINI
 }
 
@@ -765,7 +781,12 @@ fi
 [ "$POSTPROCESS" = 1 ] && PLAYER_ARGS+=(--postprocess)
 [ "$UNLOAD_CLUTTER" = 1 ] && PLAYER_ARGS+=(--unload-clutter)
 [ "$UNLOAD_FOLIAGE" = 1 ] && PLAYER_ARGS+=(--unload-foliage)
-PLAYER_ARGS+=(--cam-preset "$CAM_PRESET")
+PLAYER_ARGS+=(
+  --cam-preset "$CAM_PRESET"
+  --vp-infer-width "$VP_INFER_WIDTH"
+  --ae-infer-width "$AE_INFER_WIDTH"
+  --ram-dir /dev/shm/ces_carla_ram
+)
 [ -n "$EGO_ARGS" ] && PLAYER_ARGS+=($EGO_ARGS)
 if [ -f "$XODR_HOST_PATH" ]; then
   PLAYER_ARGS+=(--xodr "/ces_carla_maps/${MAP_NAME}.xodr")
